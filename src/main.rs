@@ -1268,7 +1268,10 @@ impl Diary {
                                 .desired_width(110.0),
                         );
                         if ui
-                            .add(egui::Button::new("添加币种").fill(Color32::from_gray(21)))
+                            .add(
+                                egui::Button::new(RichText::new("添加币种").color(LOSS))
+                                    .fill(Color32::from_gray(21)),
+                            )
                             .clicked()
                         {
                             draft.add();
@@ -1319,7 +1322,7 @@ impl Diary {
                                         };
                                         if ui
                                             .add(
-                                                egui::Button::new(label)
+                                                egui::Button::new(RichText::new(label).color(LOSS))
                                                     .small()
                                                     .fill(Color32::from_gray(21)),
                                             )
@@ -1340,13 +1343,15 @@ impl Diary {
                     commit = ui
                         .add_sized(
                             [58.0, 24.0],
-                            egui::Button::new("保存").fill(Color32::from_gray(21)),
+                            egui::Button::new(RichText::new("保存").color(LOSS))
+                                .fill(Color32::from_gray(21)),
                         )
                         .clicked();
                     cancel = ui
                         .add_sized(
                             [58.0, 24.0],
-                            egui::Button::new("取消").fill(Color32::from_gray(21)),
+                            egui::Button::new(RichText::new("取消").color(LOSS))
+                                .fill(Color32::from_gray(21)),
                         )
                         .clicked();
                 });
