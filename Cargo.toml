@@ -1,0 +1,17 @@
+[package]
+name = "virtual-diary"
+version = "2.0.0"
+edition = "2021"
+
+[dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tempfile = "3"
+ureq = { version = "2.12", features = ["json"] }
+url = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[profile.release]
+strip = true
+opt-level = 2

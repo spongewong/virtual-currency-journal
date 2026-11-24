@@ -1,0 +1,1399 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod market;
+mod model;
+
+use chrono::{DateTime, FixedOffset};
+use eframe::egui::{
+    self, Color32, FontData, FontDefinitions, FontFamily, Frame, RichText, Stroke, Vec2,
+};
+use market::{Event, Quote, Selection};
+use model::{account_label, ACCOUNTS, EXCHANGES, FIELDS};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    sync::{mpsc, Arc, Mutex},
+    time::Duration,
+};
+
+const NAME: &str = "虚拟日记";
+const PAGE: usize = 6;
+const BG: Color32 = Color32::from_rgb(40, 41, 45);
+const CARD: Color32 = Color32::from_rgb(34, 34, 34);
+const DIM: Color32 = Color32::from_rgb(181, 181, 181);
+const INK: Color32 = Color32::from_gray(247);
+const GAIN: Color32 = Color32::from_rgb(100, 220, 155);
+const LOSS: Color32 = Color32::from_rgb(120, 186, 255);
+const ALERT: Color32 = Color32::from_rgb(255, 136, 136);
+
+fn main() -> eframe::Result<()> {
+    let image = image::load_from_memory(include_bytes!("../assets/app-icon.png"))
+        .expect("bundled icon")
+        .into_rgba8();
+    let (width, height) = image.dimensions();
+    let icon = egui::IconData {
+        rgba: image.into_raw(),
+        width,
+        height,
+    };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(NAME)
+            .with_icon(icon)
+            .with_inner_size([784.0, 585.0])
+            .with_min_inner_size([784.0, 585.0])
+            .with_decorations(false)
+            .with_always_on_top(),
+        ..Default::default()
+    };
+    eframe::run_native(
+        NAME,
+        options,
+        Box::new(|cc| Ok(Box::new(Diary::new(&cc.egui_ctx)))),
+    )
+}
+
+fn beijing(stamp: i64, format: &str) -> String {
+    DateTime::from_timestamp_millis(stamp)
+        .map(|time| {
+            time.with_timezone(&FixedOffset::east_opt(28_800).unwrap())
+                .format(format)
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+fn currency(asset: &str) -> &str {
+    if asset == "USDT" {
+        "CNY"
+    } else {
+        "USDT"
+    }
+}
+
+fn price_text(asset: &str, price: Option<f64>) -> String {
+    match price {
+        Some(price) if price >= 1000.0 || asset == "BTC" => format!("{price:.2}"),
+        Some(price) if price < 0.001 => format!("{price:.8}"),
+        Some(price) => format!("{price:.4}"),
+        None => "—".into(),
+    }
+}
+
+fn money_color(value: f64) -> Color32 {
+    if value > 0.0 {
+        GAIN
+    } else if value < 0.0 {
+        LOSS
+    } else {
+        DIM
+    }
+}
+
+struct Board {
+    painter: egui::Painter,
+    origin: egui::Pos2,
+}
+
+impl Board {
+    fn pos(&self, x: f32, y: f32) -> egui::Pos2 {
+        self.origin + Vec2::new(x, y)
+    }
+
+    fn rect(&self, x: f32, y: f32, width: f32, height: f32) -> egui::Rect {
+        egui::Rect::from_min_size(self.pos(x, y), Vec2::new(width, height))
+    }
+
+    fn panel(&self, x: f32, y: f32, width: f32, height: f32) {
+        self.painter
+            .rect_filled(self.rect(x, y, width, height), 16, CARD);
+    }
+
+    fn text(&self, x: f32, y: f32, text: impl ToString, size: f32, color: Color32) {
+        self.painter.text(
+            self.pos(x, y),
+            egui::Align2::LEFT_TOP,
+            text,
+            egui::FontId::proportional(size),
+            color,
+        );
+    }
+
+    fn detail(&self, x: f32, y: f32, mut value: String, color: Color32) {
+        for size in [12.0, 11.0, 10.0] {
+            let galley =
+                self.painter
+                    .layout_no_wrap(value.clone(), egui::FontId::proportional(size), color);
+            if galley.size().x <= 204.0 {
+                self.painter.galley(self.pos(x, y), galley, color);
+                return;
+            }
+        }
+        while !value.is_empty() {
+            value.pop();
+            let shortened = format!("{value}…");
+            let galley =
+                self.painter
+                    .layout_no_wrap(shortened, egui::FontId::proportional(10.0), color);
+            if galley.size().x <= 204.0 {
+                self.painter.galley(self.pos(x, y), galley, color);
+                return;
+            }
+        }
+    }
+
+    fn line(&self, points: &[(f32, f32)], color: Color32, width: f32) {
+        let points = points.iter().map(|&(x, y)| self.pos(x, y)).collect();
+        self.painter
+            .add(egui::Shape::line(points, Stroke::new(width, color)));
+    }
+
+    fn coin(&self, asset: &str, x: f32, y: f32) {
+        let p = self.pos(x, y);
+        let point = |dx: f32, dy: f32| p + Vec2::new(dx, dy);
+        self.painter.circle_filled(p, 12.0, INK);
+        let polygon = |coords: &[(f32, f32)]| {
+            self.painter.add(egui::Shape::convex_polygon(
+                coords.iter().map(|&(a, b)| point(a, b)).collect(),
+                CARD,
+                Stroke::NONE,
+            ));
+        };
+        match asset {
+            "ETH" => {
+                polygon(&[(0.0, -9.0), (5.0, 0.0), (0.0, 3.0), (-5.0, 0.0)]);
+                polygon(&[(-5.0, 2.0), (0.0, 5.0), (5.0, 2.0), (0.0, 9.0)]);
+            }
+            "BNB" => {
+                for dx in [-6.0, 0.0, 6.0] {
+                    polygon(&[(dx, -2.0), (dx + 2.0, 0.0), (dx, 2.0), (dx - 2.0, 0.0)]);
+                }
+                self.line(
+                    &[(x - 4.0, y - 2.0), (x, y - 6.0), (x + 4.0, y - 2.0)],
+                    CARD,
+                    2.0,
+                );
+                self.line(
+                    &[(x - 4.0, y + 2.0), (x, y + 6.0), (x + 4.0, y + 2.0)],
+                    CARD,
+                    2.0,
+                );
+            }
+            "NEAR" => self.line(
+                &[
+                    (x - 6.0, y + 5.0),
+                    (x - 6.0, y - 6.0),
+                    (x + 6.0, y + 6.0),
+                    (x + 6.0, y - 6.0),
+                    (x + 2.0, y - 2.0),
+                ],
+                CARD,
+                2.0,
+            ),
+            "WLD" => {
+                self.painter
+                    .circle_stroke(p, 7.0, Stroke::new(1.5_f32, CARD));
+                self.line(&[(x - 7.0, y), (x + 7.0, y)], CARD, 1.3);
+                self.line(&[(x - 3.0, y - 6.0), (x - 3.0, y + 6.0)], CARD, 1.2);
+                self.line(&[(x + 3.0, y - 6.0), (x + 3.0, y + 6.0)], CARD, 1.2);
+            }
+            "USDT" => {
+                self.line(&[(x - 6.0, y - 5.0), (x + 6.0, y - 5.0)], CARD, 2.0);
+                self.line(&[(x, y - 5.0), (x, y + 7.0)], CARD, 2.0);
+                self.line(&[(x - 7.0, y), (x + 7.0, y)], CARD, 1.2);
+            }
+            _ => {
+                let symbol = if asset == "BTC" {
+                    "₿".into()
+                } else {
+                    asset.chars().take(1).collect::<String>()
+                };
+                self.painter.text(
+                    p,
+                    egui::Align2::CENTER_CENTER,
+                    symbol,
+                    egui::FontId::proportional(if asset == "BTC" { 19.0 } else { 13.0 }),
+                    CARD,
+                );
+            }
+        }
+    }
+}
+
+struct Draft {
+    data: Value,
+    profile: String,
+    new_asset: String,
+    fields: HashMap<(String, String, &'static str), String>,
+    error: String,
+}
+
+impl Draft {
+    fn new(data: &Value, profile: &str) -> Self {
+        let mut draft = Self {
+            data: data.clone(),
+            profile: profile.into(),
+            new_asset: String::new(),
+            fields: HashMap::new(),
+            error: String::new(),
+        };
+        for asset in model::assets(data) {
+            for account in std::iter::once("").chain(ACCOUNTS) {
+                let source = if account.is_empty() {
+                    data[&asset].clone()
+                } else {
+                    model::account_record(&data[&asset], account)
+                };
+                for (field, _) in FIELDS {
+                    if let Some(value) = model::number(&source, field) {
+                        draft
+                            .fields
+                            .insert((asset.clone(), account.into(), field), value.to_string());
+                    }
+                }
+            }
+        }
+        draft
+    }
+
+    fn add(&mut self) {
+        let typed = self.new_asset.trim().to_uppercase();
+        let asset = if typed == "USDT/CNY" || typed == "USDT/USDC" {
+            "USDT"
+        } else {
+            typed.strip_suffix("/USDT").unwrap_or(&typed)
+        };
+        if !model::valid_asset(asset) {
+            self.error = "请输入币种代码，例如 SOL。".into();
+        } else if self.data.get(asset).is_some() {
+            self.error = format!("{asset} 已在表中，请填写当前账户的持仓。");
+        } else {
+            self.data[asset] = if asset == "USDT" {
+                json!({"quote_currency":"CNY"})
+            } else {
+                json!({})
+            };
+            self.new_asset.clear();
+            self.error = format!("已添加 {asset}。行情取决于交易所是否提供该交易对。");
+        }
+    }
+
+    fn clear(&mut self, asset: &str) {
+        if self.profile.is_empty() {
+            self.data.as_object_mut().unwrap().remove(asset);
+            self.fields.retain(|(key, _, _), _| key != asset);
+            if asset == "USDT" {
+                self.data["_balances"] = json!({});
+            }
+        } else {
+            self.fields
+                .retain(|(key, account, _), _| key != asset || account != &self.profile);
+            if asset == "USDT" {
+                if let Some(balances) = self.data["_balances"].as_object_mut() {
+                    balances.remove(&self.profile);
+                }
+            }
+        }
+    }
+
+    fn finish(&self, preferred: &str) -> Result<Value, String> {
+        let mut data = self.data.clone();
+        data["_exchange"] = json!(preferred);
+        for asset in model::assets(&data) {
+            let row = data[&asset].as_object_mut().unwrap();
+            for (key, _) in FIELDS {
+                row.remove(key);
+            }
+            row.remove("accounts");
+        }
+        for ((asset, account, field), value) in &self.fields {
+            if value.trim().is_empty() {
+                continue;
+            }
+            let minimum = if ["quantity", "cost"].contains(field) {
+                0.0
+            } else {
+                1e-12
+            };
+            let amount = value
+                .trim()
+                .replace(',', "")
+                .parse::<f64>()
+                .ok()
+                .filter(|v| (minimum..=1e15).contains(v))
+                .ok_or_else(|| {
+                    format!(
+                        "{}的 {asset} {}数值无效。",
+                        account_label(account),
+                        FIELDS.iter().find(|(key, _)| key == field).unwrap().1
+                    )
+                })?;
+            if account.is_empty() {
+                data[asset][*field] = json!(amount);
+            } else {
+                data[asset]["accounts"][account][*field] = json!(amount);
+            }
+        }
+        Ok(data)
+    }
+}
+
+struct MiniLayout {
+    columns: usize,
+    tile_width: f32,
+    tile_height: f32,
+    width: f32,
+    height: f32,
+}
+
+struct Diary {
+    config: Value,
+    config_error: Option<String>,
+    notice: Option<String>,
+    selection: Arc<Mutex<Selection>>,
+    rx: mpsc::Receiver<Event>,
+    preferred: String,
+    actual: String,
+    view: String,
+    page: usize,
+    quotes: HashMap<String, Quote>,
+    supplemental: HashMap<String, Quote>,
+    chart: Vec<f64>,
+    rate: Option<f64>,
+    fear: Option<(u8, String, i64)>,
+    status: String,
+    editor: Option<Draft>,
+    unlocked: bool,
+    password: Option<String>,
+    bad_password: bool,
+    compact: bool,
+    topmost: bool,
+    zoomed: bool,
+    normal: Option<(egui::Pos2, Vec2)>,
+    zoom_before_compact: bool,
+}
+
+impl Diary {
+    fn new(ctx: &egui::Context) -> Self {
+        let mut fonts = FontDefinitions::default();
+        fonts.font_data.insert(
+            "noto-sc".into(),
+            std::sync::Arc::new(FontData::from_static(include_bytes!(
+                "../assets/NotoSansSC-subset.ttf"
+            ))),
+        );
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .push("noto-sc".into());
+        }
+        ctx.set_fonts(fonts);
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = BG;
+        visuals.window_fill = BG;
+        visuals.extreme_bg_color = Color32::from_rgb(28, 29, 32);
+        visuals.widgets.inactive.bg_fill = Color32::from_gray(21);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 49, 54);
+        ctx.set_visuals(visuals);
+        let (config, config_error) = match model::load() {
+            Ok(value) => (value, None),
+            Err(e) => (json!({}), Some(format!("本机配置读取失败：{e}"))),
+        };
+        let preferred = model::preferred(&config).to_owned();
+        let selection = Arc::new(Mutex::new(Selection {
+            preferred: preferred.clone(),
+            actual: String::new(),
+            assets: model::assets(&config),
+        }));
+        let rx = market::start(selection.clone(), ctx.clone());
+        Self {
+            config,
+            config_error,
+            notice: None,
+            selection,
+            rx,
+            preferred,
+            actual: String::new(),
+            view: String::new(),
+            page: 0,
+            quotes: HashMap::new(),
+            supplemental: HashMap::new(),
+            chart: Vec::new(),
+            rate: None,
+            fear: None,
+            status: "正在连接行情…".into(),
+            editor: None,
+            unlocked: false,
+            password: None,
+            bad_password: false,
+            compact: false,
+            topmost: true,
+            zoomed: false,
+            normal: None,
+            zoom_before_compact: false,
+        }
+    }
+
+    fn event(&mut self, event: Event) {
+        match event {
+            Event::Quotes {
+                preferred,
+                actual,
+                quotes,
+            } if preferred == self.preferred => {
+                if actual != self.actual {
+                    self.chart.clear();
+                }
+                self.actual = actual;
+                self.quotes = quotes;
+                let time = self
+                    .quotes
+                    .values()
+                    .map(|q| q.stamp)
+                    .max()
+                    .map(|stamp| beijing(stamp, "%H:%M:%S"))
+                    .unwrap_or_default();
+                self.status = if self.actual == self.preferred {
+                    format!("{time} · 每秒刷新")
+                } else {
+                    format!(
+                        "{} 暂不可用 · {} 备用 · {time}",
+                        self.preferred, self.actual
+                    )
+                };
+                self.selection.lock().unwrap().actual = self.actual.clone();
+            }
+            Event::Error(preferred) if preferred == self.preferred => {
+                self.status = "报价未更新，正在重试".into()
+            }
+            Event::Supplement(quotes) => self.supplemental = quotes,
+            Event::Rate(rate) => {
+                if rate.is_some() {
+                    self.rate = rate;
+                }
+            }
+            Event::Fear(fear) => {
+                if fear.is_some() {
+                    self.fear = fear;
+                }
+            }
+            Event::Chart {
+                source,
+                asset,
+                points,
+            } if source == self.actual && model::assets(&self.config).first() == Some(&asset) => {
+                self.chart = points
+            }
+            _ => {}
+        }
+    }
+
+    fn choose(&mut self, view: String) {
+        if EXCHANGES.contains(&view.as_str()) && self.preferred != view {
+            let mut next = self.config.clone();
+            next["_exchange"] = json!(view);
+            if self.config_error.is_none() {
+                if let Err(error) = model::save(&next) {
+                    self.notice = Some(format!("保存来源失败：{error}"));
+                    return;
+                }
+            }
+            self.config = next;
+            self.preferred = view.clone();
+            self.actual.clear();
+            self.quotes.clear();
+            self.supplemental.clear();
+            self.chart.clear();
+            self.status = format!("正在连接 {}…", self.preferred);
+            let mut selection = self.selection.lock().unwrap();
+            selection.preferred = self.preferred.clone();
+            selection.actual.clear();
+        }
+        self.view = view;
+        self.page = 0;
+    }
+
+    fn scoped_assets(&self) -> Vec<String> {
+        model::assets(&self.config)
+            .into_iter()
+            .filter(|asset| {
+                self.view.is_empty()
+                    || !model::account_record(&self.config[asset], &self.view)
+                        .as_object()
+                        .unwrap()
+                        .is_empty()
+                    || (asset == "USDT"
+                        && model::number(&self.config["_balances"], &self.view).is_some())
+            })
+            .collect()
+    }
+
+    fn record(&self, asset: &str) -> Value {
+        let mut record = model::shown_position(&self.config[asset], &self.view);
+        if asset == "USDT" && !self.view.is_empty() && model::quantity(&record).is_none() {
+            if let Some(qty) = model::number(&self.config["_balances"], &self.view) {
+                record["quantity"] = json!(qty);
+            }
+        }
+        record
+    }
+
+    fn page_assets(&mut self) -> (Vec<String>, usize) {
+        let assets = self.scoped_assets();
+        let pages = assets.len().div_ceil(PAGE).max(1);
+        self.page = self.page.min(pages - 1);
+        (
+            assets
+                .into_iter()
+                .skip(self.page * PAGE)
+                .take(PAGE)
+                .collect(),
+            pages,
+        )
+    }
+
+    fn open_editor(&mut self) {
+        if self.editor.is_none() && self.config_error.is_none() {
+            self.editor = Some(Draft::new(&self.config, &self.view));
+        }
+    }
+
+    fn mini_layout(&self, assets: &[String], monitor_width: f32) -> MiniLayout {
+        let available = (monitor_width.min(916.0) - 110.0).max(1.0);
+        let columns = assets
+            .len()
+            .min((available / 134.0).floor() as usize)
+            .max(1);
+        let tile_width = (available / columns as f32).min(134.0).floor();
+        let has_value = assets.iter().any(|asset| {
+            let record = self.record(asset);
+            model::number(&record, "cost").is_none() && model::quantity(&record).is_some()
+        });
+        let tile_height = if has_value { 76.0 } else { 61.0 };
+        MiniLayout {
+            columns,
+            tile_width,
+            tile_height,
+            width: tile_width * assets.len().min(columns) as f32 + 94.0,
+            height: tile_height * assets.len().div_ceil(columns).max(1) as f32,
+        }
+    }
+
+    fn mini_geometry(&mut self, ctx: &egui::Context) {
+        let (assets, _) = self.page_assets();
+        let monitor = ctx
+            .input(|input| input.viewport().monitor_size)
+            .unwrap_or(Vec2::new(1280.0, 800.0));
+        let layout = self.mini_layout(&assets, monitor.x);
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+            layout.width,
+            layout.height,
+        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+            (monitor.x - layout.width) / 2.0,
+            (monitor.y - layout.height - 54.0).max(0.0),
+        )));
+    }
+
+    fn minimize(&mut self, ctx: &egui::Context) {
+        self.normal = ctx.input(|input| {
+            let viewport = input.viewport();
+            Some((viewport.outer_rect?.min, viewport.inner_rect?.size()))
+        });
+        self.zoom_before_compact = self.zoomed;
+        self.compact = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(90.0, 60.0)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::AlwaysOnTop,
+        ));
+        self.mini_geometry(ctx);
+    }
+
+    fn restore(&mut self, ctx: &egui::Context) {
+        self.compact = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(784.0, 585.0)));
+        if let Some((position, size)) = self.normal {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.zoom_before_compact));
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.topmost {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        }));
+    }
+
+    fn zoom(&mut self, ctx: &egui::Context) {
+        self.zoomed = !self.zoomed;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.zoomed));
+    }
+
+    fn titlebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, window: egui::Rect) {
+        let source = if self.actual.is_empty() {
+            self.preferred.as_str()
+        } else {
+            self.actual.as_str()
+        };
+        let fallback = if !self.actual.is_empty() && self.actual != self.preferred {
+            " · 备用"
+        } else {
+            ""
+        };
+        let drag = egui::Rect::from_min_max(
+            window.min,
+            egui::pos2(window.right() - 138.0, window.top() + 34.0),
+        );
+        ui.painter().text(
+            window.min + Vec2::new(14.0, 17.0),
+            egui::Align2::LEFT_CENTER,
+            format!("{NAME} · {source} 现货行情{fallback}"),
+            egui::FontId::proportional(12.0),
+            DIM,
+        );
+        let response = ui.interact(
+            drag,
+            ui.id().with("drag header"),
+            egui::Sense::click_and_drag(),
+        );
+        if response.double_clicked() {
+            self.zoom(ctx);
+        }
+        if response.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        for (index, glyph) in ["−", if self.zoomed { "❐" } else { "□" }, "×"]
+            .iter()
+            .enumerate()
+        {
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(window.right() - 138.0 + 46.0 * index as f32, window.top()),
+                Vec2::new(46.0, 34.0),
+            );
+            let control = ui.interact(
+                rect,
+                ui.id().with(("window button", index)),
+                egui::Sense::click(),
+            );
+            if control.hovered() {
+                ui.painter().rect_filled(
+                    rect,
+                    0,
+                    if index == 2 {
+                        Color32::from_rgb(196, 43, 28)
+                    } else {
+                        Color32::from_gray(70)
+                    },
+                );
+            }
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                glyph,
+                egui::FontId::proportional(17.0),
+                INK,
+            );
+            if control.clicked() {
+                match index {
+                    0 => self.minimize(ctx),
+                    1 => self.zoom(ctx),
+                    _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                }
+            }
+        }
+    }
+
+    fn chart_panel(&self, canvas: &Board) {
+        canvas.panel(66.0, 10.0, 489.0, 228.0);
+        let assets = model::assets(&self.config);
+        let asset = assets.first().map(String::as_str);
+        canvas.text(
+            83.0,
+            24.0,
+            asset
+                .map(|a| format!("{a}/{}", currency(a)))
+                .unwrap_or_else(|| "行情走势".into()),
+            20.0,
+            INK,
+        );
+        canvas.text(
+            83.0,
+            54.0,
+            if asset == Some("USDT") {
+                "近 24 小时走势 · 按参考汇率折算"
+            } else {
+                "近 24 小时走势 · 30 分钟收盘价"
+            },
+            12.0,
+            DIM,
+        );
+        canvas.text(
+            83.0,
+            74.0,
+            if asset.is_some() {
+                &self.status
+            } else {
+                "等待添加币种"
+            },
+            11.0,
+            DIM,
+        );
+        if let Some(q) = asset.and_then(|asset| self.quotes.get(asset)) {
+            canvas.text(
+                370.0,
+                24.0,
+                format!(
+                    "24h 涨跌  {:+.2}%\n最高  {:.2}\n最低  {:.2}",
+                    q.change, q.high, q.low
+                ),
+                12.0,
+                INK,
+            );
+        } else {
+            canvas.text(370.0, 24.0, "24h 涨跌  —\n最高  —\n最低  —", 12.0, INK);
+        }
+        for y in [91.0, 122.0, 153.0, 184.0] {
+            for x in (83..538).step_by(6) {
+                canvas.line(
+                    &[(x as f32, y), (x as f32 + 2.0, y)],
+                    Color32::from_gray(72),
+                    1.0,
+                );
+            }
+        }
+        if self.chart.len() > 1 {
+            let min = self.chart.iter().copied().fold(f64::INFINITY, f64::min);
+            let max = self.chart.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let points: Vec<_> = self
+                .chart
+                .iter()
+                .enumerate()
+                .map(|(idx, value)| {
+                    let fraction = idx as f32 / (self.chart.len() - 1) as f32;
+                    let ratio = if max > min {
+                        ((value - min) / (max - min)) as f32
+                    } else {
+                        0.5
+                    };
+                    (83.0 + 455.0 * fraction, 185.0 - 94.0 * ratio)
+                })
+                .collect();
+            canvas.line(&points, INK, 2.0);
+        } else {
+            canvas.text(
+                83.0,
+                112.0,
+                if asset.is_some() {
+                    "正在读取历史行情…"
+                } else {
+                    "添加币种后显示走势"
+                },
+                13.0,
+                DIM,
+            );
+        }
+        canvas.text(83.0, 204.0, "24 小时前", 12.0, DIM);
+        canvas.text(474.0, 204.0, "最近收盘", 12.0, DIM);
+    }
+
+    fn overview(&mut self, ui: &mut egui::Ui, canvas: &Board) {
+        canvas.panel(563.0, 10.0, 211.0, 228.0);
+        canvas.line(
+            &[
+                (585.0, 28.0),
+                (592.0, 35.0),
+                (585.0, 42.0),
+                (578.0, 35.0),
+                (585.0, 28.0),
+            ],
+            INK,
+            1.4,
+        );
+        canvas
+            .painter
+            .circle_filled(canvas.pos(585.0, 35.0), 1.2, INK);
+        canvas.text(600.0, 26.0, "市场概览", 16.0, INK);
+        let mut view = self.view.clone();
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(canvas.rect(672.0, 24.0, 86.0, 23.0)),
+            |ui| {
+                egui::ComboBox::from_id_salt("accounts")
+                    .width(86.0)
+                    .selected_text(account_label(&view))
+                    .show_ui(ui, |ui| {
+                        for account in std::iter::once("").chain(ACCOUNTS) {
+                            ui.selectable_value(
+                                &mut view,
+                                account.to_owned(),
+                                account_label(account),
+                            );
+                        }
+                    });
+            },
+        );
+        if view != self.view {
+            self.choose(view);
+        }
+        canvas.text(581.0, 52.0, "恐惧与贪婪指数", 12.0, DIM);
+        if let Some((score, caption, stamp)) = &self.fear {
+            let label = match caption.as_str() {
+                "Extreme Fear" => "极度恐慌",
+                "Fear" => "恐慌",
+                "Neutral" => "中性",
+                "Greed" => "贪婪",
+                "Extreme Greed" => "极度贪婪",
+                _ => "未知",
+            };
+            canvas.text(581.0, 72.0, format!("{score}/100  {label}"), 17.0, INK);
+            canvas.text(
+                581.0,
+                99.0,
+                format!("Alternative.me · {}", beijing(*stamp * 1000, "%m-%d")),
+                11.0,
+                DIM,
+            );
+        } else {
+            canvas.text(581.0, 72.0, "读取中…", 17.0, INK);
+            canvas.text(581.0, 99.0, "Alternative.me · 每日", 11.0, DIM);
+        }
+        canvas.line(
+            &[(581.0, 121.0), (756.0, 121.0)],
+            Color32::from_gray(81),
+            1.0,
+        );
+        canvas.text(581.0, 129.0, "全部币种总市值", 12.0, DIM);
+        if self.unlocked {
+            let now = chrono::Utc::now().timestamp_millis();
+            let mut prices: HashMap<_, _> = self
+                .supplemental
+                .iter()
+                .filter(|(_, q)| now - q.stamp <= 60_000)
+                .map(|(asset, q)| (asset.clone(), q.price))
+                .collect();
+            prices.extend(
+                self.quotes
+                    .iter()
+                    .filter(|(_, q)| now - q.stamp <= 60_000)
+                    .map(|(asset, q)| (asset.clone(), q.price)),
+            );
+            let (value, count, missing) = model::portfolio(&self.config, &prices, self.rate);
+            let amount = match value {
+                Some(value) if value < 100.0 => format!("≈ ¥ {:.4} 万", value / 10_000.0),
+                Some(value) => format!("≈ ¥ {:.2} 万", value / 10_000.0),
+                None => "≈ ¥ — 万".into(),
+            };
+            canvas.text(581.0, 151.0, amount, 19.0, INK);
+            canvas.text(
+                581.0,
+                181.0,
+                if missing > 0 {
+                    format!("部分估值 · {missing} 个待报价")
+                } else if count == 0 {
+                    "在设置中填写持币数量".into()
+                } else {
+                    format!("已计入 {count} 个币种")
+                },
+                11.0,
+                DIM,
+            );
+        } else {
+            canvas.text(581.0, 151.0, "****", 19.0, INK);
+            canvas.text(581.0, 181.0, "输入密码后查看", 11.0, DIM);
+        }
+        canvas.text(581.0, 205.0, "四账户合计 · 人民币", 11.0, DIM);
+        let label = if self.unlocked { "隐藏" } else { "查看" };
+        if ui
+            .put(
+                canvas.rect(703.0, 200.0, 55.0, 22.0),
+                egui::Button::new(label).fill(Color32::from_gray(21)),
+            )
+            .clicked()
+        {
+            if self.unlocked {
+                self.unlocked = false;
+            } else {
+                self.password = Some(String::new());
+                self.bad_password = false;
+            }
+        }
+    }
+
+    fn card(&self, canvas: &Board, asset: &str, x: f32, y: f32) {
+        canvas.panel(x, y, 232.0, 130.0);
+        canvas.coin(asset, x + 25.0, y + 24.0);
+        canvas.text(
+            x + 45.0,
+            y + 14.0,
+            format!(
+                "{asset}/{}{}",
+                currency(asset),
+                if asset == "USDT" { " 参考" } else { "" }
+            ),
+            13.0,
+            INK,
+        );
+        let position = self.record(asset);
+        let price = self.quotes.get(asset).map(|q| q.price);
+        canvas.text(x + 13.0, y + 42.0, price_text(asset, price), 21.0, INK);
+        let average = model::number(&position, "average")
+            .map(|v| format!("均价 {v:.4}"))
+            .unwrap_or_else(|| "均价 —".into());
+        let value = model::quantity(&position).zip(price).map(|(q, p)| q * p);
+        let info = if model::number(&position, "cost").is_none() {
+            value
+                .map(|v| format!("市值 {v:.2} · {average}"))
+                .unwrap_or(average)
+        } else {
+            average
+        };
+        canvas.detail(x + 13.0, y + 71.0, info, DIM);
+        let (profit, color) = model::pnl(&position, price)
+            .map(|(value, ratio)| {
+                (
+                    format!(
+                        "浮盈浮亏 {value:+.2} {}（{:+.2}%）",
+                        currency(asset),
+                        ratio * 100.0
+                    ),
+                    money_color(value),
+                )
+            })
+            .unwrap_or_else(|| ("浮盈浮亏 —".into(), DIM));
+        canvas.detail(x + 13.0, y + 88.0, profit, color);
+        let watch = model::number(&position, "watch");
+        let reached = watch
+            .zip(price)
+            .is_some_and(|(level, price)| price <= level);
+        let label = watch
+            .map(|level| {
+                let mark = price
+                    .filter(|_| level > 0.0)
+                    .map(|p| {
+                        format!(
+                            " · {} {:+.2}%",
+                            if reached { "已触及" } else { "距离" },
+                            (p / level - 1.0) * 100.0
+                        )
+                    })
+                    .unwrap_or_default();
+                format!("观察价 {level:.4}{mark}")
+            })
+            .unwrap_or_else(|| "观察价 —".into());
+        canvas.detail(
+            x + 13.0,
+            y + 105.0,
+            label,
+            if reached { ALERT } else { DIM },
+        );
+    }
+
+    fn dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let window = ui.max_rect();
+        self.titlebar(ui, ctx, window);
+        let origin = window.min
+            + Vec2::new(
+                ((window.width() - 784.0) / 2.0).max(0.0),
+                34.0 + ((window.height() - 585.0) / 2.0).max(0.0),
+            );
+        let canvas = Board {
+            painter: ui.painter().clone(),
+            origin,
+        };
+        canvas.panel(10.0, 10.0, 48.0, 504.0);
+        canvas
+            .painter
+            .circle_filled(canvas.pos(34.0, 35.0), 14.0, INK);
+        for (y, x) in [(29.0, 31.0), (35.0, 38.0), (41.0, 33.0)] {
+            canvas.line(&[(26.0, y), (42.0, y)], CARD, 1.2);
+            canvas.painter.circle_filled(canvas.pos(x, y), 2.2, CARD);
+        }
+        if ui
+            .interact(
+                canvas.rect(20.0, 21.0, 28.0, 28.0),
+                ui.id().with("settings icon"),
+                egui::Sense::click(),
+            )
+            .on_hover_text("设置")
+            .clicked()
+        {
+            self.open_editor();
+        }
+        canvas.line(&[(20.0, 65.0), (48.0, 65.0)], Color32::from_gray(76), 1.0);
+        canvas.line(
+            &[
+                (29.0, 73.0),
+                (39.0, 73.0),
+                (37.0, 79.0),
+                (40.0, 83.0),
+                (28.0, 83.0),
+                (31.0, 79.0),
+                (29.0, 73.0),
+            ],
+            INK,
+            1.5,
+        );
+        canvas.line(&[(34.0, 83.0), (34.0, 89.0)], INK, 1.5);
+        let pin = if self.topmost { "置顶" } else { "未置顶" };
+        canvas.painter.text(
+            canvas.pos(34.0, 101.0),
+            egui::Align2::CENTER_CENTER,
+            pin,
+            egui::FontId::proportional(11.0),
+            INK,
+        );
+        if ui
+            .interact(
+                canvas.rect(17.0, 69.0, 34.0, 42.0),
+                ui.id().with("pin icon"),
+                egui::Sense::click(),
+            )
+            .clicked()
+        {
+            self.topmost = !self.topmost;
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.topmost {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            }));
+        }
+        self.chart_panel(&canvas);
+        self.overview(ui, &canvas);
+        let (assets, pages) = self.page_assets();
+        if assets.is_empty() {
+            canvas.text(79.0, 271.0, "当前账户暂无持仓", 20.0, INK);
+            canvas.text(
+                79.0,
+                306.0,
+                "打开设置添加币种，或切换到其他账户。",
+                13.0,
+                INK,
+            );
+        }
+        for (index, asset) in assets.iter().enumerate() {
+            self.card(
+                &canvas,
+                asset,
+                66.0 + (index % 3) as f32 * 238.0,
+                246.0 + (index / 3) as f32 * 138.0,
+            );
+        }
+        if ui
+            .put(
+                canvas.rect(649.0, 520.0, 32.0, 23.0),
+                egui::Button::new("◀").fill(Color32::from_gray(21)),
+            )
+            .clicked()
+        {
+            self.page = (self.page + pages - 1) % pages;
+        }
+        canvas.painter.text(
+            canvas.pos(710.0, 532.0),
+            egui::Align2::CENTER_CENTER,
+            format!("{} / {pages}", self.page + 1),
+            egui::FontId::proportional(13.0),
+            INK,
+        );
+        if ui
+            .put(
+                canvas.rect(742.0, 520.0, 32.0, 23.0),
+                egui::Button::new("▶").fill(Color32::from_gray(21)),
+            )
+            .clicked()
+        {
+            self.page = (self.page + 1) % pages;
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::F2)) {
+            self.open_editor();
+        }
+    }
+
+    fn strip(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let (assets, pages) = self.page_assets();
+        let monitor = ctx
+            .input(|input| input.viewport().monitor_size)
+            .unwrap_or(Vec2::new(1280.0, 800.0));
+        let size = self.mini_layout(&assets, monitor.x);
+        let canvas = Board {
+            painter: ui.painter().clone(),
+            origin: ui.max_rect().min,
+        };
+        canvas
+            .painter
+            .rect_filled(canvas.rect(0.0, 0.0, size.width, size.height), 0, CARD);
+        for (index, asset) in assets.iter().enumerate() {
+            let x = (index % size.columns) as f32 * size.tile_width;
+            let y = (index / size.columns) as f32 * size.tile_height;
+            canvas.painter.rect_stroke(
+                canvas.rect(x, y, size.tile_width, size.tile_height),
+                0,
+                Stroke::new(1.0_f32, Color32::from_gray(72)),
+                egui::StrokeKind::Inside,
+            );
+            let price = self.quotes.get(asset).map(|q| q.price);
+            let row = self.record(asset);
+            canvas.text(
+                x + 7.0,
+                y + 2.0,
+                format!("{asset}/{}", currency(asset)),
+                11.0,
+                DIM,
+            );
+            canvas.text(x + 7.0, y + 17.0, price_text(asset, price), 15.0, INK);
+            if let Some((pnl, _)) = model::pnl(&row, price) {
+                canvas.text(
+                    x + 7.0,
+                    y + 39.0,
+                    format!("浮盈亏 {pnl:+.2}"),
+                    11.0,
+                    money_color(pnl),
+                );
+            } else {
+                canvas.text(x + 7.0, y + 39.0, "浮盈亏 —", 11.0, DIM);
+            }
+            if model::number(&row, "cost").is_none() {
+                if let Some((qty, price)) = model::quantity(&row).zip(price) {
+                    canvas.text(
+                        x + 7.0,
+                        y + 56.0,
+                        format!("市值 {:.2}", qty * price),
+                        11.0,
+                        DIM,
+                    );
+                }
+            }
+        }
+        let x = size.width - 94.0;
+        let provider = if self.actual.is_empty() {
+            &self.preferred
+        } else {
+            &self.actual
+        };
+        let stamp = self.quotes.values().map(|q| q.stamp).max();
+        let status = stamp
+            .map(|stamp| {
+                format!(
+                    "{} {}",
+                    if self.actual != self.preferred {
+                        "备用"
+                    } else {
+                        "更新"
+                    },
+                    beijing(stamp, "%H:%M:%S")
+                )
+            })
+            .unwrap_or_else(|| "连接中…".into());
+        canvas.text(x + 7.0, 1.0, status, 11.0, DIM);
+        if ui
+            .put(
+                canvas.rect(x + 7.0, 17.0, 80.0, 22.0),
+                egui::Button::new(RichText::new(format!("展开 · {provider}")).color(CARD))
+                    .fill(INK),
+            )
+            .clicked()
+        {
+            self.restore(ctx);
+        }
+        if pages > 1
+            && ui
+                .put(
+                    canvas.rect(x + 7.0, 41.0, 80.0, 18.0),
+                    egui::Button::new(format!("{}/{} 下一页", self.page + 1, pages)),
+                )
+                .clicked()
+        {
+            self.page = (self.page + 1) % pages;
+            self.mini_geometry(ctx);
+        }
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.restore(ctx);
+        }
+    }
+
+    fn settings(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.editor.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut commit = false;
+        let mut cancel = false;
+        egui::Window::new("自选币种与持仓")
+            .open(&mut open)
+            .default_width(636.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("持仓账户");
+                    egui::ComboBox::from_id_salt("settings profiles")
+                        .selected_text(if draft.profile.is_empty() {
+                            "未分账户"
+                        } else {
+                            account_label(&draft.profile)
+                        })
+                        .show_ui(ui, |ui| {
+                            for account in ACCOUNTS {
+                                ui.selectable_value(
+                                    &mut draft.profile,
+                                    account.into(),
+                                    account_label(account),
+                                );
+                            }
+                            ui.selectable_value(&mut draft.profile, String::new(), "未分账户");
+                        });
+                    ui.label(
+                        RichText::new("切换账户可分别录入，保存时一并生效。")
+                            .small()
+                            .color(DIM),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.new_asset)
+                            .hint_text("例如 SOL")
+                            .desired_width(110.0),
+                    );
+                    if ui.button("添加币种").clicked() {
+                        draft.add();
+                    }
+                });
+                if !draft.error.is_empty() {
+                    ui.label(RichText::new(&draft.error).color(DIM));
+                }
+                let mut removal = None;
+                egui::ScrollArea::vertical()
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("holdings").striped(true).show(ui, |ui| {
+                            ui.strong("交易对");
+                            for (_, label) in FIELDS {
+                                ui.strong(label);
+                            }
+                            ui.end_row();
+                            for asset in model::assets(&draft.data) {
+                                ui.label(format!("{asset}/{}", currency(&asset)));
+                                for (field, _) in FIELDS {
+                                    let value = draft
+                                        .fields
+                                        .entry((asset.clone(), draft.profile.clone(), field))
+                                        .or_default();
+                                    ui.add(egui::TextEdit::singleline(value).desired_width(90.0));
+                                }
+                                if ui
+                                    .small_button(if draft.profile.is_empty() {
+                                        "删除币种"
+                                    } else {
+                                        "清空"
+                                    })
+                                    .clicked()
+                                {
+                                    removal = Some(asset);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    });
+                if let Some(asset) = removal {
+                    draft.clear(&asset);
+                }
+                ui.horizontal(|ui| {
+                    cancel = ui.button("取消").clicked();
+                    commit = ui.button("保存").clicked();
+                });
+            });
+        if commit {
+            match draft
+                .finish(&self.preferred)
+                .and_then(|value| model::save(&value).map(|()| value))
+            {
+                Ok(value) => {
+                    let previous = model::assets(&self.config).first().cloned();
+                    self.config = value;
+                    let assets = model::assets(&self.config);
+                    if assets.first() != previous.as_ref() {
+                        self.chart.clear();
+                    }
+                    self.selection.lock().unwrap().assets = assets;
+                    self.page = 0;
+                    return;
+                }
+                Err(e) => draft.error = format!("保存失败：{e}"),
+            }
+        }
+        if open && !cancel {
+            self.editor = Some(draft);
+        }
+    }
+
+    fn password_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut password) = self.password.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut submit = false;
+        let mut cancel = false;
+        egui::Window::new("查看总市值")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label("请输入密码");
+                let entry = ui.add(
+                    egui::TextEdit::singleline(&mut password)
+                        .password(true)
+                        .desired_width(155.0),
+                );
+                if self.bad_password {
+                    ui.colored_label(ALERT, "密码错误");
+                }
+                submit = ui.button("确认").clicked()
+                    || (entry.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+                cancel = ui.button("取消").clicked();
+            });
+        if cancel || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            return;
+        }
+        if submit && password == "123" {
+            self.unlocked = true;
+            return;
+        }
+        if submit {
+            self.bad_password = true;
+            password.clear();
+        }
+        if open {
+            self.password = Some(password);
+        }
+    }
+}
+
+impl eframe::App for Diary {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        while let Ok(event) = self.rx.try_recv() {
+            self.event(event);
+        }
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(BG).inner_margin(0))
+            .show(ctx, |ui| {
+                if self.compact {
+                    self.strip(ui, ctx);
+                } else {
+                    if let Some(error) = &self.config_error {
+                        ui.colored_label(ALERT, error);
+                    }
+                    if let Some(notice) = &self.notice {
+                        ui.colored_label(ALERT, notice);
+                    }
+                    self.dashboard(ui, ctx);
+                }
+            });
+        if !self.compact {
+            self.settings(ctx);
+            self.password_dialog(ctx);
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+}

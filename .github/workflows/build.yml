@@ -1,0 +1,41 @@
+name: 构建安装包
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - shell: pwsh
+        run: |
+          $iss = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path -LiteralPath $iss)) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
+          }
+          $exe = (Resolve-Path 'target/release/virtual-diary.exe').Path
+          $dist = (New-Item -ItemType Directory -Force -Path dist).FullName
+          & $iss "/DBuildExe=$exe" "/DReleaseDirectory=$dist" packaging/windows.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: virtual-diary-windows-x64
+          path: dist/*.exe
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable
+      - run: cargo test --locked
+      - run: bash packaging/macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: virtual-diary-macos-universal
+          path: dist/*.pkg

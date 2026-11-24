@@ -1,0 +1,31 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export MACOSX_DEPLOYMENT_TARGET=11.0
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+cargo build --locked --release --target aarch64-apple-darwin
+cargo build --locked --release --target x86_64-apple-darwin
+target="${CARGO_TARGET_DIR:-$PWD/target}"
+stage="$target/virtual-diary-macos-stage"
+app="$stage/虚拟日记.app/Contents"
+mkdir -p "$app/MacOS" "$app/Resources" dist
+lipo -create "$target/aarch64-apple-darwin/release/virtual-diary" \
+    "$target/x86_64-apple-darwin/release/virtual-diary" -output "$app/MacOS/virtual-diary"
+cp assets/app-icon.icns assets/OFL.txt "$app/Resources/"
+cat > "$app/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>virtual-diary</string>
+  <key>CFBundleIdentifier</key><string>local.btc.desktop.quote</string>
+  <key>CFBundleName</key><string>虚拟日记</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>app-icon.icns</string>
+  <key>CFBundleShortVersionString</key><string>2.0.0</string>
+  <key>CFBundleVersion</key><string>2.0.0</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+</dict></plist>
+PLIST
+codesign --force --sign - "$stage/虚拟日记.app"
+pkgbuild --root "$stage" --identifier local.btc.desktop.quote --version 2.0.0 \
+    --install-location /Applications "dist/虚拟日记-macOS-安装包.pkg"
