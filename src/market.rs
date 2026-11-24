@@ -477,6 +477,7 @@ pub fn start(
         thread::spawn(move || {
             let agent = agent();
             let mut fx_at = Instant::now();
+            let mut reference_at = Instant::now();
             let mut fear_at = Instant::now();
             loop {
                 if Instant::now() >= fx_at {
@@ -496,15 +497,20 @@ pub fn start(
                         .filter(|v| *v > 0.0);
                     if let Some(rate) = rate {
                         *fx.lock().unwrap() = Some(rate);
+                        reference_at = Instant::now();
                     }
                     fx_at = Instant::now()
                         + Duration::from_secs(if rate.is_some() { 1800 } else { 30 });
-                    let usd = *fx.lock().unwrap();
+                }
+                let usd = *fx.lock().unwrap();
+                if usd.is_some() && Instant::now() >= reference_at {
                     let reference = ["Binance", "Gate"].into_iter().find_map(|source| {
                         quotes(&agent, source, &["USDT".into()], usd)
                             .get("USDT")
                             .map(|q| q.price)
                     });
+                    reference_at = Instant::now()
+                        + Duration::from_secs(if reference.is_some() { 30 } else { 10 });
                     if !emit(&tx, &ctx, Event::Rate(reference)) {
                         break;
                     }

@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod glass;
 mod market;
 mod model;
 
@@ -22,6 +23,8 @@ const BG: Color32 = Color32::from_rgb(40, 41, 45);
 const CARD: Color32 = Color32::from_rgb(34, 34, 34);
 const DIM: Color32 = Color32::from_rgb(181, 181, 181);
 const INK: Color32 = Color32::from_gray(247);
+const BUTTON_TEXT: Color32 = Color32::from_gray(219);
+const WINDOW_BUTTON_WIDTH: f32 = 46.0;
 const GAIN: Color32 = Color32::from_rgb(100, 220, 155);
 const LOSS: Color32 = Color32::from_rgb(120, 186, 255);
 const ALERT: Color32 = Color32::from_rgb(255, 136, 136);
@@ -42,6 +45,7 @@ fn main() -> eframe::Result<()> {
             .with_icon(icon)
             .with_inner_size([784.0, 585.0])
             .with_min_inner_size([784.0, 585.0])
+            .with_transparent(true)
             .with_decorations(false)
             .with_always_on_top(),
         ..Default::default()
@@ -88,6 +92,49 @@ fn money_color(value: f64) -> Color32 {
     } else {
         DIM
     }
+}
+
+fn action(label: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(label.into()).color(BUTTON_TEXT)).fill(Color32::from_gray(21))
+}
+
+fn close_control(ui: &mut egui::Ui, rect: egui::Rect) -> bool {
+    let response = ui.interact(rect, ui.id().with("close control"), egui::Sense::click());
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, 0, Color32::from_rgb(196, 43, 28));
+    }
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "×",
+        egui::FontId::proportional(17.0),
+        BUTTON_TEXT,
+    );
+    response.on_hover_text("关闭").clicked()
+}
+
+fn popup_frame() -> Frame {
+    Frame::new().fill(BG).corner_radius(16).inner_margin(10)
+}
+
+fn popup_header(ui: &mut egui::Ui, title: &str) -> bool {
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), egui::Sense::hover());
+    ui.painter().text(
+        rect.left_center() + Vec2::new(4.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        title,
+        egui::FontId::proportional(13.0),
+        INK,
+    );
+    close_control(
+        ui,
+        egui::Rect::from_min_max(
+            egui::pos2(rect.right() - WINDOW_BUTTON_WIDTH, rect.top()),
+            rect.max,
+        ),
+    )
 }
 
 struct Board {
@@ -370,6 +417,8 @@ struct Diary {
     topmost: bool,
     zoomed: bool,
     normal: Option<(egui::Pos2, Vec2)>,
+    compact_position: Option<egui::Pos2>,
+    glass: Arc<Mutex<glass::Glass>>,
     zoom_before_compact: bool,
 }
 
@@ -396,6 +445,10 @@ impl Diary {
         visuals.extreme_bg_color = Color32::from_rgb(28, 29, 32);
         visuals.widgets.inactive.bg_fill = Color32::from_gray(21);
         visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 49, 54);
+        visuals.widgets.inactive.fg_stroke.color = BUTTON_TEXT;
+        visuals.widgets.hovered.fg_stroke.color = BUTTON_TEXT;
+        visuals.widgets.active.fg_stroke.color = BUTTON_TEXT;
+        visuals.selection.stroke.color = BUTTON_TEXT;
         ctx.set_theme(egui::Theme::Dark);
         ctx.set_visuals(visuals);
         let (config, config_error) = match model::load() {
@@ -433,6 +486,8 @@ impl Diary {
             topmost: true,
             zoomed: false,
             normal: None,
+            compact_position: None,
+            glass: Arc::new(Mutex::new(glass::Glass::default())),
             zoom_before_compact: false,
         }
     }
@@ -556,7 +611,7 @@ impl Diary {
     }
 
     fn open_editor(&mut self) {
-        if self.editor.is_none() && self.config_error.is_none() {
+        if self.editor.is_none() && self.password.is_none() && self.config_error.is_none() {
             self.editor = Some(Draft::new(&self.config, &self.view));
         }
     }
@@ -582,7 +637,7 @@ impl Diary {
         }
     }
 
-    fn mini_geometry(&mut self, ctx: &egui::Context) {
+    fn mini_geometry(&mut self, ctx: &egui::Context, place: bool) {
         let (assets, _) = self.page_assets();
         let monitor = ctx
             .input(|input| input.viewport().monitor_size)
@@ -592,10 +647,15 @@ impl Diary {
             layout.width,
             layout.height,
         )));
-        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-            (monitor.x - layout.width) / 2.0,
-            (monitor.y - layout.height - 54.0).max(0.0),
-        )));
+        if place {
+            let position = self.compact_position.unwrap_or_else(|| {
+                egui::pos2(
+                    (monitor.x - layout.width) / 2.0,
+                    (monitor.y - layout.height - 54.0).max(0.0),
+                )
+            });
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+        }
     }
 
     fn minimize(&mut self, ctx: &egui::Context) {
@@ -610,10 +670,11 @@ impl Diary {
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
             egui::WindowLevel::AlwaysOnTop,
         ));
-        self.mini_geometry(ctx);
+        self.mini_geometry(ctx, true);
     }
 
     fn restore(&mut self, ctx: &egui::Context) {
+        self.compact_position = ctx.input(|input| input.viewport().outer_rect.map(|rect| rect.min));
         self.compact = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(784.0, 585.0)));
         if let Some((position, size)) = self.normal {
@@ -646,7 +707,10 @@ impl Diary {
         };
         let drag = egui::Rect::from_min_max(
             window.min,
-            egui::pos2(window.right() - 138.0, window.top() + 34.0),
+            egui::pos2(
+                window.right() - 3.0 * WINDOW_BUTTON_WIDTH,
+                window.top() + 34.0,
+            ),
         );
         ui.painter().text(
             window.min + Vec2::new(14.0, 17.0),
@@ -666,13 +730,16 @@ impl Diary {
         if response.drag_started() {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
-        for (index, glyph) in ["−", if self.zoomed { "❐" } else { "□" }, "×"]
+        for (index, glyph) in ["−", if self.zoomed { "❐" } else { "□" }]
             .iter()
             .enumerate()
         {
             let rect = egui::Rect::from_min_size(
-                egui::pos2(window.right() - 138.0 + 46.0 * index as f32, window.top()),
-                Vec2::new(46.0, 34.0),
+                egui::pos2(
+                    window.right() - 3.0 * WINDOW_BUTTON_WIDTH + WINDOW_BUTTON_WIDTH * index as f32,
+                    window.top(),
+                ),
+                Vec2::new(WINDOW_BUTTON_WIDTH, 34.0),
             );
             let control = ui.interact(
                 rect,
@@ -680,33 +747,31 @@ impl Diary {
                 egui::Sense::click(),
             );
             if control.hovered() {
-                ui.painter().rect_filled(
-                    rect,
-                    0,
-                    if index == 2 {
-                        Color32::from_rgb(196, 43, 28)
-                    } else {
-                        Color32::from_gray(70)
-                    },
-                );
+                ui.painter().rect_filled(rect, 0, Color32::from_gray(70));
             }
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 glyph,
                 egui::FontId::proportional(17.0),
-                INK,
+                BUTTON_TEXT,
             );
             if control.clicked() {
                 match index {
                     0 => self.minimize(ctx),
                     1 => self.zoom(ctx),
-                    _ => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    _ => unreachable!(),
                 }
             }
         }
+        let close = egui::Rect::from_min_max(
+            egui::pos2(window.right() - WINDOW_BUTTON_WIDTH, window.top()),
+            egui::pos2(window.right(), window.top() + 34.0),
+        );
+        if close_control(ui, close) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
-
     fn chart_panel(&self, canvas: &Board) {
         canvas.panel(66.0, 10.0, 489.0, 228.0);
         let assets = model::assets(&self.config);
@@ -890,7 +955,13 @@ impl Diary {
             canvas.text(
                 581.0,
                 181.0,
-                if missing > 0 {
+                if missing > 0 && count == 0 {
+                    if self.rate.is_none() && !prices.contains_key("USDT") {
+                        "等待人民币折算汇率".into()
+                    } else {
+                        format!("{missing} 个币种待报价")
+                    }
+                } else if missing > 0 {
                     format!("部分估值 · {missing} 个待报价")
                 } else if count == 0 {
                     "在设置中填写持币数量".into()
@@ -907,16 +978,14 @@ impl Diary {
         canvas.text(581.0, 205.0, "四账户合计 · 人民币", 11.0, DIM);
         let label = if self.unlocked { "隐藏" } else { "查看" };
         if ui
-            .put(
-                canvas.rect(703.0, 200.0, 55.0, 22.0),
-                egui::Button::new(label).fill(Color32::from_gray(21)),
-            )
+            .put(canvas.rect(703.0, 200.0, 55.0, 22.0), action(label))
             .clicked()
         {
             if self.unlocked {
                 self.unlocked = false;
             } else {
                 self.password = Some(String::new());
+                ui.memory_mut(|memory| memory.request_focus(egui::Id::new("total password input")));
                 self.bad_password = false;
             }
         }
@@ -1082,10 +1151,7 @@ impl Diary {
             );
         }
         if ui
-            .put(
-                canvas.rect(649.0, 520.0, 32.0, 23.0),
-                egui::Button::new("◀").fill(Color32::from_gray(21)),
-            )
+            .put(canvas.rect(649.0, 520.0, 32.0, 23.0), action("◀"))
             .clicked()
         {
             self.page = (self.page + pages - 1) % pages;
@@ -1098,10 +1164,7 @@ impl Diary {
             INK,
         );
         if ui
-            .put(
-                canvas.rect(742.0, 520.0, 32.0, 23.0),
-                egui::Button::new("▶").fill(Color32::from_gray(21)),
-            )
+            .put(canvas.rect(742.0, 520.0, 32.0, 23.0), action("▶"))
             .clicked()
         {
             self.page = (self.page + 1) % pages;
@@ -1121,9 +1184,23 @@ impl Diary {
             painter: ui.painter().clone(),
             origin: ui.max_rect().min,
         };
-        canvas
-            .painter
-            .rect_filled(canvas.rect(0.0, 0.0, size.width, size.height), 0, CARD);
+        let drag_width = (size.width - 94.0).max(1.0);
+        let drag = if assets.is_empty() {
+            canvas.rect(0.0, 0.0, size.width, 16.0)
+        } else {
+            canvas.rect(0.0, 0.0, drag_width, size.height)
+        };
+        if ui
+            .interact(drag, ui.id().with("compact drag"), egui::Sense::drag())
+            .drag_started()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        canvas.painter.rect_filled(
+            canvas.rect(0.0, 0.0, size.width, size.height),
+            0,
+            Color32::from_rgba_unmultiplied(34, 34, 34, 204),
+        );
         for (index, asset) in assets.iter().enumerate() {
             let x = (index % size.columns) as f32 * size.tile_width;
             let y = (index / size.columns) as f32 * size.tile_height;
@@ -1190,8 +1267,7 @@ impl Diary {
         if ui
             .put(
                 canvas.rect(x + 7.0, 17.0, 80.0, 22.0),
-                egui::Button::new(RichText::new(format!("展开 · {provider}")).color(CARD))
-                    .fill(INK),
+                action(format!("展开 · {provider}")),
             )
             .clicked()
         {
@@ -1201,16 +1277,24 @@ impl Diary {
             && ui
                 .put(
                     canvas.rect(x + 7.0, 41.0, 80.0, 18.0),
-                    egui::Button::new(format!("{}/{} 下一页", self.page + 1, pages)),
+                    action(format!("{}/{} 下一页", self.page + 1, pages)),
                 )
                 .clicked()
         {
             self.page = (self.page + 1) % pages;
-            self.mini_geometry(ctx);
+            self.mini_geometry(ctx, false);
         }
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.restore(ctx);
         }
+    }
+
+    fn modal(&self, ctx: &egui::Context, name: &str) -> egui::Modal {
+        let id = egui::Id::new(name);
+        glass::Glass::backdrop(ctx, id, &self.glass);
+        egui::Modal::new(id)
+            .frame(popup_frame())
+            .backdrop_color(Color32::from_black_alpha(126))
     }
 
     fn settings(&mut self, ctx: &egui::Context) {
@@ -1221,142 +1305,111 @@ impl Diary {
         let mut commit = false;
         let mut cancel = false;
         let card = || Frame::new().fill(CARD).corner_radius(16).inner_margin(12);
-        egui::Window::new("自选币种与持仓")
-            .title_bar(false)
-            .default_width(636.0)
-            .resizable(false)
-            .frame(Frame::new().fill(BG).corner_radius(16).inner_margin(10))
-            .show(ctx, |ui| {
-                ui.set_min_width(620.0);
+        self.modal(ctx, "settings modal").show(ctx, |ui| {
+            ui.set_min_width(650.0);
+            open = !popup_header(ui, "自选币种与持仓");
+            ui.add_space(6.0);
+            card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("自选币种与持仓").color(INK).size(13.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let close = ui.add_sized([34.0, 24.0], egui::Button::new("×").frame(false));
-                        open = !close.on_hover_text("关闭").clicked();
-                    });
+                    ui.label(RichText::new("持仓账户").color(INK));
+                    egui::ComboBox::from_id_salt("settings profiles")
+                        .selected_text(if draft.profile.is_empty() {
+                            "未分账户"
+                        } else {
+                            account_label(&draft.profile)
+                        })
+                        .show_ui(ui, |ui| {
+                            for account in ACCOUNTS {
+                                ui.selectable_value(
+                                    &mut draft.profile,
+                                    account.into(),
+                                    account_label(account),
+                                );
+                            }
+                            ui.selectable_value(&mut draft.profile, String::new(), "未分账户");
+                        });
+                    ui.label(
+                        RichText::new("切换账户可分别录入，保存时一并生效。")
+                            .small()
+                            .color(DIM),
+                    );
                 });
-                ui.add_space(6.0);
-                card().show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("持仓账户").color(INK));
-                        egui::ComboBox::from_id_salt("settings profiles")
-                            .selected_text(if draft.profile.is_empty() {
-                                "未分账户"
-                            } else {
-                                account_label(&draft.profile)
-                            })
-                            .show_ui(ui, |ui| {
-                                for account in ACCOUNTS {
-                                    ui.selectable_value(
-                                        &mut draft.profile,
-                                        account.into(),
-                                        account_label(account),
-                                    );
-                                }
-                                ui.selectable_value(&mut draft.profile, String::new(), "未分账户");
-                            });
-                        ui.label(
-                            RichText::new("切换账户可分别录入，保存时一并生效。")
-                                .small()
-                                .color(DIM),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut draft.new_asset)
-                                .hint_text("例如 SOL")
-                                .desired_width(110.0),
-                        );
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("添加币种").color(LOSS))
-                                    .fill(Color32::from_gray(21)),
-                            )
-                            .clicked()
-                        {
-                            draft.add();
-                        }
-                    });
-                    if !draft.error.is_empty() {
-                        ui.label(RichText::new(&draft.error).color(DIM));
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.new_asset)
+                            .hint_text("例如 SOL")
+                            .desired_width(110.0),
+                    );
+                    if ui.add(action("添加币种")).clicked() {
+                        draft.add();
                     }
                 });
-                ui.add_space(8.0);
-                let mut removal = None;
-                card().show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    egui::ScrollArea::vertical()
-                        .max_height(286.0)
-                        .show(ui, |ui| {
-                            egui::Grid::new("holdings")
-                                .spacing([9.0, 7.0])
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new("交易对").color(DIM));
-                                    for (_, label) in FIELDS {
-                                        ui.label(RichText::new(label).color(DIM));
+                if !draft.error.is_empty() {
+                    ui.label(RichText::new(&draft.error).color(DIM));
+                }
+            });
+            ui.add_space(8.0);
+            let mut removal = None;
+            card().show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let font = egui::TextStyle::Monospace.resolve(ui.style());
+                let field_width = ui.fonts(|fonts| {
+                    fonts
+                        .layout_no_wrap("000000000000".into(), font, BUTTON_TEXT)
+                        .size()
+                        .x
+                }) + 12.0;
+                egui::ScrollArea::vertical()
+                    .max_height(286.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("holdings")
+                            .spacing([9.0, 7.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("交易对").color(DIM));
+                                for (_, label) in FIELDS {
+                                    ui.label(RichText::new(label).color(DIM));
+                                }
+                                ui.end_row();
+                                for asset in model::assets(&draft.data) {
+                                    ui.label(
+                                        RichText::new(format!("{asset}/{}", currency(&asset)))
+                                            .color(INK),
+                                    );
+                                    for (field, _) in FIELDS {
+                                        let value = draft
+                                            .fields
+                                            .entry((asset.clone(), draft.profile.clone(), field))
+                                            .or_default();
+                                        ui.add_sized(
+                                            [field_width, 22.0],
+                                            egui::TextEdit::singleline(value)
+                                                .font(egui::TextStyle::Monospace)
+                                                .desired_width(field_width),
+                                        );
+                                    }
+                                    let label = if draft.profile.is_empty() {
+                                        "删除币种"
+                                    } else {
+                                        "清空"
+                                    };
+                                    if ui.add(action(label).small()).clicked() {
+                                        removal = Some(asset);
                                     }
                                     ui.end_row();
-                                    for asset in model::assets(&draft.data) {
-                                        ui.label(
-                                            RichText::new(format!("{asset}/{}", currency(&asset)))
-                                                .color(INK),
-                                        );
-                                        for (field, _) in FIELDS {
-                                            let value = draft
-                                                .fields
-                                                .entry((
-                                                    asset.clone(),
-                                                    draft.profile.clone(),
-                                                    field,
-                                                ))
-                                                .or_default();
-                                            ui.add(
-                                                egui::TextEdit::singleline(value)
-                                                    .desired_width(90.0),
-                                            );
-                                        }
-                                        let label = if draft.profile.is_empty() {
-                                            "删除币种"
-                                        } else {
-                                            "清空"
-                                        };
-                                        if ui
-                                            .add(
-                                                egui::Button::new(RichText::new(label).color(LOSS))
-                                                    .small()
-                                                    .fill(Color32::from_gray(21)),
-                                            )
-                                            .clicked()
-                                        {
-                                            removal = Some(asset);
-                                        }
-                                        ui.end_row();
-                                    }
-                                });
-                        });
-                });
-                if let Some(asset) = removal {
-                    draft.clear(&asset);
-                }
-                ui.add_space(8.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    commit = ui
-                        .add_sized(
-                            [58.0, 24.0],
-                            egui::Button::new(RichText::new("保存").color(LOSS))
-                                .fill(Color32::from_gray(21)),
-                        )
-                        .clicked();
-                    cancel = ui
-                        .add_sized(
-                            [58.0, 24.0],
-                            egui::Button::new(RichText::new("取消").color(LOSS))
-                                .fill(Color32::from_gray(21)),
-                        )
-                        .clicked();
-                });
+                                }
+                            });
+                    });
             });
+            if let Some(asset) = removal {
+                draft.clear(&asset);
+            }
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                commit = ui.add_sized([58.0, 24.0], action("保存")).clicked();
+                cancel = ui.add_sized([58.0, 24.0], action("取消")).clicked();
+            });
+        });
         if commit {
             match draft
                 .finish(&self.preferred)
@@ -1388,26 +1441,23 @@ impl Diary {
         let mut open = true;
         let mut submit = false;
         let mut cancel = false;
-        egui::Window::new("查看总市值")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.label("请输入密码");
-                let entry = ui.add(
-                    egui::TextEdit::singleline(&mut password)
-                        .password(true)
-                        .desired_width(155.0),
-                );
-                if self.bad_password {
-                    ui.colored_label(ALERT, "密码错误");
-                }
-                submit = ui.button("确认").clicked()
-                    || (entry.lost_focus()
-                        && ui.input(|input| input.key_pressed(egui::Key::Enter)));
-                cancel = ui.button("取消").clicked();
-            });
+        self.modal(ctx, "password modal").show(ctx, |ui| {
+            ui.set_min_width(230.0);
+            open = !popup_header(ui, "查看总市值");
+            ui.label("请输入密码");
+            ui.add(
+                egui::TextEdit::singleline(&mut password)
+                    .id(egui::Id::new("total password input"))
+                    .password(true)
+                    .desired_width(155.0),
+            );
+            if self.bad_password {
+                ui.colored_label(ALERT, "密码错误");
+            }
+            submit = ui.add(action("确认")).clicked()
+                || ui.input(|input| input.key_pressed(egui::Key::Enter));
+            cancel = ui.add(action("取消")).clicked();
+        });
         if cancel || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             return;
         }
@@ -1426,12 +1476,29 @@ impl Diary {
 }
 
 impl eframe::App for Diary {
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        if let (Some(gl), Ok(mut glass)) = (gl, self.glass.lock()) {
+            glass.release(gl);
+        }
+    }
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         while let Ok(event) = self.rx.try_recv() {
             self.event(event);
         }
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG).inner_margin(0))
+            .frame(
+                Frame::new()
+                    .fill(if self.compact {
+                        Color32::TRANSPARENT
+                    } else {
+                        BG
+                    })
+                    .inner_margin(0),
+            )
             .show(ctx, |ui| {
                 if self.compact {
                     self.strip(ui, ctx);
