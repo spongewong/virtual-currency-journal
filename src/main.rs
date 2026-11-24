@@ -412,6 +412,7 @@ struct Diary {
     editor: Option<Draft>,
     unlocked: bool,
     password: Option<String>,
+    password_needs_focus: bool,
     bad_password: bool,
     compact: bool,
     topmost: bool,
@@ -481,6 +482,7 @@ impl Diary {
             editor: None,
             unlocked: false,
             password: None,
+            password_needs_focus: false,
             bad_password: false,
             compact: false,
             topmost: true,
@@ -985,7 +987,7 @@ impl Diary {
                 self.unlocked = false;
             } else {
                 self.password = Some(String::new());
-                ui.memory_mut(|memory| memory.request_focus(egui::Id::new("total password input")));
+                self.password_needs_focus = true;
                 self.bad_password = false;
             }
         }
@@ -1441,16 +1443,20 @@ impl Diary {
         let mut open = true;
         let mut submit = false;
         let mut cancel = false;
+        let needs_focus = std::mem::take(&mut self.password_needs_focus);
         self.modal(ctx, "password modal").show(ctx, |ui| {
             ui.set_min_width(230.0);
             open = !popup_header(ui, "查看总市值");
             ui.label("请输入密码");
-            ui.add(
+            let input = ui.add(
                 egui::TextEdit::singleline(&mut password)
                     .id(egui::Id::new("total password input"))
                     .password(true)
                     .desired_width(155.0),
             );
+            if needs_focus {
+                input.request_focus();
+            }
             if self.bad_password {
                 ui.colored_label(ALERT, "密码错误");
             }
@@ -1467,6 +1473,7 @@ impl Diary {
         }
         if submit {
             self.bad_password = true;
+            self.password_needs_focus = true;
             password.clear();
         }
         if open {
