@@ -1219,87 +1219,136 @@ impl Diary {
         let mut open = true;
         let mut commit = false;
         let mut cancel = false;
+        let card = || Frame::new().fill(CARD).corner_radius(16).inner_margin(12);
         egui::Window::new("自选币种与持仓")
-            .open(&mut open)
+            .title_bar(false)
             .default_width(636.0)
-            .resizable(true)
+            .resizable(false)
+            .frame(Frame::new().fill(BG).corner_radius(16).inner_margin(10))
             .show(ctx, |ui| {
+                ui.set_min_width(620.0);
                 ui.horizontal(|ui| {
-                    ui.label("持仓账户");
-                    egui::ComboBox::from_id_salt("settings profiles")
-                        .selected_text(if draft.profile.is_empty() {
-                            "未分账户"
-                        } else {
-                            account_label(&draft.profile)
-                        })
-                        .show_ui(ui, |ui| {
-                            for account in ACCOUNTS {
-                                ui.selectable_value(
-                                    &mut draft.profile,
-                                    account.into(),
-                                    account_label(account),
-                                );
-                            }
-                            ui.selectable_value(&mut draft.profile, String::new(), "未分账户");
-                        });
-                    ui.label(
-                        RichText::new("切换账户可分别录入，保存时一并生效。")
-                            .small()
-                            .color(DIM),
-                    );
+                    ui.label(RichText::new("自选币种与持仓").color(INK).size(13.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let close = ui.add_sized([34.0, 24.0], egui::Button::new("×").frame(false));
+                        open = !close.on_hover_text("关闭").clicked();
+                    });
                 });
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.new_asset)
-                            .hint_text("例如 SOL")
-                            .desired_width(110.0),
-                    );
-                    if ui.button("添加币种").clicked() {
-                        draft.add();
+                ui.add_space(6.0);
+                card().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("持仓账户").color(INK));
+                        egui::ComboBox::from_id_salt("settings profiles")
+                            .selected_text(if draft.profile.is_empty() {
+                                "未分账户"
+                            } else {
+                                account_label(&draft.profile)
+                            })
+                            .show_ui(ui, |ui| {
+                                for account in ACCOUNTS {
+                                    ui.selectable_value(
+                                        &mut draft.profile,
+                                        account.into(),
+                                        account_label(account),
+                                    );
+                                }
+                                ui.selectable_value(&mut draft.profile, String::new(), "未分账户");
+                            });
+                        ui.label(
+                            RichText::new("切换账户可分别录入，保存时一并生效。")
+                                .small()
+                                .color(DIM),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.new_asset)
+                                .hint_text("例如 SOL")
+                                .desired_width(110.0),
+                        );
+                        if ui
+                            .add(egui::Button::new("添加币种").fill(Color32::from_gray(21)))
+                            .clicked()
+                        {
+                            draft.add();
+                        }
+                    });
+                    if !draft.error.is_empty() {
+                        ui.label(RichText::new(&draft.error).color(DIM));
                     }
                 });
-                if !draft.error.is_empty() {
-                    ui.label(RichText::new(&draft.error).color(DIM));
-                }
+                ui.add_space(8.0);
                 let mut removal = None;
-                egui::ScrollArea::vertical()
-                    .max_height(300.0)
-                    .show(ui, |ui| {
-                        egui::Grid::new("holdings").striped(true).show(ui, |ui| {
-                            ui.strong("交易对");
-                            for (_, label) in FIELDS {
-                                ui.strong(label);
-                            }
-                            ui.end_row();
-                            for asset in model::assets(&draft.data) {
-                                ui.label(format!("{asset}/{}", currency(&asset)));
-                                for (field, _) in FIELDS {
-                                    let value = draft
-                                        .fields
-                                        .entry((asset.clone(), draft.profile.clone(), field))
-                                        .or_default();
-                                    ui.add(egui::TextEdit::singleline(value).desired_width(90.0));
-                                }
-                                if ui
-                                    .small_button(if draft.profile.is_empty() {
-                                        "删除币种"
-                                    } else {
-                                        "清空"
-                                    })
-                                    .clicked()
-                                {
-                                    removal = Some(asset);
-                                }
-                                ui.end_row();
-                            }
+                card().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .max_height(286.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("holdings")
+                                .spacing([9.0, 7.0])
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("交易对").color(DIM));
+                                    for (_, label) in FIELDS {
+                                        ui.label(RichText::new(label).color(DIM));
+                                    }
+                                    ui.end_row();
+                                    for asset in model::assets(&draft.data) {
+                                        ui.label(
+                                            RichText::new(format!("{asset}/{}", currency(&asset)))
+                                                .color(INK),
+                                        );
+                                        for (field, _) in FIELDS {
+                                            let value = draft
+                                                .fields
+                                                .entry((
+                                                    asset.clone(),
+                                                    draft.profile.clone(),
+                                                    field,
+                                                ))
+                                                .or_default();
+                                            ui.add(
+                                                egui::TextEdit::singleline(value)
+                                                    .desired_width(90.0),
+                                            );
+                                        }
+                                        let label = if draft.profile.is_empty() {
+                                            "删除币种"
+                                        } else {
+                                            "清空"
+                                        };
+                                        if ui
+                                            .add(
+                                                egui::Button::new(label)
+                                                    .small()
+                                                    .fill(Color32::from_gray(21)),
+                                            )
+                                            .clicked()
+                                        {
+                                            removal = Some(asset);
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
                         });
-                    });
+                });
                 if let Some(asset) = removal {
                     draft.clear(&asset);
                 }
-                ui.horizontal(|ui| {
-                    cancel = ui.button("取消").clicked();
-                    commit = ui.button("保存").clicked();
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    commit = ui
+                        .add_sized(
+                            [58.0, 24.0],
+                            egui::Button::new("保存").fill(Color32::from_gray(21)),
+                        )
+                        .clicked();
+                    cancel = ui
+                        .add_sized(
+                            [58.0, 24.0],
+                            egui::Button::new("取消").fill(Color32::from_gray(21)),
+                        )
+                        .clicked();
                 });
             });
         if commit {
