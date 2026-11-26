@@ -25,6 +25,7 @@ pub struct Selection {
     pub actual: String,
     pub assets: Vec<String>,
     pub chart_asset: String,
+    pub chart_revision: u64,
 }
 
 pub enum Event {
@@ -38,6 +39,7 @@ pub enum Event {
     Rate(Option<f64>),
     Fear(Option<(u8, String, i64)>),
     Chart {
+        revision: u64,
         requested: String,
         source: String,
         asset: String,
@@ -592,7 +594,7 @@ pub fn start(
     }
     thread::spawn(move || {
         let agent = agent();
-        let mut previous = (String::new(), String::new());
+        let mut previous = (String::new(), String::new(), 0);
         let mut next = Instant::now();
         loop {
             let choice = selection.lock().unwrap().clone();
@@ -601,7 +603,7 @@ pub fn start(
             } else {
                 choice.actual
             };
-            let key = (requested, choice.chart_asset);
+            let key = (requested, choice.chart_asset, choice.chart_revision);
             if !key.1.is_empty() && (previous != key || Instant::now() >= next) {
                 let rate = *fx.lock().unwrap();
                 let mut source = key.0.clone();
@@ -622,6 +624,7 @@ pub fn start(
                     &tx,
                     &ctx,
                     Event::Chart {
+                        revision: key.2,
                         requested: key.0,
                         source,
                         asset: key.1,

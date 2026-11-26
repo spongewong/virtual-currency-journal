@@ -479,6 +479,7 @@ impl Diary {
             actual: String::new(),
             assets,
             chart_asset: chart_asset.clone(),
+            chart_revision: 0,
         }));
         let rx = market::start(selection.clone(), ctx.clone());
         Self {
@@ -527,7 +528,8 @@ impl Diary {
                 } else {
                     &self.actual
                 };
-                if &actual != previous_source {
+                let source_changed = &actual != previous_source;
+                if source_changed {
                     self.chart.clear();
                 }
                 self.actual = actual;
@@ -547,7 +549,9 @@ impl Diary {
                         self.preferred, self.actual
                     )
                 };
-                self.selection.lock().unwrap().actual = self.actual.clone();
+                let mut selection = self.selection.lock().unwrap();
+                selection.actual = self.actual.clone();
+                selection.chart_revision += u64::from(source_changed);
             }
             Event::Error(preferred) if preferred == self.preferred => {
                 self.status = "报价未更新，正在重试".into()
@@ -564,11 +568,13 @@ impl Diary {
                 }
             }
             Event::Chart {
+                revision,
                 requested,
                 source,
                 asset,
                 candles,
             } if asset == self.chart_asset
+                && revision == self.selection.lock().unwrap().chart_revision
                 && &requested
                     == if self.actual.is_empty() {
                         &self.preferred
@@ -602,6 +608,7 @@ impl Diary {
             let mut selection = self.selection.lock().unwrap();
             selection.preferred = self.preferred.clone();
             selection.actual.clear();
+            selection.chart_revision += 1;
         }
         self.view = view;
         self.page = 0;
@@ -828,7 +835,11 @@ impl Diary {
         }
         self.chart_asset = base.into();
         self.chart.clear();
-        self.selection.lock().unwrap().chart_asset = base.into();
+        {
+            let mut selection = self.selection.lock().unwrap();
+            selection.chart_asset = base.into();
+            selection.chart_revision += 1;
+        }
         if self.config_error.is_none() {
             let mut next = self.config.clone();
             next["_chart_asset"] = json!(base);
