@@ -24,6 +24,7 @@ pub struct Selection {
     pub preferred: String,
     pub actual: String,
     pub assets: Vec<String>,
+    pub chart_asset: String,
 }
 
 pub enum Event {
@@ -37,9 +38,10 @@ pub enum Event {
     Rate(Option<f64>),
     Fear(Option<(u8, String, i64)>),
     Chart {
+        requested: String,
         source: String,
         asset: String,
-        points: Vec<f64>,
+        candles: Vec<Candle>,
     },
 }
 
@@ -251,70 +253,120 @@ fn quotes(agent: &ureq::Agent, market: &str, assets: &[String], fx: Option<f64>)
         .collect()
 }
 
-fn history(agent: &ureq::Agent, market: &str, asset: &str, fx: Option<f64>) -> Vec<f64> {
+#[derive(Clone, Copy, Debug)]
+pub struct Candle {
+    pub stamp: i64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+}
+
+fn parse_candle(row: &Value, market: &str, inverse_rate: Option<f64>) -> Option<Candle> {
+    let (fields, time_scale) = if market == "Gate" {
+        ([5, 3, 4, 2], 1000)
+    } else {
+        ([1, 2, 3, 4], 1)
+    };
+    let price = |index: usize| float(&row[index]).filter(|value| *value > 0.0);
+    let [open, high, low, close] = fields;
+    let mut candle = Candle {
+        stamp: (float(&row[0])? as i64).checked_mul(time_scale)?,
+        open: price(open)?,
+        high: price(high)?,
+        low: price(low)?,
+        close: price(close)?,
+    };
+    if candle.high < candle.open.max(candle.close) || candle.low > candle.open.min(candle.close) {
+        return None;
+    }
+    if let Some(rate) = inverse_rate {
+        candle.open = rate / candle.open;
+        candle.close = rate / candle.close;
+        (candle.low, candle.high) = (rate / candle.high, rate / candle.low);
+    }
+    Some(candle)
+}
+
+fn okx_candles(agent: &ureq::Agent, asset: &str) -> Vec<Value> {
+    let pair = symbol(asset, "-");
+    let mut rows = Vec::new();
+    let mut cursor = String::new();
+    for _ in 0..3 {
+        let mut params = vec![("instId", pair.as_str()), ("bar", "30m"), ("limit", "300")];
+        if !cursor.is_empty() {
+            params.push(("after", cursor.as_str()));
+        }
+        let Some(page) = OKX.into_iter().find_map(|host| {
+            let result = get(agent, &format!("{host}/market/candles"), &params)?;
+            result["data"]
+                .as_array()
+                .filter(|rows| !rows.is_empty())
+                .cloned()
+        }) else {
+            break;
+        };
+        let Some(oldest) = page
+            .iter()
+            .filter_map(|row| float(&row[0]).map(|v| v as i64))
+            .min()
+        else {
+            break;
+        };
+        let next = oldest.to_string();
+        if next == cursor {
+            break;
+        }
+        rows.extend(page);
+        cursor = next;
+    }
+    rows
+}
+
+fn history(agent: &ureq::Agent, market: &str, asset: &str, fx: Option<f64>) -> Vec<Candle> {
+    let inverse_rate = if asset == "USDT" {
+        let Some(rate) = fx else { return Vec::new() };
+        Some(rate)
+    } else {
+        None
+    };
     let rows = match market {
-        "OKX" => OKX.into_iter().find_map(|host| {
-            let data = get(
-                agent,
-                &format!("{host}/market/candles"),
-                &[
-                    ("instId", &symbol(asset, "-")),
-                    ("bar", "30m"),
-                    ("limit", "50"),
-                ],
-            )?;
-            data["data"].as_array().cloned()
-        }),
+        "OKX" => okx_candles(agent, asset),
         "Gate" => get(
             agent,
             &format!("{GATE}/spot/candlesticks"),
             &[
                 ("currency_pair", &symbol(asset, "_")),
                 ("interval", "30m"),
-                ("limit", "50"),
+                ("limit", "900"),
             ],
         )
-        .and_then(|v| v.as_array().cloned()),
-        _ => {
-            let end =
-                (Utc::now().timestamp_millis().div_euclid(1_800_000) * 1_800_000 - 1).to_string();
-            BINANCE.into_iter().find_map(|host| {
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default(),
+        _ => BINANCE
+            .into_iter()
+            .find_map(|host| {
                 get(
                     agent,
                     &format!("{host}/api/v3/klines"),
                     &[
                         ("symbol", &symbol(asset, "")),
                         ("interval", "30m"),
-                        ("limit", "49"),
-                        ("endTime", &end),
+                        ("limit", "900"),
                     ],
                 )?
                 .as_array()
                 .cloned()
             })
-        }
+            .unwrap_or_default(),
     };
-    let mut points: Vec<_> = rows
-        .unwrap_or_default()
+    let mut candles: Vec<_> = rows
         .iter()
-        .filter_map(|row| {
-            let (index, complete) = match market {
-                "OKX" => (4, row[8] == "1"),
-                "Gate" => (2, row[7] == "true"),
-                _ => (4, true),
-            };
-            if !complete {
-                return None;
-            }
-            let value = float(&row[index]).filter(|v| *v > 0.0)?;
-            Some((
-                float(&row[0])? as i64,
-                if asset == "USDT" { fx? / value } else { value },
-            ))
-        })
+        .filter_map(|row| parse_candle(row, market, inverse_rate))
         .collect();
-    points.sort_by_key(|entry| entry.0);
-    points.into_iter().map(|entry| entry.1).collect()
+    candles.sort_unstable_by_key(|candle| candle.stamp);
+    candles.dedup_by_key(|candle| candle.stamp);
+    candles
 }
 
 fn emit(tx: &mpsc::Sender<Event>, ctx: &eframe::egui::Context, event: Event) -> bool {
@@ -544,25 +596,39 @@ pub fn start(
         let mut next = Instant::now();
         loop {
             let choice = selection.lock().unwrap().clone();
-            if let Some(asset) = choice.assets.first().filter(|_| !choice.actual.is_empty()) {
-                let key = (choice.actual, asset.clone());
-                if previous != key || Instant::now() >= next {
-                    let rate = *fx.lock().unwrap();
-                    let points = history(&agent, &key.0, &key.1, rate);
-                    next = Instant::now()
-                        + Duration::from_secs(if points.is_empty() { 10 } else { 60 });
-                    previous = key.clone();
-                    if !emit(
-                        &tx,
-                        &ctx,
-                        Event::Chart {
-                            source: key.0,
-                            asset: key.1,
-                            points,
-                        },
-                    ) {
-                        break;
+            let requested = if choice.actual.is_empty() {
+                choice.preferred
+            } else {
+                choice.actual
+            };
+            let key = (requested, choice.chart_asset);
+            if !key.1.is_empty() && (previous != key || Instant::now() >= next) {
+                let rate = *fx.lock().unwrap();
+                let mut source = key.0.clone();
+                let mut candles = history(&agent, &source, &key.1, rate);
+                if candles.is_empty() {
+                    for fallback in EXCHANGES.into_iter().filter(|market| *market != key.0) {
+                        candles = history(&agent, fallback, &key.1, rate);
+                        if !candles.is_empty() {
+                            source = fallback.into();
+                            break;
+                        }
                     }
+                }
+                next =
+                    Instant::now() + Duration::from_secs(if candles.is_empty() { 10 } else { 30 });
+                previous = key.clone();
+                if !emit(
+                    &tx,
+                    &ctx,
+                    Event::Chart {
+                        requested: key.0,
+                        source,
+                        asset: key.1,
+                        candles,
+                    },
+                ) {
+                    break;
                 }
             }
             thread::sleep(Duration::from_millis(250));
@@ -574,6 +640,20 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn normalizes_candle_fields_and_inverts_usdt_range() {
+        let gate = serde_json::json!(["1700000000", "100", "4", "5", "2", "3", "50", "true"]);
+        let okx = serde_json::json!(["1700000000000", "3", "5", "2", "4"]);
+        let binance = serde_json::json!([1700000000000_i64, "3", "5", "2", "4"]);
+        for (market, row) in [("Gate", gate), ("OKX", okx), ("Binance", binance)] {
+            let candle = parse_candle(&row, market, Some(10.0)).unwrap();
+            assert_eq!(candle.stamp, 1700000000000);
+            assert_eq!(
+                [candle.open, candle.high, candle.low, candle.close],
+                [10.0 / 3.0, 5.0, 2.0, 2.5]
+            );
+        }
+    }
     #[test]
     fn parses_three_exchanges() {
         let now = Utc::now().timestamp_millis();

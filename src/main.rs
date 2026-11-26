@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod chart;
 mod glass;
 mod market;
 mod model;
@@ -405,7 +406,10 @@ struct Diary {
     page: usize,
     quotes: HashMap<String, Quote>,
     supplemental: HashMap<String, Quote>,
-    chart: Vec<f64>,
+    chart: chart::Chart,
+    chart_asset: String,
+    chart_input: String,
+    chart_error: Option<String>,
     rate: Option<f64>,
     fear: Option<(u8, String, i64)>,
     status: String,
@@ -432,12 +436,18 @@ impl Diary {
                 "../assets/NotoSansSC-subset.ttf"
             ))),
         );
+        fonts.font_data.insert(
+            "noto-sc-chart".into(),
+            Arc::new(FontData::from_static(include_bytes!(
+                "../assets/NotoSansSC-chart.ttf"
+            ))),
+        );
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
             fonts
                 .families
                 .entry(family)
                 .or_default()
-                .push("noto-sc".into());
+                .extend(["noto-sc".into(), "noto-sc-chart".into()]);
         }
         ctx.set_fonts(fonts);
         let mut visuals = egui::Visuals::dark();
@@ -457,10 +467,18 @@ impl Diary {
             Err(e) => (json!({}), Some(format!("本机配置读取失败：{e}"))),
         };
         let preferred = model::preferred(&config).to_owned();
+        let assets = model::assets(&config);
+        let chart_asset = config["_chart_asset"]
+            .as_str()
+            .filter(|asset| model::valid_asset(asset))
+            .map(str::to_owned)
+            .or_else(|| assets.first().cloned())
+            .unwrap_or_default();
         let selection = Arc::new(Mutex::new(Selection {
             preferred: preferred.clone(),
             actual: String::new(),
-            assets: model::assets(&config),
+            assets,
+            chart_asset: chart_asset.clone(),
         }));
         let rx = market::start(selection.clone(), ctx.clone());
         Self {
@@ -475,7 +493,10 @@ impl Diary {
             page: 0,
             quotes: HashMap::new(),
             supplemental: HashMap::new(),
-            chart: Vec::new(),
+            chart: chart::Chart::default(),
+            chart_input: chart_asset.clone(),
+            chart_asset,
+            chart_error: None,
             rate: None,
             fear: None,
             status: "正在连接行情…".into(),
@@ -501,7 +522,12 @@ impl Diary {
                 actual,
                 quotes,
             } if preferred == self.preferred => {
-                if actual != self.actual {
+                let previous_source = if self.actual.is_empty() {
+                    &self.preferred
+                } else {
+                    &self.actual
+                };
+                if &actual != previous_source {
                     self.chart.clear();
                 }
                 self.actual = actual;
@@ -538,11 +564,19 @@ impl Diary {
                 }
             }
             Event::Chart {
+                requested,
                 source,
                 asset,
-                points,
-            } if source == self.actual && model::assets(&self.config).first() == Some(&asset) => {
-                self.chart = points
+                candles,
+            } if asset == self.chart_asset
+                && &requested
+                    == if self.actual.is_empty() {
+                        &self.preferred
+                    } else {
+                        &self.actual
+                    } =>
+            {
+                self.chart.update(source, candles);
             }
             _ => {}
         }
@@ -774,97 +808,128 @@ impl Diary {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
-    fn chart_panel(&self, canvas: &Board) {
-        canvas.panel(66.0, 10.0, 489.0, 228.0);
-        let assets = model::assets(&self.config);
-        let asset = assets.first().map(String::as_str);
-        canvas.text(
-            83.0,
-            24.0,
-            asset
-                .map(|a| format!("{a}/{}", currency(a)))
-                .unwrap_or_else(|| "行情走势".into()),
-            20.0,
-            INK,
-        );
-        canvas.text(
-            83.0,
-            54.0,
-            if asset == Some("USDT") {
-                "近 24 小时走势 · 按参考汇率折算"
-            } else {
-                "近 24 小时走势 · 30 分钟收盘价"
-            },
-            12.0,
-            DIM,
-        );
-        canvas.text(
-            83.0,
-            74.0,
-            if asset.is_some() {
-                &self.status
-            } else {
-                "等待添加币种"
-            },
-            11.0,
-            DIM,
-        );
-        if let Some(q) = asset.and_then(|asset| self.quotes.get(asset)) {
-            canvas.text(
-                370.0,
-                24.0,
-                format!(
-                    "24h 涨跌  {:+.2}%\n最高  {:.2}\n最低  {:.2}",
-                    q.change, q.high, q.low
-                ),
-                12.0,
-                INK,
-            );
-        } else {
-            canvas.text(370.0, 24.0, "24h 涨跌  —\n最高  —\n最低  —", 12.0, INK);
+    fn select_chart_asset(&mut self, input: &str) {
+        let input = input.trim().to_uppercase();
+        let base = input
+            .strip_suffix("/USDT")
+            .or_else(|| input.strip_suffix("/CNY"))
+            .unwrap_or(&input);
+        if !model::valid_asset(base)
+            || (input.ends_with("/CNY") && base != "USDT")
+            || (input.ends_with("/USDT") && base == "USDT")
+        {
+            self.chart_error = Some("请输入币种代码，例如 ETH".into());
+            return;
         }
-        for y in [91.0, 122.0, 153.0, 184.0] {
-            for x in (83..538).step_by(6) {
-                canvas.line(
-                    &[(x as f32, y), (x as f32 + 2.0, y)],
-                    Color32::from_gray(72),
-                    1.0,
-                );
+        self.chart_error = None;
+        self.chart_input = base.into();
+        if self.chart_asset == base {
+            return;
+        }
+        self.chart_asset = base.into();
+        self.chart.clear();
+        self.selection.lock().unwrap().chart_asset = base.into();
+        if self.config_error.is_none() {
+            let mut next = self.config.clone();
+            next["_chart_asset"] = json!(base);
+            match model::save(&next) {
+                Ok(()) => self.config = next,
+                Err(error) => self.notice = Some(format!("保存图表币种失败：{error}")),
             }
         }
-        if self.chart.len() > 1 {
-            let min = self.chart.iter().copied().fold(f64::INFINITY, f64::min);
-            let max = self.chart.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let points: Vec<_> = self
-                .chart
-                .iter()
-                .enumerate()
-                .map(|(idx, value)| {
-                    let fraction = idx as f32 / (self.chart.len() - 1) as f32;
-                    let ratio = if max > min {
-                        ((value - min) / (max - min)) as f32
+    }
+
+    fn chart_panel(&mut self, ui: &mut egui::Ui, canvas: &Board) {
+        canvas.panel(66.0, 10.0, 489.0, 228.0);
+        let mut selected = None;
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(canvas.rect(82.0, 22.0, 118.0, 24.0)),
+            |ui| {
+                egui::ComboBox::from_id_salt("chart coin")
+                    .width(104.0)
+                    .truncate()
+                    .selected_text(if self.chart_asset.is_empty() {
+                        "选择币种".into()
                     } else {
-                        0.5
-                    };
-                    (83.0 + 455.0 * fraction, 185.0 - 94.0 * ratio)
-                })
-                .collect();
-            canvas.line(&points, INK, 2.0);
-        } else {
-            canvas.text(
-                83.0,
-                112.0,
-                if asset.is_some() {
-                    "正在读取历史行情…"
-                } else {
-                    "添加币种后显示走势"
-                },
-                13.0,
-                DIM,
-            );
+                        format!("{}/{}", self.chart_asset, currency(&self.chart_asset))
+                    })
+                    .show_ui(ui, |ui| {
+                        for asset in model::assets(&self.config) {
+                            let label = format!("{asset}/{}", currency(&asset));
+                            if ui
+                                .selectable_label(asset == self.chart_asset, label)
+                                .clicked()
+                            {
+                                selected = Some(asset);
+                            }
+                        }
+                    });
+            },
+        );
+        let edit = ui.put(
+            canvas.rect(207.0, 22.0, 123.0, 22.0),
+            egui::TextEdit::singleline(&mut self.chart_input)
+                .hint_text("输入币种")
+                .char_limit(25),
+        );
+        if ui
+            .put(canvas.rect(337.0, 22.0, 47.0, 22.0), action("切换"))
+            .clicked()
+            || (edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+        {
+            selected = Some(self.chart_input.clone());
         }
-        canvas.text(83.0, 204.0, "24 小时前", 12.0, DIM);
-        canvas.text(474.0, 204.0, "最近收盘", 12.0, DIM);
+        if let Some(asset) = selected {
+            self.select_chart_asset(&asset);
+        }
+        let zoom_in = ui
+            .put(canvas.rect(448.0, 22.0, 23.0, 22.0), action("+"))
+            .on_hover_text("放大")
+            .clicked();
+        let zoom_out = ui
+            .put(canvas.rect(475.0, 22.0, 23.0, 22.0), action("−"))
+            .on_hover_text("缩小")
+            .clicked();
+        if ui
+            .put(canvas.rect(502.0, 22.0, 37.0, 22.0), action("重置"))
+            .clicked()
+        {
+            self.chart.reset_zoom();
+        }
+        if zoom_in || zoom_out {
+            self.chart.zoom(zoom_in);
+        }
+        let plot = canvas.rect(82.0, 90.0, 382.0, 117.0);
+        let area = ui.interact(plot, ui.id().with("candlestick plot"), egui::Sense::hover());
+        if area.hovered() {
+            let scroll = ui.input(|input| input.raw_scroll_delta.y);
+            if scroll != 0.0 {
+                self.chart.zoom(scroll > 0.0);
+            }
+        }
+        let quote = (self.actual == self.chart.source())
+            .then(|| self.quotes.get(&self.chart_asset))
+            .flatten();
+        let status = if let Some(error) = &self.chart_error {
+            error.clone()
+        } else if self.chart.source().is_empty() {
+            "30 分钟 K 线".into()
+        } else if self.chart_asset == "USDT" {
+            format!("30 分钟 K 线 · {} · 人民币参考折算", self.chart.source())
+        } else if let Some(quote) = quote {
+            format!(
+                "30m · {} · 24h {:+.2}% · 高 {} · 低 {}",
+                self.chart.source(),
+                quote.change,
+                chart::price(quote.high),
+                chart::price(quote.low)
+            )
+        } else {
+            format!("30 分钟 K 线 · {}", self.chart.source())
+        };
+        canvas.text(83.0, 51.0, status, 11.0, DIM);
+        self.chart
+            .draw(canvas, plot, area.hover_pos(), self.chart_asset.is_empty());
     }
 
     fn overview(&mut self, ui: &mut egui::Ui, canvas: &Board) {
@@ -1131,7 +1196,7 @@ impl Diary {
                 egui::WindowLevel::Normal
             }));
         }
-        self.chart_panel(&canvas);
+        self.chart_panel(ui, &canvas);
         self.overview(ui, &canvas);
         let (assets, pages) = self.page_assets();
         if assets.is_empty() {
@@ -1418,11 +1483,12 @@ impl Diary {
                 .and_then(|value| model::save(&value).map(|()| value))
             {
                 Ok(value) => {
-                    let previous = model::assets(&self.config).first().cloned();
                     self.config = value;
                     let assets = model::assets(&self.config);
-                    if assets.first() != previous.as_ref() {
-                        self.chart.clear();
+                    if self.chart_asset.is_empty() {
+                        if let Some(first) = assets.first() {
+                            self.select_chart_asset(first);
+                        }
                     }
                     self.selection.lock().unwrap().assets = assets;
                     self.page = 0;
