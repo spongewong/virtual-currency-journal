@@ -989,6 +989,7 @@ impl Diary {
             |ui| {
                 egui::ComboBox::from_id_salt("chart period")
                     .width(88.0)
+                    .height(280.0)
                     .selected_text(period.label())
                     .show_ui(ui, |ui| {
                         for option in Period::ALL {
