@@ -1,4 +1,8 @@
-use crate::{beijing, market::Candle, Board, DIM, GAIN, INK, LOSS};
+use crate::{
+    beijing,
+    market::{Candle, Period},
+    Board, DIM, GAIN, INK, LOSS,
+};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Stroke};
 
 const EMA_STYLES: [(usize, Color32, f32); 4] = [
@@ -66,12 +70,25 @@ impl Chart {
         };
     }
 
-    pub fn draw(&self, canvas: &Board, plot: Rect, pointer: Option<Pos2>, empty: bool) {
+    pub fn draw(
+        &self,
+        canvas: &Board,
+        plot: Rect,
+        pointer: Option<Pos2>,
+        empty: bool,
+        period: Period,
+    ) {
+        let time_format = period.time_format();
         let font = FontId::proportional(10.0);
         let pixels = canvas.painter.ctx().pixels_per_point();
         let (support, resistance) = levels(&self.candles);
         for (i, (period, color, width)) in EMA_STYLES.into_iter().enumerate() {
             let x = 17.0 + 74.0 * i as f32;
+            let color = if self.candles.is_empty() || self.candles.len() > period {
+                color
+            } else {
+                Color32::from_gray(119)
+            };
             canvas.line(&[(x, 67.0), (x + 12.0, 67.0)], color, width / pixels);
             canvas.text(x + 17.0, 60.0, format!("EMA{period}"), 10.0, color);
         }
@@ -196,7 +213,7 @@ impl Chart {
         canvas.painter.text(
             pos2(plot.left(), plot.bottom() + 5.0),
             Align2::LEFT_TOP,
-            beijing(visible[0].stamp, "%m-%d %H:%M"),
+            beijing(visible[0].stamp, time_format),
             font.clone(),
             DIM,
         );
@@ -207,7 +224,7 @@ impl Chart {
             if self.failed {
                 "旧行情 · 重试中".into()
             } else {
-                beijing(last.stamp, "%m-%d %H:%M")
+                beijing(last.stamp, time_format)
             },
             font.clone(),
             DIM,
@@ -218,7 +235,7 @@ impl Chart {
             painter.vline(x(index), plot.y_range(), Stroke::new(0.65_f32, DIM));
             let details = format!(
                 "{}  开 {}  高 {}  低 {}  收 {}",
-                beijing(bar.stamp, "%m-%d %H:%M"),
+                beijing(bar.stamp, time_format),
                 price(bar.open),
                 price(bar.high),
                 price(bar.low),

@@ -9,7 +9,7 @@ use chrono::{DateTime, FixedOffset};
 use eframe::egui::{
     self, Color32, FontData, FontDefinitions, FontFamily, Frame, RichText, Stroke, Vec2,
 };
-use market::{Event, Quote, Selection};
+use market::{Event, Period, Quote, Selection};
 use model::{account_label, ACCOUNTS, EXCHANGES, FIELDS};
 use serde_json::{json, Value};
 use std::{
@@ -408,6 +408,7 @@ struct Diary {
     supplemental: HashMap<String, Quote>,
     chart: chart::Chart,
     chart_asset: String,
+    chart_period: Period,
     chart_input: String,
     chart_error: Option<String>,
     chart_fullscreen: bool,
@@ -475,12 +476,17 @@ impl Diary {
             .map(str::to_owned)
             .or_else(|| assets.first().cloned())
             .unwrap_or_default();
+        let chart_period = Period::ALL
+            .into_iter()
+            .find(|period| config["_chart_period"].as_str() == Some(period.id()))
+            .unwrap_or_default();
         let selection = Arc::new(Mutex::new(Selection {
             preferred: preferred.clone(),
             actual: String::new(),
             assets,
             chart_asset: chart_asset.clone(),
             chart_revision: 0,
+            chart_period,
         }));
         let rx = market::start(selection.clone(), ctx.clone());
         Self {
@@ -498,6 +504,7 @@ impl Diary {
             chart: chart::Chart::default(),
             chart_input: chart_asset.clone(),
             chart_asset,
+            chart_period,
             chart_error: None,
             chart_fullscreen: false,
             rate: None,
@@ -842,12 +849,31 @@ impl Diary {
             selection.chart_asset = base.into();
             selection.chart_revision += 1;
         }
+        self.save_chart_preferences();
+    }
+
+    fn set_chart_period(&mut self, period: Period) {
+        if self.chart_period == period {
+            return;
+        }
+        self.chart_period = period;
+        self.chart.clear();
+        {
+            let mut selection = self.selection.lock().unwrap();
+            selection.chart_period = period;
+            selection.chart_revision += 1;
+        }
+        self.save_chart_preferences();
+    }
+
+    fn save_chart_preferences(&mut self) {
         if self.config_error.is_none() {
             let mut next = self.config.clone();
-            next["_chart_asset"] = json!(base);
+            next["_chart_asset"] = json!(self.chart_asset);
+            next["_chart_period"] = json!(self.chart_period.id());
             match model::save(&next) {
                 Ok(()) => self.config = next,
-                Err(error) => self.notice = Some(format!("保存图表币种失败：{error}")),
+                Err(error) => self.notice = Some(format!("保存图表设置失败：{error}")),
             }
         }
     }
@@ -957,29 +983,54 @@ impl Diary {
                 self.chart.zoom(scroll > 0.0);
             }
         }
+        let mut period = self.chart_period;
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(canvas.rect(bounds.width() - 104.0, 38.0, 88.0, 22.0)),
+            |ui| {
+                egui::ComboBox::from_id_salt("chart period")
+                    .width(88.0)
+                    .selected_text(period.label())
+                    .show_ui(ui, |ui| {
+                        for option in Period::ALL {
+                            ui.selectable_value(&mut period, option, option.label());
+                        }
+                    });
+            },
+        );
+        self.set_chart_period(period);
         let quote = (self.actual == self.chart.source())
             .then(|| self.quotes.get(&self.chart_asset))
             .flatten();
         let status = if let Some(error) = &self.chart_error {
             error.clone()
         } else if self.chart.source().is_empty() {
-            "30 分钟 K 线".into()
+            format!("{} K 线", period.label())
         } else if self.chart_asset == "USDT" {
-            format!("30 分钟 K 线 · {} · 人民币参考折算", self.chart.source())
+            format!(
+                "{} K 线 · {} · 人民币参考折算",
+                period.label(),
+                self.chart.source()
+            )
         } else if let Some(quote) = quote {
             format!(
-                "30m · {} · 24h {:+.2}% · 高 {} · 低 {}",
+                "{} · {} · 24h {:+.2}% · 高 {} · 低 {}",
+                period.label(),
                 self.chart.source(),
                 quote.change,
                 chart::price(quote.high),
                 chart::price(quote.low)
             )
         } else {
-            format!("30 分钟 K 线 · {}", self.chart.source())
+            format!("{} K 线 · {}", period.label(), self.chart.source())
         };
         canvas.text(17.0, 41.0, status, 11.0, DIM);
-        self.chart
-            .draw(&canvas, plot, area.hover_pos(), self.chart_asset.is_empty());
+        self.chart.draw(
+            &canvas,
+            plot,
+            area.hover_pos(),
+            self.chart_asset.is_empty(),
+            period,
+        );
     }
 
     fn overview(&mut self, ui: &mut egui::Ui, canvas: &Board) {

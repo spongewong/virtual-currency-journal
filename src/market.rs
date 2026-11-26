@@ -1,5 +1,5 @@
 use crate::model::EXCHANGES;
-use chrono::Utc;
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -26,6 +26,7 @@ pub struct Selection {
     pub assets: Vec<String>,
     pub chart_asset: String,
     pub chart_revision: u64,
+    pub chart_period: Period,
 }
 
 pub enum Event {
@@ -255,6 +256,148 @@ fn quotes(agent: &ureq::Agent, market: &str, assets: &[String], fx: Option<f64>)
         .collect()
 }
 
+const DAY_MS: i64 = 86_400_000;
+const HISTORY_LIMIT: usize = 900;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Period {
+    Second,
+    Minute,
+    FiveMinutes,
+    #[default]
+    HalfHour,
+    Hour,
+    FourHours,
+    Day,
+    FourDays,
+    Week,
+    Month,
+    FourMonths,
+    Year,
+}
+
+impl Period {
+    pub const ALL: [Self; 12] = [
+        Self::Second,
+        Self::Minute,
+        Self::FiveMinutes,
+        Self::HalfHour,
+        Self::Hour,
+        Self::FourHours,
+        Self::Day,
+        Self::FourDays,
+        Self::Week,
+        Self::Month,
+        Self::FourMonths,
+        Self::Year,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Second => "1秒钟",
+            Self::Minute => "1分钟",
+            Self::FiveMinutes => "5分钟",
+            Self::HalfHour => "30分钟",
+            Self::Hour => "1小时",
+            Self::FourHours => "4小时",
+            Self::Day => "1日",
+            Self::FourDays => "4日",
+            Self::Week => "1周",
+            Self::Month => "1月",
+            Self::FourMonths => "4月",
+            Self::Year => "1年",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Second => "1s",
+            Self::Minute => "1m",
+            Self::FiveMinutes => "5m",
+            Self::HalfHour => "30m",
+            Self::Hour => "1h",
+            Self::FourHours => "4h",
+            Self::Day => "1d",
+            Self::FourDays => "4d",
+            Self::Week => "1w",
+            Self::Month => "1M",
+            Self::FourMonths => "4M",
+            Self::Year => "1y",
+        }
+    }
+
+    pub fn time_format(self) -> &'static str {
+        match self {
+            Self::Second => "%H:%M:%S",
+            Self::Day | Self::FourDays | Self::Week => "%Y-%m-%d",
+            Self::Month | Self::FourMonths => "%Y-%m",
+            Self::Year => "%Y",
+            _ => "%m-%d %H:%M",
+        }
+    }
+
+    fn interval(self, market: &str) -> Option<&'static str> {
+        let base = match self {
+            Self::FourDays => Self::Day,
+            Self::FourMonths | Self::Year => Self::Month,
+            _ => self,
+        };
+        match (market, base) {
+            ("OKX", Self::Second) => None,
+            ("Gate", Self::Week) => Some("7d"),
+            ("Gate", Self::Month) => Some("30d"),
+            ("OKX", Self::Hour) => Some("1H"),
+            ("OKX", Self::FourHours) => Some("4H"),
+            ("OKX", Self::Day) => Some("1Dutc"),
+            ("OKX", Self::Week) => Some("1Wutc"),
+            ("OKX", Self::Month) => Some("1Mutc"),
+            _ => Some(base.id()),
+        }
+    }
+
+    fn bucket(self, stamp: i64) -> Option<i64> {
+        match self {
+            Self::FourDays => Some(stamp.div_euclid(4 * DAY_MS) * 4 * DAY_MS),
+            Self::FourMonths | Self::Year => {
+                let date = DateTime::from_timestamp_millis(stamp)?;
+                let month = if self == Self::Year {
+                    1
+                } else {
+                    date.month0() / 4 * 4 + 1
+                };
+                Some(
+                    NaiveDate::from_ymd_opt(date.year(), month, 1)?
+                        .and_hms_opt(0, 0, 0)?
+                        .and_utc()
+                        .timestamp_millis(),
+                )
+            }
+            _ => Some(stamp),
+        }
+    }
+
+    fn aggregate(self, candles: Vec<Candle>) -> Vec<Candle> {
+        if !matches!(self, Self::FourDays | Self::FourMonths | Self::Year) {
+            return candles;
+        }
+        let mut grouped: Vec<Candle> = Vec::new();
+        for mut candle in candles {
+            let Some(stamp) = self.bucket(candle.stamp) else {
+                continue;
+            };
+            if let Some(last) = grouped.last_mut().filter(|last| last.stamp == stamp) {
+                last.high = last.high.max(candle.high);
+                last.low = last.low.min(candle.low);
+                last.close = candle.close;
+            } else {
+                candle.stamp = stamp;
+                grouped.push(candle);
+            }
+        }
+        grouped
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Candle {
     pub stamp: i64,
@@ -290,12 +433,16 @@ fn parse_candle(row: &Value, market: &str, inverse_rate: Option<f64>) -> Option<
     Some(candle)
 }
 
-fn okx_candles(agent: &ureq::Agent, asset: &str) -> Vec<Value> {
+fn okx_candles(agent: &ureq::Agent, asset: &str, interval: &str, pages: usize) -> Vec<Value> {
     let pair = symbol(asset, "-");
     let mut rows = Vec::new();
     let mut cursor = String::new();
-    for _ in 0..3 {
-        let mut params = vec![("instId", pair.as_str()), ("bar", "30m"), ("limit", "300")];
+    for _ in 0..pages {
+        let mut params = vec![
+            ("instId", pair.as_str()),
+            ("bar", interval),
+            ("limit", "300"),
+        ];
         if !cursor.is_empty() {
             params.push(("after", cursor.as_str()));
         }
@@ -325,7 +472,106 @@ fn okx_candles(agent: &ureq::Agent, asset: &str) -> Vec<Value> {
     rows
 }
 
-fn history(agent: &ureq::Agent, market: &str, asset: &str, fx: Option<f64>) -> Vec<Candle> {
+fn binance_candles(
+    agent: &ureq::Agent,
+    asset: &str,
+    interval: &str,
+    limit: usize,
+    pages: usize,
+) -> Vec<Value> {
+    let pair = symbol(asset, "");
+    let mut rows = Vec::new();
+    let mut end = String::new();
+    let requested = limit.to_string();
+    for _ in 0..pages {
+        let mut params = vec![
+            ("symbol", pair.as_str()),
+            ("interval", interval),
+            ("limit", requested.as_str()),
+        ];
+        if !end.is_empty() {
+            params.push(("endTime", end.as_str()));
+        }
+        let Some(page) = BINANCE.into_iter().find_map(|host| {
+            get(agent, &format!("{host}/api/v3/klines"), &params)?
+                .as_array()
+                .cloned()
+        }) else {
+            break;
+        };
+        let oldest = page
+            .first()
+            .and_then(|row| float(&row[0]))
+            .map(|v| v as i64);
+        let short = page.len() < limit;
+        rows.extend(page);
+        let Some(oldest) = oldest.filter(|_| !short) else {
+            break;
+        };
+        end = (oldest - 1).to_string();
+    }
+    rows
+}
+
+fn gate_candles(
+    agent: &ureq::Agent,
+    asset: &str,
+    interval: &str,
+    limit: usize,
+    pages: usize,
+) -> Vec<Value> {
+    let pair = symbol(asset, "_");
+    let url = format!("{GATE}/spot/candlesticks");
+    let mut rows: Vec<Value> = get(
+        agent,
+        &url,
+        &[
+            ("currency_pair", &pair),
+            ("interval", interval),
+            ("limit", &limit.to_string()),
+        ],
+    )
+    .and_then(|value| value.as_array().cloned())
+    .unwrap_or_default();
+    for _ in 1..pages {
+        let Some(oldest) = rows
+            .iter()
+            .filter_map(|row| float(&row[0]).map(|v| v as i64))
+            .min()
+        else {
+            break;
+        };
+        let from = (oldest - limit as i64 * 86400).to_string();
+        let to = (oldest - 1).to_string();
+        let Some(page) = get(
+            agent,
+            &url,
+            &[
+                ("currency_pair", &pair),
+                ("interval", interval),
+                ("from", &from),
+                ("to", &to),
+            ],
+        )
+        .and_then(|value| value.as_array().filter(|rows| !rows.is_empty()).cloned()) else {
+            break;
+        };
+        rows.extend(page);
+    }
+    rows
+}
+
+fn history(
+    agent: &ureq::Agent,
+    market: &str,
+    asset: &str,
+    period: Period,
+    fx: Option<f64>,
+    limit: usize,
+) -> Vec<Candle> {
+    let Some(interval) = period.interval(market) else {
+        return Vec::new();
+    };
     let inverse_rate = if asset == "USDT" {
         let Some(rate) = fx else { return Vec::new() };
         Some(rate)
@@ -333,34 +579,26 @@ fn history(agent: &ureq::Agent, market: &str, asset: &str, fx: Option<f64>) -> V
         None
     };
     let rows = match market {
-        "OKX" => okx_candles(agent, asset),
-        "Gate" => get(
+        "OKX" => okx_candles(
             agent,
-            &format!("{GATE}/spot/candlesticks"),
-            &[
-                ("currency_pair", &symbol(asset, "_")),
-                ("interval", "30m"),
-                ("limit", "900"),
-            ],
-        )
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default(),
-        _ => BINANCE
-            .into_iter()
-            .find_map(|host| {
-                get(
-                    agent,
-                    &format!("{host}/api/v3/klines"),
-                    &[
-                        ("symbol", &symbol(asset, "")),
-                        ("interval", "30m"),
-                        ("limit", "900"),
-                    ],
-                )?
-                .as_array()
-                .cloned()
-            })
-            .unwrap_or_default(),
+            asset,
+            interval,
+            if period == Period::FourDays { 9 } else { 3 },
+        ),
+        "Gate" => gate_candles(
+            agent,
+            asset,
+            interval,
+            limit,
+            if period == Period::FourDays { 3 } else { 1 },
+        ),
+        _ => binance_candles(
+            agent,
+            asset,
+            interval,
+            limit,
+            if period == Period::FourDays { 3 } else { 1 },
+        ),
     };
     let mut candles: Vec<_> = rows
         .iter()
@@ -368,7 +606,37 @@ fn history(agent: &ureq::Agent, market: &str, asset: &str, fx: Option<f64>) -> V
         .collect();
     candles.sort_unstable_by_key(|candle| candle.stamp);
     candles.dedup_by_key(|candle| candle.stamp);
-    candles
+    period.aggregate(candles)
+}
+
+fn update_seconds(
+    agent: &ureq::Agent,
+    market: &str,
+    asset: &str,
+    rate: Option<f64>,
+    cached: &mut Vec<Candle>,
+) -> Vec<Candle> {
+    let mut recent = history(
+        agent,
+        market,
+        asset,
+        Period::Second,
+        rate,
+        if cached.is_empty() { HISTORY_LIMIT } else { 16 },
+    );
+    if let (Some(first), Some(last)) = (recent.first(), cached.last()) {
+        if first.stamp > last.stamp + 1000 {
+            recent = history(agent, market, asset, Period::Second, rate, HISTORY_LIMIT);
+        }
+    }
+    let Some(first) = recent.first() else {
+        return Vec::new();
+    };
+    cached.truncate(cached.partition_point(|bar| bar.stamp < first.stamp));
+    cached.extend(recent);
+    let excess = cached.len().saturating_sub(HISTORY_LIMIT);
+    cached.drain(..excess);
+    cached.clone()
 }
 
 fn emit(tx: &mpsc::Sender<Event>, ctx: &eframe::egui::Context, event: Event) -> bool {
@@ -596,6 +864,9 @@ pub fn start(
         let agent = agent();
         let mut previous = (String::new(), String::new(), 0);
         let mut next = Instant::now();
+        let mut seconds: Vec<Candle> = Vec::new();
+        let mut second_source = String::new();
+        let mut cached_rate = None;
         loop {
             let choice = selection.lock().unwrap().clone();
             let requested = if choice.actual.is_empty() {
@@ -606,19 +877,55 @@ pub fn start(
             let key = (requested, choice.chart_asset, choice.chart_revision);
             if !key.1.is_empty() && (previous != key || Instant::now() >= next) {
                 let rate = *fx.lock().unwrap();
+                let period = choice.chart_period;
                 let mut source = key.0.clone();
-                let mut candles = history(&agent, &source, &key.1, rate);
-                if candles.is_empty() {
+                if previous != key {
+                    second_source.clear();
+                }
+                if previous != key || (key.1 == "USDT" && rate != cached_rate) {
+                    seconds.clear();
+                }
+                cached_rate = rate;
+                let mut candles = if period == Period::Second {
+                    if !second_source.is_empty() {
+                        source.clone_from(&second_source);
+                    } else if period.interval(&source).is_none() {
+                        source = "Binance".into();
+                    }
+                    let mut candles = update_seconds(&agent, &source, &key.1, rate, &mut seconds);
+                    if candles.is_empty() {
+                        let fallback = if source == "Gate" { "Binance" } else { "Gate" };
+                        let mut fresh = Vec::new();
+                        candles = update_seconds(&agent, fallback, &key.1, rate, &mut fresh);
+                        if !candles.is_empty() {
+                            source = fallback.into();
+                            seconds = fresh;
+                        }
+                    }
+                    if !candles.is_empty() {
+                        second_source.clone_from(&source);
+                    }
+                    candles
+                } else {
+                    history(&agent, &source, &key.1, period, rate, HISTORY_LIMIT)
+                };
+                if candles.is_empty() && period != Period::Second {
                     for fallback in EXCHANGES.into_iter().filter(|market| *market != key.0) {
-                        candles = history(&agent, fallback, &key.1, rate);
+                        candles = history(&agent, fallback, &key.1, period, rate, HISTORY_LIMIT);
                         if !candles.is_empty() {
                             source = fallback.into();
                             break;
                         }
                     }
                 }
-                next =
-                    Instant::now() + Duration::from_secs(if candles.is_empty() { 10 } else { 30 });
+                next = Instant::now()
+                    + Duration::from_secs(if candles.is_empty() {
+                        10
+                    } else if period == Period::Second {
+                        1
+                    } else {
+                        30
+                    });
                 previous = key.clone();
                 if !emit(
                     &tx,
@@ -643,6 +950,66 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_periods_aggregate_using_calendar_boundaries_and_ohlc() {
+        let candle = |date: &str, open, high, low, close| Candle {
+            stamp: NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp_millis(),
+            open,
+            high,
+            low,
+            close,
+        };
+        let jan = candle("2025-01-01", 10.0, 14.0, 9.0, 13.0);
+        let apr = candle("2025-04-01", 13.0, 20.0, 8.0, 18.0);
+        let may = candle("2025-05-01", 18.0, 21.0, 16.0, 19.0);
+        let next_year = candle("2026-01-01", 19.0, 23.0, 17.0, 22.0);
+        let monthly = Period::FourMonths.aggregate(vec![jan, apr, may, next_year]);
+        assert_eq!(monthly.len(), 3);
+        assert_eq!(monthly[0].stamp, jan.stamp);
+        assert_eq!(
+            [
+                monthly[0].open,
+                monthly[0].high,
+                monthly[0].low,
+                monthly[0].close
+            ],
+            [10.0, 20.0, 8.0, 18.0]
+        );
+        assert_eq!(monthly[1].stamp, may.stamp);
+        let yearly = Period::Year.aggregate(vec![jan, apr, may, next_year]);
+        assert_eq!(yearly.len(), 2);
+        assert_eq!(yearly[0].close, may.close);
+        assert_eq!(yearly[1].stamp, next_year.stamp);
+        let daily = Period::FourDays.aggregate(
+            (0..=4)
+                .map(|i| Candle {
+                    stamp: i * DAY_MS,
+                    ..jan
+                })
+                .collect(),
+        );
+        assert_eq!(
+            daily.iter().map(|bar| bar.stamp).collect::<Vec<_>>(),
+            [0, 4 * DAY_MS]
+        );
+    }
+
+    #[test]
+    fn periods_select_provider_intervals_without_substituting_month_lengths() {
+        assert_eq!(Period::Second.interval("Binance"), Some("1s"));
+        assert_eq!(Period::Second.interval("OKX"), None);
+        assert_eq!(Period::Second.interval("Gate"), Some("1s"));
+        assert_eq!(Period::Month.interval("Gate"), Some("30d"));
+        assert_eq!(Period::FourDays.interval("Gate"), Some("1d"));
+        assert_eq!(Period::FourMonths.interval("OKX"), Some("1Mutc"));
+        assert_eq!(Period::Year.interval("Binance"), Some("1M"));
+    }
     #[test]
     fn normalizes_candle_fields_and_inverts_usdt_range() {
         let gate = serde_json::json!(["1700000000", "100", "4", "5", "2", "3", "50", "true"]);
