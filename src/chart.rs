@@ -71,17 +71,17 @@ impl Chart {
         let pixels = canvas.painter.ctx().pixels_per_point();
         let (support, resistance) = levels(&self.candles);
         for (i, (period, color, width)) in EMA_STYLES.into_iter().enumerate() {
-            let x = 83.0 + 74.0 * i as f32;
-            canvas.line(&[(x, 77.0), (x + 12.0, 77.0)], color, width / pixels);
-            canvas.text(x + 17.0, 70.0, format!("EMA{period}"), 10.0, color);
+            let x = 17.0 + 74.0 * i as f32;
+            canvas.line(&[(x, 67.0), (x + 12.0, 67.0)], color, width / pixels);
+            canvas.text(x + 17.0, 60.0, format!("EMA{period}"), 10.0, color);
         }
-        canvas.text(385.0, 70.0, "支撑", 10.0, SUPPORT);
-        canvas.text(446.0, 70.0, "压力", 10.0, RESISTANCE);
+        canvas.text(319.0, 60.0, "支撑", 10.0, SUPPORT);
+        canvas.text(380.0, 60.0, "压力", 10.0, RESISTANCE);
 
         if self.candles.is_empty() {
             canvas.text(
-                83.0,
-                135.0,
+                17.0,
+                125.0,
                 if empty {
                     "请选择或输入币种"
                 } else if self.failed {

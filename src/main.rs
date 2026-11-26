@@ -410,6 +410,7 @@ struct Diary {
     chart_asset: String,
     chart_input: String,
     chart_error: Option<String>,
+    chart_fullscreen: bool,
     rate: Option<f64>,
     fear: Option<(u8, String, i64)>,
     status: String,
@@ -498,6 +499,7 @@ impl Diary {
             chart_input: chart_asset.clone(),
             chart_asset,
             chart_error: None,
+            chart_fullscreen: false,
             rate: None,
             fear: None,
             status: "正在连接行情…".into(),
@@ -850,11 +852,20 @@ impl Diary {
         }
     }
 
-    fn chart_panel(&mut self, ui: &mut egui::Ui, canvas: &Board) {
-        canvas.panel(66.0, 10.0, 489.0, 228.0);
+    fn toggle_chart_fullscreen(&mut self, ctx: &egui::Context) {
+        self.chart_fullscreen = !self.chart_fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.chart_fullscreen));
+    }
+
+    fn chart_panel(&mut self, ui: &mut egui::Ui, bounds: egui::Rect) {
+        let canvas = Board {
+            origin: bounds.min,
+            painter: ui.painter().clone(),
+        };
+        canvas.panel(0.0, 0.0, bounds.width(), bounds.height());
         let mut selected = None;
         ui.scope_builder(
-            egui::UiBuilder::new().max_rect(canvas.rect(82.0, 22.0, 118.0, 24.0)),
+            egui::UiBuilder::new().max_rect(canvas.rect(16.0, 12.0, 118.0, 24.0)),
             |ui| {
                 egui::ComboBox::from_id_salt("chart coin")
                     .width(104.0)
@@ -878,13 +889,13 @@ impl Diary {
             },
         );
         let edit = ui.put(
-            canvas.rect(207.0, 22.0, 123.0, 22.0),
+            canvas.rect(141.0, 12.0, 123.0, 22.0),
             egui::TextEdit::singleline(&mut self.chart_input)
                 .hint_text("输入币种")
                 .char_limit(25),
         );
         if ui
-            .put(canvas.rect(337.0, 22.0, 47.0, 22.0), action("切换"))
+            .put(canvas.rect(271.0, 12.0, 47.0, 22.0), action("切换"))
             .clicked()
             || (edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
         {
@@ -893,16 +904,44 @@ impl Diary {
         if let Some(asset) = selected {
             self.select_chart_asset(&asset);
         }
+        let (fullscreen, button_width) = if self.chart_fullscreen {
+            ("退出全屏", 80.0)
+        } else {
+            ("全屏", 55.0)
+        };
+        if ui
+            .put(
+                canvas.rect(
+                    bounds.width() - 111.0 - button_width,
+                    12.0,
+                    button_width,
+                    22.0,
+                ),
+                action(fullscreen),
+            )
+            .clicked()
+        {
+            self.toggle_chart_fullscreen(ui.ctx());
+        }
         let zoom_in = ui
-            .put(canvas.rect(448.0, 22.0, 23.0, 22.0), action("+"))
+            .put(
+                canvas.rect(bounds.width() - 107.0, 12.0, 23.0, 22.0),
+                action("+"),
+            )
             .on_hover_text("放大")
             .clicked();
         let zoom_out = ui
-            .put(canvas.rect(475.0, 22.0, 23.0, 22.0), action("−"))
+            .put(
+                canvas.rect(bounds.width() - 80.0, 12.0, 23.0, 22.0),
+                action("−"),
+            )
             .on_hover_text("缩小")
             .clicked();
         if ui
-            .put(canvas.rect(502.0, 22.0, 37.0, 22.0), action("重置"))
+            .put(
+                canvas.rect(bounds.width() - 53.0, 12.0, 37.0, 22.0),
+                action("重置"),
+            )
             .clicked()
         {
             self.chart.reset_zoom();
@@ -910,7 +949,7 @@ impl Diary {
         if zoom_in || zoom_out {
             self.chart.zoom(zoom_in);
         }
-        let plot = canvas.rect(82.0, 90.0, 382.0, 117.0);
+        let plot = canvas.rect(16.0, 80.0, bounds.width() - 107.0, bounds.height() - 111.0);
         let area = ui.interact(plot, ui.id().with("candlestick plot"), egui::Sense::hover());
         if area.hovered() {
             let scroll = ui.input(|input| input.raw_scroll_delta.y);
@@ -938,9 +977,9 @@ impl Diary {
         } else {
             format!("30 分钟 K 线 · {}", self.chart.source())
         };
-        canvas.text(83.0, 51.0, status, 11.0, DIM);
+        canvas.text(17.0, 41.0, status, 11.0, DIM);
         self.chart
-            .draw(canvas, plot, area.hover_pos(), self.chart_asset.is_empty());
+            .draw(&canvas, plot, area.hover_pos(), self.chart_asset.is_empty());
     }
 
     fn overview(&mut self, ui: &mut egui::Ui, canvas: &Board) {
@@ -1207,7 +1246,7 @@ impl Diary {
                 egui::WindowLevel::Normal
             }));
         }
-        self.chart_panel(ui, &canvas);
+        self.chart_panel(ui, canvas.rect(66.0, 10.0, 489.0, 228.0));
         self.overview(ui, &canvas);
         let (assets, pages) = self.page_assets();
         if assets.is_empty() {
@@ -1573,6 +1612,11 @@ impl eframe::App for Diary {
         while let Ok(event) = self.rx.try_recv() {
             self.event(event);
         }
+        if self.chart_fullscreen
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.toggle_chart_fullscreen(ctx);
+        }
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
@@ -1586,6 +1630,8 @@ impl eframe::App for Diary {
             .show(ctx, |ui| {
                 if self.compact {
                     self.strip(ui, ctx);
+                } else if self.chart_fullscreen {
+                    self.chart_panel(ui, ui.max_rect().shrink(10.0));
                 } else {
                     if let Some(error) = &self.config_error {
                         ui.colored_label(ALERT, error);
@@ -1596,7 +1642,7 @@ impl eframe::App for Diary {
                     self.dashboard(ui, ctx);
                 }
             });
-        if !self.compact {
+        if !self.compact && !self.chart_fullscreen {
             self.settings(ctx);
             self.password_dialog(ctx);
         }
