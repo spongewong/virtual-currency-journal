@@ -258,6 +258,8 @@ fn quotes(agent: &ureq::Agent, market: &str, assets: &[String], fx: Option<f64>)
 
 const DAY_MS: i64 = 86_400_000;
 const HISTORY_LIMIT: usize = 900;
+const RECENT_LIMIT: usize = 16;
+const CHART_REFRESH: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Period {
@@ -407,7 +409,19 @@ pub struct Candle {
     pub close: f64,
 }
 
-fn parse_candle(row: &Value, market: &str, inverse_rate: Option<f64>) -> Option<Candle> {
+impl Candle {
+    fn inverted(self, rate: f64) -> Self {
+        Self {
+            stamp: self.stamp,
+            open: rate / self.open,
+            high: rate / self.low,
+            low: rate / self.high,
+            close: rate / self.close,
+        }
+    }
+}
+
+fn parse_candle(row: &Value, market: &str) -> Option<Candle> {
     let (fields, time_scale) = if market == "Gate" {
         ([5, 3, 4, 2], 1000)
     } else {
@@ -415,7 +429,7 @@ fn parse_candle(row: &Value, market: &str, inverse_rate: Option<f64>) -> Option<
     };
     let price = |index: usize| float(&row[index]).filter(|value| *value > 0.0);
     let [open, high, low, close] = fields;
-    let mut candle = Candle {
+    let candle = Candle {
         stamp: (float(&row[0])? as i64).checked_mul(time_scale)?,
         open: price(open)?,
         high: price(high)?,
@@ -425,23 +439,25 @@ fn parse_candle(row: &Value, market: &str, inverse_rate: Option<f64>) -> Option<
     if candle.high < candle.open.max(candle.close) || candle.low > candle.open.min(candle.close) {
         return None;
     }
-    if let Some(rate) = inverse_rate {
-        candle.open = rate / candle.open;
-        candle.close = rate / candle.close;
-        (candle.low, candle.high) = (rate / candle.high, rate / candle.low);
-    }
     Some(candle)
 }
 
-fn okx_candles(agent: &ureq::Agent, asset: &str, interval: &str, pages: usize) -> Vec<Value> {
+fn okx_candles(
+    agent: &ureq::Agent,
+    asset: &str,
+    interval: &str,
+    limit: usize,
+    pages: usize,
+) -> Vec<Value> {
     let pair = symbol(asset, "-");
     let mut rows = Vec::new();
     let mut cursor = String::new();
+    let limit = limit.to_string();
     for _ in 0..pages {
         let mut params = vec![
             ("instId", pair.as_str()),
             ("bar", interval),
-            ("limit", "300"),
+            ("limit", limit.as_str()),
         ];
         if !cursor.is_empty() {
             params.push(("after", cursor.as_str()));
@@ -561,82 +577,119 @@ fn gate_candles(
     rows
 }
 
-fn history(
+fn fetch_candles(
     agent: &ureq::Agent,
     market: &str,
     asset: &str,
     period: Period,
-    fx: Option<f64>,
-    limit: usize,
+    full_history: bool,
 ) -> Vec<Candle> {
     let Some(interval) = period.interval(market) else {
         return Vec::new();
     };
-    let inverse_rate = if asset == "USDT" {
-        let Some(rate) = fx else { return Vec::new() };
-        Some(rate)
+    let limit = if full_history {
+        HISTORY_LIMIT
     } else {
-        None
+        RECENT_LIMIT
     };
+    let extended = full_history && period == Period::FourDays;
     let rows = match market {
         "OKX" => okx_candles(
             agent,
             asset,
             interval,
-            if period == Period::FourDays { 9 } else { 3 },
+            limit.min(300),
+            if extended {
+                9
+            } else if full_history {
+                3
+            } else {
+                1
+            },
         ),
-        "Gate" => gate_candles(
-            agent,
-            asset,
-            interval,
-            limit,
-            if period == Period::FourDays { 3 } else { 1 },
-        ),
-        _ => binance_candles(
-            agent,
-            asset,
-            interval,
-            limit,
-            if period == Period::FourDays { 3 } else { 1 },
-        ),
+        "Gate" => gate_candles(agent, asset, interval, limit, if extended { 3 } else { 1 }),
+        _ => binance_candles(agent, asset, interval, limit, if extended { 3 } else { 1 }),
     };
     let mut candles: Vec<_> = rows
         .iter()
-        .filter_map(|row| parse_candle(row, market, inverse_rate))
+        .filter_map(|row| parse_candle(row, market))
         .collect();
     candles.sort_unstable_by_key(|candle| candle.stamp);
     candles.dedup_by_key(|candle| candle.stamp);
-    period.aggregate(candles)
+    candles
 }
 
-fn update_seconds(
-    agent: &ureq::Agent,
-    market: &str,
-    asset: &str,
-    rate: Option<f64>,
-    cached: &mut Vec<Candle>,
-) -> Vec<Candle> {
-    let mut recent = history(
-        agent,
-        market,
-        asset,
-        Period::Second,
-        rate,
-        if cached.is_empty() { HISTORY_LIMIT } else { 16 },
-    );
-    if let (Some(first), Some(last)) = (recent.first(), cached.last()) {
-        if first.stamp > last.stamp + 1000 {
-            recent = history(agent, market, asset, Period::Second, rate, HISTORY_LIMIT);
+#[derive(Default)]
+struct ChartFeed {
+    source: String,
+    candles: Vec<Candle>,
+}
+
+impl ChartFeed {
+    fn refresh(
+        &mut self,
+        agent: &ureq::Agent,
+        requested: &str,
+        asset: &str,
+        period: Period,
+    ) -> bool {
+        if !self.source.is_empty() {
+            let recent = fetch_candles(agent, &self.source, asset, period, false);
+            if let (Some(first), Some(last), Some(current)) =
+                (recent.first(), recent.last(), self.candles.last())
+            {
+                if last.stamp >= current.stamp && first.stamp <= current.stamp {
+                    merge_recent(&mut self.candles, recent, period);
+                    return true;
+                }
+                if first.stamp > current.stamp {
+                    let full = fetch_candles(agent, &self.source, asset, period, true);
+                    if full.last().is_some_and(|bar| bar.stamp >= last.stamp) {
+                        self.candles = full;
+                        return true;
+                    }
+                }
+            }
         }
+        for market in std::iter::once(requested)
+            .chain(EXCHANGES.into_iter().filter(|market| *market != requested))
+            .filter(|market| period.interval(market).is_some())
+        {
+            if market == self.source {
+                continue;
+            }
+            let candles = fetch_candles(agent, market, asset, period, true);
+            if !candles.is_empty() {
+                self.source = market.into();
+                self.candles = candles;
+                return true;
+            }
+        }
+        false
     }
-    let Some(first) = recent.first() else {
-        return Vec::new();
-    };
-    cached.truncate(cached.partition_point(|bar| bar.stamp < first.stamp));
+
+    fn display(&self, asset: &str, period: Period, fx: Option<f64>) -> Vec<Candle> {
+        let mut candles = period.aggregate(self.candles.clone());
+        if asset == "USDT" {
+            let Some(rate) = fx else { return Vec::new() };
+            candles
+                .iter_mut()
+                .for_each(|candle| *candle = candle.inverted(rate));
+        }
+        candles
+    }
+}
+
+fn merge_recent(cached: &mut Vec<Candle>, recent: Vec<Candle>, period: Period) {
+    let start = recent[0].stamp;
+    cached.truncate(cached.partition_point(|bar| bar.stamp < start));
     cached.extend(recent);
-    let excess = cached.len().saturating_sub(HISTORY_LIMIT);
-    cached.drain(..excess);
-    cached.clone()
+    let limit = if period == Period::FourDays {
+        3 * HISTORY_LIMIT
+    } else {
+        HISTORY_LIMIT
+    };
+    cached.drain(..cached.len().saturating_sub(limit));
 }
 
 fn emit(tx: &mpsc::Sender<Event>, ctx: &eframe::egui::Context, event: Event) -> bool {
@@ -864,9 +917,7 @@ pub fn start(
         let agent = agent();
         let mut previous = (String::new(), String::new(), 0);
         let mut next = Instant::now();
-        let mut seconds: Vec<Candle> = Vec::new();
-        let mut second_source = String::new();
-        let mut cached_rate = None;
+        let mut feed = ChartFeed::default();
         loop {
             let choice = selection.lock().unwrap().clone();
             let requested = if choice.actual.is_empty() {
@@ -875,57 +926,25 @@ pub fn start(
                 choice.actual
             };
             let key = (requested, choice.chart_asset, choice.chart_revision);
-            if !key.1.is_empty() && (previous != key || Instant::now() >= next) {
-                let rate = *fx.lock().unwrap();
-                let period = choice.chart_period;
-                let mut source = key.0.clone();
+            let started = Instant::now();
+            let has_asset = !key.1.is_empty();
+            if has_asset && (previous != key || started >= next) {
                 if previous != key {
-                    second_source.clear();
+                    feed = ChartFeed::default();
                 }
-                if previous != key || (key.1 == "USDT" && rate != cached_rate) {
-                    seconds.clear();
-                }
-                cached_rate = rate;
-                let mut candles = if period == Period::Second {
-                    if !second_source.is_empty() {
-                        source.clone_from(&second_source);
-                    } else if period.interval(&source).is_none() {
-                        source = "Binance".into();
-                    }
-                    let mut candles = update_seconds(&agent, &source, &key.1, rate, &mut seconds);
-                    if candles.is_empty() {
-                        let fallback = if source == "Gate" { "Binance" } else { "Gate" };
-                        let mut fresh = Vec::new();
-                        candles = update_seconds(&agent, fallback, &key.1, rate, &mut fresh);
-                        if !candles.is_empty() {
-                            source = fallback.into();
-                            seconds = fresh;
-                        }
-                    }
-                    if !candles.is_empty() {
-                        second_source.clone_from(&source);
-                    }
-                    candles
+                let period = choice.chart_period;
+                let received = feed.refresh(&agent, &key.0, &key.1, period);
+                let candles = if received {
+                    feed.display(&key.1, period, *fx.lock().unwrap())
                 } else {
-                    history(&agent, &source, &key.1, period, rate, HISTORY_LIMIT)
+                    Vec::new()
                 };
-                if candles.is_empty() && period != Period::Second {
-                    for fallback in EXCHANGES.into_iter().filter(|market| *market != key.0) {
-                        candles = history(&agent, fallback, &key.1, period, rate, HISTORY_LIMIT);
-                        if !candles.is_empty() {
-                            source = fallback.into();
-                            break;
-                        }
-                    }
-                }
-                next = Instant::now()
-                    + Duration::from_secs(if candles.is_empty() {
-                        10
-                    } else if period == Period::Second {
-                        1
-                    } else {
-                        30
-                    });
+                let source = feed.source.clone();
+                next = if received {
+                    started + CHART_REFRESH
+                } else {
+                    Instant::now() + Duration::from_secs(3)
+                };
                 previous = key.clone();
                 if !emit(
                     &tx,
@@ -941,7 +960,13 @@ pub fn start(
                     break;
                 }
             }
-            thread::sleep(Duration::from_millis(250));
+            let check_selection = Duration::from_millis(250);
+            thread::sleep(if has_asset {
+                next.saturating_duration_since(Instant::now())
+                    .min(check_selection)
+            } else {
+                check_selection
+            });
         }
     });
     rx
@@ -950,6 +975,30 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incremental_daily_updates_rebuild_the_current_four_day_candle() {
+        let bar = |day, high, close| Candle {
+            stamp: day * DAY_MS,
+            open: 10.0,
+            high,
+            low: 8.0,
+            close,
+        };
+        let mut cache = vec![bar(0, 14.0, 12.0), bar(1, 30.0, 13.0), bar(2, 18.0, 15.0)];
+        merge_recent(&mut cache, vec![bar(2, 21.0, 20.0)], Period::FourDays);
+        let feed = ChartFeed {
+            source: "Binance".into(),
+            candles: cache,
+        };
+        let chart = feed.display("BTC", Period::FourDays, None);
+        assert_eq!(chart.len(), 1);
+        assert_eq!(
+            [chart[0].open, chart[0].high, chart[0].low, chart[0].close],
+            [10.0, 30.0, 8.0, 20.0]
+        );
+        assert_eq!(feed.candles.len(), 3);
+    }
 
     #[test]
     fn custom_periods_aggregate_using_calendar_boundaries_and_ohlc() {
@@ -1016,7 +1065,7 @@ mod tests {
         let okx = serde_json::json!(["1700000000000", "3", "5", "2", "4"]);
         let binance = serde_json::json!([1700000000000_i64, "3", "5", "2", "4"]);
         for (market, row) in [("Gate", gate), ("OKX", okx), ("Binance", binance)] {
-            let candle = parse_candle(&row, market, Some(10.0)).unwrap();
+            let candle = parse_candle(&row, market).unwrap().inverted(10.0);
             assert_eq!(candle.stamp, 1700000000000);
             assert_eq!(
                 [candle.open, candle.high, candle.low, candle.close],
