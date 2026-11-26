@@ -17,6 +17,43 @@ const MIN_BARS: usize = 12;
 const MAX_BARS: usize = 240;
 const DEFAULT_BARS: usize = 48;
 
+pub fn draw_fullscreen_cursor(ctx: &egui::Context) {
+    let pointer = ctx.input(|input| input.focused.then(|| input.pointer.hover_pos()).flatten());
+    let Some(pointer) = pointer.filter(|position| ctx.screen_rect().contains(*position)) else {
+        return;
+    };
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::new("fullscreen chart cursor"),
+    ));
+    let [tip, right, notch, tail_right, tail_left, joint, left] = [
+        (0.0, 0.0),
+        (14.0, 12.0),
+        (8.0, 14.14),
+        (11.5, 19.5),
+        (8.0, 21.0),
+        (4.5, 15.39),
+        (0.0, 17.0),
+    ]
+    .map(|(x, y)| pointer + vec2(x, y));
+    painter.add(egui::Shape::convex_polygon(
+        vec![tip, right, left],
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![joint, notch, tail_right, tail_left],
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::closed_line(
+        vec![tip, right, notch, tail_right, tail_left, joint, left],
+        Stroke::new(1.5_f32, Color32::BLACK),
+    ));
+    // The native cursor is replaced only while the chart can paint the pointer.
+    ctx.set_cursor_icon(egui::CursorIcon::None);
+}
+
 pub struct Chart {
     candles: Vec<Candle>,
     averages: [Vec<Option<f64>>; 4],

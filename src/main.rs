@@ -881,6 +881,9 @@ impl Diary {
     fn toggle_chart_fullscreen(&mut self, ctx: &egui::Context) {
         self.chart_fullscreen = !self.chart_fullscreen;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.chart_fullscreen));
+        if !self.chart_fullscreen {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
+        }
     }
 
     fn chart_panel(&mut self, ui: &mut egui::Ui, bounds: egui::Rect) {
@@ -1694,7 +1697,9 @@ impl eframe::App for Diary {
                     self.dashboard(ui, ctx);
                 }
             });
-        if !self.compact && !self.chart_fullscreen {
+        if self.chart_fullscreen {
+            chart::draw_fullscreen_cursor(ctx);
+        } else if !self.compact {
             self.settings(ctx);
             self.password_dialog(ctx);
         }
