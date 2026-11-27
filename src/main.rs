@@ -4,6 +4,7 @@ mod chart;
 mod glass;
 mod market;
 mod model;
+mod rebuy;
 
 use chrono::{DateTime, FixedOffset};
 use eframe::egui::{
@@ -272,6 +273,8 @@ struct Draft {
     data: Value,
     profile: String,
     new_asset: String,
+    rebuy_tab: bool,
+    rebuy: rebuy::Draft,
     fields: HashMap<(String, String, &'static str), String>,
     error: String,
 }
@@ -282,6 +285,8 @@ impl Draft {
             data: data.clone(),
             profile: profile.into(),
             new_asset: String::new(),
+            rebuy_tab: false,
+            rebuy: rebuy::Draft::new(&data["_rebuy"]),
             fields: HashMap::new(),
             error: String::new(),
         };
@@ -330,6 +335,9 @@ impl Draft {
         if self.profile.is_empty() {
             self.data.as_object_mut().unwrap().remove(asset);
             self.fields.retain(|(key, _, _), _| key != asset);
+            if self.rebuy.asset == asset {
+                self.rebuy = rebuy::Draft::new(&Value::Null);
+            }
             if asset == "USDT" {
                 self.data["_balances"] = json!({});
             }
@@ -382,6 +390,7 @@ impl Draft {
                 data[asset]["accounts"][account][*field] = json!(amount);
             }
         }
+        self.rebuy.save(&mut data)?;
         Ok(data)
     }
 }
@@ -1322,6 +1331,7 @@ impl Diary {
                 246.0 + (index / 3) as f32 * 138.0,
             );
         }
+        self.rebuy_summary(ui, &canvas);
         if ui
             .put(canvas.rect(649.0, 520.0, 32.0, 23.0), action("◀"))
             .clicked()
@@ -1343,6 +1353,71 @@ impl Diary {
         }
         if ctx.input(|input| input.key_pressed(egui::Key::F2)) {
             self.open_editor();
+        }
+    }
+
+    fn rebuy_summary(&mut self, ui: &mut egui::Ui, canvas: &Board) {
+        let plan = &self.config["_rebuy"];
+        if let (Some(asset), Some(estimate)) = (plan["asset"].as_str(), rebuy::Estimate::new(plan))
+        {
+            let unit = currency(asset);
+            let target = if estimate.target > 0.0 {
+                format!(
+                    "  ·  目标价 ≈ {} {unit}",
+                    chart::price(estimate.target_price())
+                )
+            } else {
+                String::new()
+            };
+            canvas.text(
+                68.0,
+                516.0,
+                format!(
+                    "{asset} 回买  ·  保本价 ≈ {} {unit}{target}",
+                    chart::price(estimate.break_even())
+                ),
+                11.0,
+                INK,
+            );
+            let now = chrono::Utc::now().timestamp_millis();
+            let latest = self
+                .quotes
+                .get(asset)
+                .filter(|quote| (0..=10_000).contains(&(now - quote.stamp)));
+            let (line, color) = if let Some(quote) = latest {
+                let surplus = estimate.surplus(quote.price);
+                let state = if surplus < 0.0 {
+                    "未到保本价"
+                } else if estimate.target > 0.0 && surplus < estimate.target {
+                    "未到目标"
+                } else if estimate.target > 0.0 {
+                    "已达目标"
+                } else {
+                    "已到保本价"
+                };
+                (
+                    format!(
+                        "回买 {:.8} {asset}  ·  现价测算 {surplus:+.2} {unit}  ·  {state}",
+                        estimate.quantity
+                    ),
+                    if surplus >= 0.0 { GAIN } else { LOSS },
+                )
+            } else {
+                (
+                    format!("回买 {:.8} {asset}  ·  等待实时行情", estimate.quantity),
+                    DIM,
+                )
+            };
+            canvas.text(68.0, 534.0, line, 11.0, color);
+        }
+        if ui
+            .put(canvas.rect(515.0, 520.0, 104.0, 23.0), action("回买测算"))
+            .clicked()
+        {
+            self.open_editor();
+            if let Some(draft) = self.editor.as_mut() {
+                draft.rebuy_tab = true;
+            }
         }
     }
 
@@ -1469,6 +1544,67 @@ impl Diary {
             .backdrop_color(Color32::from_black_alpha(126))
     }
 
+    fn rebuy_settings(ui: &mut egui::Ui, draft: &mut Draft) {
+        ui.set_min_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label("测算币种");
+            egui::ComboBox::from_id_salt("rebuy coin")
+                .selected_text(if draft.rebuy.asset.is_empty() {
+                    "选择币种"
+                } else {
+                    &draft.rebuy.asset
+                })
+                .show_ui(ui, |ui| {
+                    for asset in model::assets(&draft.data)
+                        .into_iter()
+                        .filter(|asset| asset != "USDT")
+                    {
+                        let label = format!("{asset}/{}", currency(&asset));
+                        ui.selectable_value(&mut draft.rebuy.asset, asset, label);
+                    }
+                });
+            if ui.add(action("清除测算")).clicked() {
+                draft.rebuy = rebuy::Draft::new(&Value::Null);
+            }
+        });
+        ui.add_space(6.0);
+        egui::Grid::new("rebuy values")
+            .num_columns(5)
+            .spacing([9.0, 5.0])
+            .show(ui, |ui| {
+                for (_, label, _) in rebuy::FIELDS {
+                    ui.label(label);
+                }
+                ui.end_row();
+                for ((_, _, hint), value) in rebuy::FIELDS.into_iter().zip(&mut draft.rebuy.inputs)
+                {
+                    ui.add_sized(
+                        [108.0, 22.0],
+                        egui::TextEdit::singleline(value)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(108.0)
+                            .hint_text(hint),
+                    );
+                }
+                ui.end_row();
+            });
+        ui.add_space(6.0);
+        ui.checkbox(&mut draft.rebuy.fee_in_coin, "买回手续费从到账币中扣除");
+        ui.label(
+            RichText::new("卖出金额填扣费前成交额。目标留空时只计算保本；无手续费请填 0。")
+                .small()
+                .color(DIM),
+        );
+        ui.label(
+            RichText::new("以买回同样数量为基准，估算扣费后剩余金额。仅作测算，不会下单。")
+                .small()
+                .color(DIM),
+        );
+        if !draft.error.is_empty() {
+            ui.label(RichText::new(&draft.error).color(ALERT));
+        }
+    }
+
     fn settings(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.editor.take() else {
             return;
@@ -1481,100 +1617,123 @@ impl Diary {
             ui.set_min_width(650.0);
             open = !popup_header(ui, "自选币种与持仓");
             ui.add_space(6.0);
-            card().show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("持仓账户").color(INK));
-                    egui::ComboBox::from_id_salt("settings profiles")
-                        .selected_text(if draft.profile.is_empty() {
-                            "未分账户"
-                        } else {
-                            account_label(&draft.profile)
-                        })
-                        .show_ui(ui, |ui| {
-                            for account in ACCOUNTS {
-                                ui.selectable_value(
-                                    &mut draft.profile,
-                                    account.into(),
-                                    account_label(account),
-                                );
-                            }
-                            ui.selectable_value(&mut draft.profile, String::new(), "未分账户");
-                        });
-                    ui.label(
-                        RichText::new("切换账户可分别录入，保存时一并生效。")
-                            .small()
-                            .color(DIM),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.new_asset)
-                            .hint_text("例如 SOL")
-                            .desired_width(110.0),
-                    );
-                    if ui.add(action("添加币种")).clicked() {
-                        draft.add();
-                    }
-                });
-                if !draft.error.is_empty() {
-                    ui.label(RichText::new(&draft.error).color(DIM));
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_value(&mut draft.rebuy_tab, false, "持仓")
+                    .changed()
+                {
+                    draft.error.clear();
+                }
+                if ui
+                    .selectable_value(&mut draft.rebuy_tab, true, "回买测算")
+                    .changed()
+                {
+                    draft.error.clear();
                 }
             });
-            ui.add_space(8.0);
-            let mut removal = None;
-            card().show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                let font = egui::TextStyle::Monospace.resolve(ui.style());
-                let field_width = ui.fonts(|fonts| {
-                    fonts
-                        .layout_no_wrap("000000000000".into(), font, BUTTON_TEXT)
-                        .size()
-                        .x
-                }) + 12.0;
-                egui::ScrollArea::vertical()
-                    .max_height(286.0)
-                    .show(ui, |ui| {
-                        egui::Grid::new("holdings")
-                            .spacing([9.0, 7.0])
-                            .show(ui, |ui| {
-                                ui.label(RichText::new("交易对").color(DIM));
-                                for (_, label) in FIELDS {
-                                    ui.label(RichText::new(label).color(DIM));
-                                }
-                                ui.end_row();
-                                for asset in model::assets(&draft.data) {
-                                    ui.label(
-                                        RichText::new(format!("{asset}/{}", currency(&asset)))
-                                            .color(INK),
+            ui.add_space(6.0);
+            if draft.rebuy_tab {
+                card().show(ui, |ui| Self::rebuy_settings(ui, &mut draft));
+            } else {
+                card().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("持仓账户").color(INK));
+                        egui::ComboBox::from_id_salt("settings profiles")
+                            .selected_text(if draft.profile.is_empty() {
+                                "未分账户"
+                            } else {
+                                account_label(&draft.profile)
+                            })
+                            .show_ui(ui, |ui| {
+                                for account in ACCOUNTS {
+                                    ui.selectable_value(
+                                        &mut draft.profile,
+                                        account.into(),
+                                        account_label(account),
                                     );
-                                    for (field, _) in FIELDS {
-                                        let value = draft
-                                            .fields
-                                            .entry((asset.clone(), draft.profile.clone(), field))
-                                            .or_default();
-                                        ui.add_sized(
-                                            [field_width, 22.0],
-                                            egui::TextEdit::singleline(value)
-                                                .font(egui::TextStyle::Monospace)
-                                                .desired_width(field_width),
-                                        );
-                                    }
-                                    let label = if draft.profile.is_empty() {
-                                        "删除币种"
-                                    } else {
-                                        "清空"
-                                    };
-                                    if ui.add(action(label).small()).clicked() {
-                                        removal = Some(asset);
+                                }
+                                ui.selectable_value(&mut draft.profile, String::new(), "未分账户");
+                            });
+                        ui.label(
+                            RichText::new("切换账户可分别录入，保存时一并生效。")
+                                .small()
+                                .color(DIM),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.new_asset)
+                                .hint_text("例如 SOL")
+                                .desired_width(110.0),
+                        );
+                        if ui.add(action("添加币种")).clicked() {
+                            draft.add();
+                        }
+                    });
+                    if !draft.error.is_empty() {
+                        ui.label(RichText::new(&draft.error).color(DIM));
+                    }
+                });
+                ui.add_space(8.0);
+                let mut removal = None;
+                card().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    let font = egui::TextStyle::Monospace.resolve(ui.style());
+                    let field_width = ui.fonts(|fonts| {
+                        fonts
+                            .layout_no_wrap("000000000000".into(), font, BUTTON_TEXT)
+                            .size()
+                            .x
+                    }) + 12.0;
+                    egui::ScrollArea::vertical()
+                        .max_height(286.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("holdings")
+                                .spacing([9.0, 7.0])
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("交易对").color(DIM));
+                                    for (_, label) in FIELDS {
+                                        ui.label(RichText::new(label).color(DIM));
                                     }
                                     ui.end_row();
-                                }
-                            });
-                    });
-            });
-            if let Some(asset) = removal {
-                draft.clear(&asset);
+                                    for asset in model::assets(&draft.data) {
+                                        ui.label(
+                                            RichText::new(format!("{asset}/{}", currency(&asset)))
+                                                .color(INK),
+                                        );
+                                        for (field, _) in FIELDS {
+                                            let value = draft
+                                                .fields
+                                                .entry((
+                                                    asset.clone(),
+                                                    draft.profile.clone(),
+                                                    field,
+                                                ))
+                                                .or_default();
+                                            ui.add_sized(
+                                                [field_width, 22.0],
+                                                egui::TextEdit::singleline(value)
+                                                    .font(egui::TextStyle::Monospace)
+                                                    .desired_width(field_width),
+                                            );
+                                        }
+                                        let label = if draft.profile.is_empty() {
+                                            "删除币种"
+                                        } else {
+                                            "清空"
+                                        };
+                                        if ui.add(action(label).small()).clicked() {
+                                            removal = Some(asset);
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                });
+                if let Some(asset) = removal {
+                    draft.clear(&asset);
+                }
             }
             ui.add_space(8.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
