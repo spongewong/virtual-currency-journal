@@ -1,5 +1,13 @@
 use serde_json::{json, Value};
 
+pub fn default_fee(exchange: &str) -> f64 {
+    // Gate's later fee guide quotes 0.20% for VIP 0. Use that estimate when account fees are unknown.
+    match exchange {
+        "Gate" => 0.20,
+        _ => 0.10,
+    }
+}
+
 pub const FIELDS: [(&str, &str, &str); 5] = [
     ("proceeds", "卖出金额", "200"),
     ("sell_price", "卖出成交价", "60000"),
@@ -10,25 +18,32 @@ pub const FIELDS: [(&str, &str, &str); 5] = [
 
 pub struct Draft {
     pub asset: String,
+    pub exchange: String,
     pub inputs: [String; 5],
     pub fee_in_coin: bool,
+    pub custom_fees: bool,
 }
 
 impl Draft {
     pub fn new(value: &Value) -> Self {
         Self {
             asset: value["asset"].as_str().unwrap_or_default().into(),
+            exchange: value["exchange"].as_str().unwrap_or_default().into(),
             inputs: FIELDS.map(|(key, _, _)| {
                 value[key]
                     .as_f64()
+                    .filter(|number| key != "target" || *number > 0.0)
                     .map(|v| v.to_string())
                     .unwrap_or_default()
             }),
             fee_in_coin: value["fee_in_coin"].as_bool().unwrap_or(true),
+            custom_fees: value["custom_fees"]
+                .as_bool()
+                .unwrap_or(value["sell_fee"].is_number()),
         }
     }
 
-    pub fn save(&self, config: &mut Value) -> Result<(), String> {
+    pub fn save(&self, config: &mut Value, reference: Option<(f64, &str)>) -> Result<(), String> {
         if self.inputs.iter().all(|value| value.trim().is_empty()) {
             config
                 .as_object_mut()
@@ -39,18 +54,43 @@ impl Draft {
         if self.asset == "USDT" || !crate::model::assets(config).contains(&self.asset) {
             return Err("请选择测算币种。".into());
         }
-        let mut value = json!({"asset": self.asset, "fee_in_coin": self.fee_in_coin});
+        let exchange = if crate::model::EXCHANGES.contains(&self.exchange.as_str()) {
+            self.exchange.as_str()
+        } else {
+            crate::model::preferred(config)
+        };
+        let previous = &config["_rebuy"];
+        let mut value = json!({
+            "asset": self.asset, "exchange": exchange,
+            "fee_in_coin": !self.custom_fees || self.fee_in_coin,
+            "custom_fees": self.custom_fees
+        });
         for ((key, label, _), input) in FIELDS.into_iter().zip(&self.inputs) {
-            let parsed = if key == "target" && input.trim().is_empty() {
-                Some(0.0)
-            } else {
-                input
-                    .trim()
+            let input = input.trim();
+            let parsed = match key {
+                "sell_fee" | "buy_fee" if !self.custom_fees || input.is_empty() => {
+                    Some(default_fee(exchange))
+                }
+                "target" if input.is_empty() => Some(0.0),
+                "sell_price" if input.is_empty() => {
+                    let (price, source) =
+                        reference.ok_or("暂时没有实时行情，请填写卖出成交价。")?;
+                    value["reference_source"] = json!(source);
+                    Some(price)
+                }
+                _ => input
                     .parse::<f64>()
                     .ok()
-                    .filter(|number| number.is_finite())
+                    .filter(|number| number.is_finite()),
             };
             value[key] = json!(parsed.ok_or_else(|| format!("请填写有效的{label}。"))?);
+        }
+        if value["asset"] == previous["asset"]
+            && value["sell_price"] == previous["sell_price"]
+            && value["reference_source"].is_null()
+            && previous["reference_source"].is_string()
+        {
+            value["reference_source"] = previous["reference_source"].clone();
         }
         if Estimate::new(&value).is_none() {
             return Err(
@@ -119,6 +159,31 @@ impl Estimate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn amount_only_uses_exchange_fee_and_snapshots_the_reference_price() {
+        let mut config = json!({"BTC":{}});
+        let mut draft = Draft::new(&Value::Null);
+        draft.asset = "BTC".into();
+        draft.exchange = "Gate".into();
+        draft.inputs[0] = "200".into();
+        assert!(draft.save(&mut config, None).is_err());
+        draft.save(&mut config, Some((60000.0, "Binance"))).unwrap();
+        let saved = config["_rebuy"].clone();
+        assert_eq!(saved["sell_fee"], 0.20);
+        assert_eq!(saved["buy_fee"], 0.20);
+        assert_eq!(saved["reference_source"], "Binance");
+        assert_eq!(saved["target"], 0.0);
+        Draft::new(&saved)
+            .save(&mut config, Some((61000.0, "Gate")))
+            .unwrap();
+        assert_eq!(config["_rebuy"], saved);
+        draft.custom_fees = true;
+        draft.inputs[2] = "0".into();
+        draft.save(&mut config, Some((60000.0, "Gate"))).unwrap();
+        assert_eq!(config["_rebuy"]["sell_fee"], 0.0);
+        assert_eq!(config["_rebuy"]["buy_fee"], 0.20);
+    }
 
     #[test]
     fn target_restores_the_same_coin_quantity_after_fees() {

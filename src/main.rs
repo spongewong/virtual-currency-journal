@@ -352,7 +352,11 @@ impl Draft {
         }
     }
 
-    fn finish(&self, preferred: &str) -> Result<Value, String> {
+    fn finish(
+        &self,
+        preferred: &str,
+        rebuy_reference: Option<(f64, &str)>,
+    ) -> Result<Value, String> {
         let mut data = self.data.clone();
         data["_exchange"] = json!(preferred);
         for asset in model::assets(&data) {
@@ -390,7 +394,7 @@ impl Draft {
                 data[asset]["accounts"][account][*field] = json!(amount);
             }
         }
-        self.rebuy.save(&mut data)?;
+        self.rebuy.save(&mut data, rebuy_reference)?;
         Ok(data)
     }
 }
@@ -673,7 +677,19 @@ impl Diary {
 
     fn open_editor(&mut self) {
         if self.editor.is_none() && self.password.is_none() && self.config_error.is_none() {
-            self.editor = Some(Draft::new(&self.config, &self.view));
+            let mut draft = Draft::new(&self.config, &self.view);
+            if draft.rebuy.asset.is_empty() {
+                let assets = model::assets(&self.config);
+                if self.chart_asset != "USDT" && assets.contains(&self.chart_asset) {
+                    draft.rebuy.asset.clone_from(&self.chart_asset);
+                } else if let Some(asset) = assets.into_iter().find(|asset| asset != "USDT") {
+                    draft.rebuy.asset = asset;
+                }
+            }
+            if draft.rebuy.exchange.is_empty() {
+                draft.rebuy.exchange.clone_from(&self.preferred);
+            }
+            self.editor = Some(draft);
         }
     }
 
@@ -1356,11 +1372,28 @@ impl Diary {
         }
     }
 
+    fn rebuy_quote(&self, asset: &str) -> Option<(&Quote, &str)> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let source = self.actual.as_str();
+        if source.is_empty() {
+            return None;
+        }
+        self.quotes
+            .get(asset)
+            .filter(|quote| (-2000..=10_000).contains(&(now - quote.stamp)))
+            .map(|quote| (quote, source))
+    }
+
     fn rebuy_summary(&mut self, ui: &mut egui::Ui, canvas: &Board) {
         let plan = &self.config["_rebuy"];
         if let (Some(asset), Some(estimate)) = (plan["asset"].as_str(), rebuy::Estimate::new(plan))
         {
             let unit = currency(asset);
+            let kind = if plan["reference_source"].is_string() {
+                "模拟回买"
+            } else {
+                "回买"
+            };
             let target = if estimate.target > 0.0 {
                 format!(
                     "  ·  目标价 ≈ {} {unit}",
@@ -1373,18 +1406,13 @@ impl Diary {
                 68.0,
                 516.0,
                 format!(
-                    "{asset} 回买  ·  保本价 ≈ {} {unit}{target}",
+                    "{asset} {kind}  ·  保本价 ≈ {} {unit}{target}",
                     chart::price(estimate.break_even())
                 ),
                 11.0,
                 INK,
             );
-            let now = chrono::Utc::now().timestamp_millis();
-            let latest = self
-                .quotes
-                .get(asset)
-                .filter(|quote| (0..=10_000).contains(&(now - quote.stamp)));
-            let (line, color) = if let Some(quote) = latest {
+            let (line, color) = if let Some((quote, source)) = self.rebuy_quote(asset) {
                 let surplus = estimate.surplus(quote.price);
                 let state = if surplus < 0.0 {
                     "未到保本价"
@@ -1397,7 +1425,7 @@ impl Diary {
                 };
                 (
                     format!(
-                        "回买 {:.8} {asset}  ·  现价测算 {surplus:+.2} {unit}  ·  {state}",
+                        "回买 {:.8} {asset}  ·  {source} 现价测算 {surplus:+.2} {unit}  ·  {state}",
                         estimate.quantity
                     ),
                     if surplus >= 0.0 { GAIN } else { LOSS },
@@ -1544,7 +1572,7 @@ impl Diary {
             .backdrop_color(Color32::from_black_alpha(126))
     }
 
-    fn rebuy_settings(ui: &mut egui::Ui, draft: &mut Draft) {
+    fn rebuy_settings(&self, ui: &mut egui::Ui, draft: &mut Draft) {
         ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.label("测算币种");
@@ -1563,24 +1591,48 @@ impl Diary {
                         ui.selectable_value(&mut draft.rebuy.asset, asset, label);
                     }
                 });
+            ui.label("费率来源");
+            egui::ComboBox::from_id_salt("rebuy exchange")
+                .selected_text(&draft.rebuy.exchange)
+                .show_ui(ui, |ui| {
+                    for market in EXCHANGES {
+                        ui.selectable_value(&mut draft.rebuy.exchange, market.into(), market);
+                    }
+                });
             if ui.add(action("清除测算")).clicked() {
-                draft.rebuy = rebuy::Draft::new(&Value::Null);
+                draft.rebuy.inputs.iter_mut().for_each(String::clear);
+                draft.rebuy.custom_fees = false;
+                draft.rebuy.fee_in_coin = true;
             }
         });
         ui.add_space(6.0);
+        let fee = rebuy::default_fee(&draft.rebuy.exchange);
+        let reference = self.rebuy_quote(&draft.rebuy.asset);
+        let price_hint = reference
+            .map(|(quote, _)| chart::price(quote.price))
+            .unwrap_or_else(|| "留空用现价".into());
+        let fields: &[usize] = if draft.rebuy.custom_fees {
+            &[0, 1, 2, 3, 4]
+        } else {
+            &[0, 1, 4]
+        };
         egui::Grid::new("rebuy values")
-            .num_columns(5)
+            .num_columns(fields.len())
             .spacing([9.0, 5.0])
             .show(ui, |ui| {
-                for (_, label, _) in rebuy::FIELDS {
-                    ui.label(label);
+                for &i in fields {
+                    ui.label(rebuy::FIELDS[i].1);
                 }
                 ui.end_row();
-                for ((_, _, hint), value) in rebuy::FIELDS.into_iter().zip(&mut draft.rebuy.inputs)
-                {
+                for &i in fields {
+                    let hint = match i {
+                        1 => price_hint.clone(),
+                        2 | 3 => fee.to_string(),
+                        _ => rebuy::FIELDS[i].2.into(),
+                    };
                     ui.add_sized(
                         [108.0, 22.0],
-                        egui::TextEdit::singleline(value)
+                        egui::TextEdit::singleline(&mut draft.rebuy.inputs[i])
                             .font(egui::TextStyle::Monospace)
                             .desired_width(108.0)
                             .hint_text(hint),
@@ -1589,14 +1641,24 @@ impl Diary {
                 ui.end_row();
             });
         ui.add_space(6.0);
-        ui.checkbox(&mut draft.rebuy.fee_in_coin, "买回手续费从到账币中扣除");
+        ui.horizontal(|ui| {
+            ui.label(format!("标准吃单估算：卖出和买回各 {fee:.2}%"));
+            ui.checkbox(&mut draft.rebuy.custom_fees, "自定义费率");
+        });
+        if draft.rebuy.custom_fees {
+            ui.checkbox(&mut draft.rebuy.fee_in_coin, "买回手续费从到账币中扣除");
+        }
+        let price_note = if let Some((quote, source)) = reference {
+            format!(
+                "已成交请填实际价。留空则按保存时的 {source} 现价模拟（现价 {} USDT）。",
+                chart::price(quote.price)
+            )
+        } else {
+            "已成交请填实际成交价。行情可用时，成交价留空会按现价模拟。".into()
+        };
+        ui.label(RichText::new(price_note).small().color(DIM));
         ui.label(
-            RichText::new("卖出金额填扣费前成交额。目标留空时只计算保本；无手续费请填 0。")
-                .small()
-                .color(DIM),
-        );
-        ui.label(
-            RichText::new("以买回同样数量为基准，估算扣费后剩余金额。仅作测算，不会下单。")
+            RichText::new("卖出金额填扣费前成交额。按相同币数买回估算，目标净收益可留空。")
                 .small()
                 .color(DIM),
         );
@@ -1633,7 +1695,7 @@ impl Diary {
             });
             ui.add_space(6.0);
             if draft.rebuy_tab {
-                card().show(ui, |ui| Self::rebuy_settings(ui, &mut draft));
+                card().show(ui, |ui| self.rebuy_settings(ui, &mut draft));
             } else {
                 card().show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -1743,7 +1805,11 @@ impl Diary {
         });
         if commit {
             match draft
-                .finish(&self.preferred)
+                .finish(
+                    &self.preferred,
+                    self.rebuy_quote(&draft.rebuy.asset)
+                        .map(|(quote, source)| (quote.price, source)),
+                )
                 .and_then(|value| model::save(&value).map(|()| value))
             {
                 Ok(value) => {
