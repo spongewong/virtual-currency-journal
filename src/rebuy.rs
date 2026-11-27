@@ -22,6 +22,9 @@ pub struct Draft {
     pub inputs: [String; 5],
     pub fee_in_coin: bool,
     pub custom_fees: bool,
+    pub fixed_budget: bool,
+    pub buy_budget: String,
+    pub buy_price: String,
 }
 
 impl Draft {
@@ -40,6 +43,15 @@ impl Draft {
             custom_fees: value["custom_fees"]
                 .as_bool()
                 .unwrap_or(value["sell_fee"].is_number()),
+            fixed_budget: value["fixed_budget"].as_bool().unwrap_or(false),
+            buy_budget: value["buy_budget"]
+                .as_f64()
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
+            buy_price: value["buy_price"]
+                .as_f64()
+                .map(|n| n.to_string())
+                .unwrap_or_default(),
         }
     }
 
@@ -98,6 +110,23 @@ impl Draft {
                     .into(),
             );
         }
+        if self.fixed_budget {
+            value["fixed_budget"] = json!(true);
+            for (key, label, input) in [
+                ("buy_budget", "回买投入", &self.buy_budget),
+                ("buy_price", "回买价", &self.buy_price),
+            ] {
+                if !input.trim().is_empty() {
+                    let number = input
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|n| (1e-12..=1e15).contains(n))
+                        .ok_or_else(|| format!("{label}须大于 0。"))?;
+                    value[key] = json!(number);
+                }
+            }
+        }
         config["_rebuy"] = value;
         Ok(())
     }
@@ -106,6 +135,8 @@ impl Draft {
 pub struct Estimate {
     pub quantity: f64,
     pub received: f64,
+    gross_proceeds: f64,
+    sell_price: f64,
     cost_per_price: f64,
     pub target: f64,
 }
@@ -138,6 +169,8 @@ impl Estimate {
         Some(Self {
             quantity,
             received,
+            gross_proceeds: proceeds,
+            sell_price,
             cost_per_price,
             target,
         })
@@ -154,11 +187,52 @@ impl Estimate {
     pub fn surplus(&self, price: f64) -> f64 {
         self.received - price * self.cost_per_price
     }
+
+    pub fn fixed_budget(&self, plan: &Value, live_price: Option<f64>) -> Option<BudgetComparison> {
+        let price = plan["buy_price"]
+            .as_f64()
+            .or(live_price)
+            .filter(|n| (1e-12..=1e15).contains(n))?;
+        let budget = plan["buy_budget"].as_f64().unwrap_or(self.gross_proceeds);
+        let bought = budget / (price * (self.cost_per_price / self.quantity));
+        let extra_coins = bought - self.quantity;
+        // Compare against holding the original coins and keeping any additional cash.
+        let cash_difference = self.received - budget;
+        Some(BudgetComparison {
+            price,
+            extra_coins,
+            net_at_buy: cash_difference + extra_coins * price,
+            net_at_sell: cash_difference + extra_coins * self.sell_price,
+        })
+    }
+}
+
+pub struct BudgetComparison {
+    pub price: f64,
+    pub extra_coins: f64,
+    pub net_at_buy: f64,
+    pub net_at_sell: f64,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_budget_counts_coin_and_cash_differences_after_fees() {
+        let input = json!({"proceeds":200,"sell_price":60000,"sell_fee":0.1,"buy_fee":0.1,"target":0,"buy_price":50000});
+        let estimate = Estimate::new(&input).unwrap();
+        let result = estimate.fixed_budget(&input, None).unwrap();
+        assert!((result.extra_coins - 0.0006626666667).abs() < 1e-12);
+        assert!((result.net_at_buy - 32.9333333333).abs() < 1e-8);
+        assert!((result.net_at_sell - 39.56).abs() < 1e-8);
+        let bigger_budget = json!({"buy_budget":250});
+        let result = estimate
+            .fixed_budget(&bigger_budget, Some(50000.0))
+            .unwrap();
+        assert!((result.net_at_buy - 32.8833333333).abs() < 1e-8);
+        assert!((result.net_at_sell - 49.5).abs() < 1e-8);
+    }
 
     #[test]
     fn amount_only_uses_exchange_fee_and_snapshots_the_reference_price() {

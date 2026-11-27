@@ -1412,7 +1412,23 @@ impl Diary {
                 11.0,
                 INK,
             );
-            let (line, color) = if let Some((quote, source)) = self.rebuy_quote(asset) {
+            let live_quote = self.rebuy_quote(asset);
+            let (line, color) = if plan["fixed_budget"].as_bool() == Some(true) {
+                if let Some(result) =
+                    estimate.fixed_budget(plan, live_quote.map(|(quote, _)| quote.price))
+                {
+                    let price = chart::price(result.price);
+                    (
+                        format!(
+                            "{price} 回买  ·  币数差 {:+.8}  ·  净差 {:+.2} U  ·  回原价 {:+.2} U",
+                            result.extra_coins, result.net_at_buy, result.net_at_sell
+                        ),
+                        if result.net_at_buy >= 0.0 { GAIN } else { LOSS },
+                    )
+                } else {
+                    ("固定金额回买  ·  等待实时行情".into(), DIM)
+                }
+            } else if let Some((quote, source)) = live_quote {
                 let surplus = estimate.surplus(quote.price);
                 let state = if surplus < 0.0 {
                     "未到保本价"
@@ -1603,6 +1619,9 @@ impl Diary {
                 draft.rebuy.inputs.iter_mut().for_each(String::clear);
                 draft.rebuy.custom_fees = false;
                 draft.rebuy.fee_in_coin = true;
+                draft.rebuy.fixed_budget = false;
+                draft.rebuy.buy_budget.clear();
+                draft.rebuy.buy_price.clear();
             }
         });
         ui.add_space(6.0);
@@ -1647,6 +1666,28 @@ impl Diary {
         });
         if draft.rebuy.custom_fees {
             ui.checkbox(&mut draft.rebuy.fee_in_coin, "买回手续费从到账币中扣除");
+        }
+        ui.checkbox(&mut draft.rebuy.fixed_budget, "按固定金额回买");
+        if draft.rebuy.fixed_budget {
+            ui.horizontal(|ui| {
+                ui.label("回买投入");
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.rebuy.buy_budget)
+                        .desired_width(122.0)
+                        .hint_text("默认同卖出金额"),
+                );
+                ui.label("回买价");
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.rebuy.buy_price)
+                        .desired_width(122.0)
+                        .hint_text("留空跟随现价"),
+                );
+            });
+            ui.label(
+                RichText::new("首页净差以一直持有为基准，已扣买卖费和额外投入。")
+                    .small()
+                    .color(DIM),
+            );
         }
         let price_note = if let Some((quote, source)) = reference {
             format!(
