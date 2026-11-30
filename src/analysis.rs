@@ -139,6 +139,97 @@ fn atr(candles: &[Candle]) -> Option<f64> {
     Some(value)
 }
 
+const OPENAI_URL: &str = "https://api.openai.com/v1/responses";
+
+fn openai_agent() -> ureq::Agent {
+    let builder = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(30))
+        .redirects(0)
+        .https_only(true);
+    let proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .into_iter()
+        .find_map(|key| {
+            std::env::var(key)
+                .ok()
+                .and_then(|url| ureq::Proxy::new(&url).ok())
+        });
+    #[cfg(windows)]
+    let proxy = proxy.or_else(windows_openai_proxy);
+    match proxy {
+        Some(proxy) => builder.proxy(proxy).build(),
+        None => builder.build(),
+    }
+}
+
+#[cfg(windows)]
+fn windows_openai_proxy() -> Option<ureq::Proxy> {
+    use windows_sys::Win32::{
+        Foundation::GlobalFree,
+        Networking::WinHttp::{
+            WinHttpGetIEProxyConfigForCurrentUser, WINHTTP_CURRENT_USER_IE_PROXY_CONFIG,
+        },
+    };
+
+    fn read_wide(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        // WinHTTP returns a null-terminated UTF-16 string valid until GlobalFree.
+        unsafe {
+            let length = (0..).take_while(|&offset| *ptr.add(offset) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(ptr, length))
+        }
+    }
+
+    let mut config: WINHTTP_CURRENT_USER_IE_PROXY_CONFIG = unsafe { std::mem::zeroed() };
+    let success = unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut config) } != 0;
+    let server = read_wide(config.lpszProxy);
+    let bypass = read_wide(config.lpszProxyBypass);
+    for ptr in [
+        config.lpszProxy,
+        config.lpszProxyBypass,
+        config.lpszAutoConfigUrl,
+    ] {
+        if !ptr.is_null() {
+            unsafe { GlobalFree(ptr.cast()) };
+        }
+    }
+    const HOST: &str = "api.openai.com";
+    let bypasses_host = bypass
+        .split(|c: char| c == ';' || c.is_whitespace())
+        .any(|entry| {
+            let entry = entry.to_ascii_lowercase();
+            let hostname = entry.strip_prefix("https://").unwrap_or(&entry);
+            let hostname = hostname.strip_suffix(":443").unwrap_or(hostname);
+            hostname == HOST
+                || hostname == "*"
+                || hostname
+                    .strip_prefix('*')
+                    .is_some_and(|suffix| HOST.ends_with(suffix))
+        });
+    if !success || bypasses_host {
+        return None;
+    }
+    let address = server
+        .split(';')
+        .map(str::trim)
+        .find_map(|entry| {
+            entry
+                .split_once('=')
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+                .map(|(_, value)| value.trim())
+        })
+        .or_else(|| (!server.contains('=')).then_some(server.trim()))?;
+    if address.is_empty() {
+        return None;
+    }
+    if address.contains("://") {
+        ureq::Proxy::new(address).ok()
+    } else {
+        ureq::Proxy::new(&format!("http://{address}")).ok()
+    }
+}
+
 pub fn analyze(
     key: &str,
     label: &str,
@@ -152,11 +243,7 @@ pub fn analyze(
         .collect();
     let input =
         json!({"snapshot":label,"method":method.label(),"local_facts":facts,"ohlc_ms":recent});
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(30))
-        .redirects(0)
-        .build();
-    let result = agent.post("https://api.openai.com/v1/responses")
+    let result = openai_agent().post(OPENAI_URL)
         .set("Authorization", &format!("Bearer {key}"))
         .send_json(json!({
             "model": "gpt-5-mini",
@@ -172,8 +259,19 @@ pub fn analyze(
             .ok()
             .and_then(|value| response_text(&value))
             .ok_or("AI 未返回可显示的解读。"),
-        Err(ureq::Error::Status(401 | 403, _)) => Err("API 密钥无效，或账号没有访问权限。"),
-        Err(ureq::Error::Status(429, _)) => Err("API 配额不足或请求过于频繁。"),
+        Err(ureq::Error::Status(401, _)) => Err("API 密钥无效或已失效。"),
+        Err(ureq::Error::Status(403, _)) => Err("OpenAI 拒绝访问，请检查项目或地区权限。"),
+        Err(ureq::Error::Status(429, response)) => {
+            let quota = response
+                .into_json::<Value>()
+                .ok()
+                .is_some_and(|value| value["error"]["code"] == "insufficient_quota");
+            Err(if quota {
+                "OpenAI API 额度不足，请检查 API 账单。"
+            } else {
+                "OpenAI 请求过于频繁，请稍后重试。"
+            })
+        }
         Err(ureq::Error::Status(_, _)) => Err("AI 接口暂时无法完成请求。"),
         Err(_) => Err("暂时无法连接 OpenAI。"),
     }
@@ -196,6 +294,16 @@ fn response_text(value: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires network access to OpenAI"]
+    fn official_endpoint_is_reachable_without_a_key() {
+        let reply = openai_agent().post(OPENAI_URL).send_json(json!({}));
+        assert!(
+            matches!(reply, Err(ureq::Error::Status(401, _))),
+            "expected an authentication response from OpenAI"
+        );
+    }
 
     #[test]
     fn flat_trend_and_api_response() {

@@ -1,6 +1,6 @@
 [package]
 name = "virtual-diary"
-version = "2.4.0"
+version = "2.4.1"
 edition = "2021"
 
 [dependencies]
@@ -11,6 +11,9 @@ tempfile = "3"
 ureq = { version = "2.12", features = ["json"] }
 url = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Networking_WinHttp"] }
 
 [profile.release]
 strip = true
