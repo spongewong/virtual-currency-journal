@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod analysis;
 mod chart;
 mod glass;
 mod market;
@@ -420,6 +421,7 @@ struct Diary {
     quotes: HashMap<String, Quote>,
     supplemental: HashMap<String, Quote>,
     chart: chart::Chart,
+    analysis: analysis::Panel,
     chart_asset: String,
     chart_period: Period,
     chart_input: String,
@@ -463,6 +465,25 @@ impl Diary {
                 .entry(family)
                 .or_default()
                 .extend(["noto-sc".into(), "noto-sc-chart".into()]);
+        }
+        let system_fonts = [
+            "C:/Windows/Fonts/msyh.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/LanguageSupport/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+        ];
+        if let Some(data) = system_fonts
+            .into_iter()
+            .find_map(|path| std::fs::read(path).ok())
+        {
+            fonts
+                .font_data
+                .insert("system-cjk".into(), Arc::new(FontData::from_owned(data)));
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .push("system-cjk".into());
         }
         ctx.set_fonts(fonts);
         let mut visuals = egui::Visuals::dark();
@@ -515,6 +536,7 @@ impl Diary {
             quotes: HashMap::new(),
             supplemental: HashMap::new(),
             chart: chart::Chart::default(),
+            analysis: analysis::Panel::default(),
             chart_input: chart_asset.clone(),
             chart_asset,
             chart_period,
@@ -676,7 +698,11 @@ impl Diary {
     }
 
     fn open_editor(&mut self) {
-        if self.editor.is_none() && self.password.is_none() && self.config_error.is_none() {
+        if self.editor.is_none()
+            && self.password.is_none()
+            && !self.analysis.open
+            && self.config_error.is_none()
+        {
             let mut draft = Draft::new(&self.config, &self.view);
             if draft.rebuy.asset.is_empty() {
                 let assets = model::assets(&self.config);
@@ -1052,7 +1078,26 @@ impl Diary {
         } else {
             format!("{} K 线 · {}", period.label(), self.chart.source())
         };
-        canvas.text(17.0, 41.0, status, 11.0, DIM);
+        let status_painter =
+            canvas
+                .painter
+                .with_clip_rect(canvas.rect(17.0, 38.0, bounds.width() - 202.0, 20.0));
+        status_painter.text(
+            canvas.pos(17.0, 41.0),
+            egui::Align2::LEFT_TOP,
+            status,
+            egui::FontId::proportional(11.0),
+            DIM,
+        );
+        if ui
+            .put(
+                canvas.rect(bounds.width() - 178.0, 38.0, 69.0, 21.0),
+                action("行情分析"),
+            )
+            .clicked()
+        {
+            self.analysis.open = true;
+        }
         self.chart.draw(
             &canvas,
             plot,
@@ -1588,6 +1633,136 @@ impl Diary {
             .backdrop_color(Color32::from_black_alpha(126))
     }
 
+    fn analysis_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(receiver) = &self.analysis.pending {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    self.analysis.result = Some(result);
+                    self.analysis.pending = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.analysis.result = Some(Err("AI 请求已中断。"));
+                    self.analysis.pending = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if !self.analysis.open {
+            return;
+        }
+        let closed = self.chart.closed_candles();
+        let ready = self.chart.analysis_ready() && !closed.is_empty();
+        let period = self.chart_period.label();
+        let latest = closed
+            .last()
+            .map(|bar| beijing(bar.stamp, "%Y-%m-%d %H:%M:%S"))
+            .unwrap_or_default();
+        let label = format!(
+            "{}/{} · {} · {period} · K线起始 {latest} 北京时间",
+            self.chart_asset,
+            currency(&self.chart_asset),
+            self.chart.source()
+        );
+        let modal = self.modal(ctx, "market analysis modal");
+        modal.show(ctx, |ui| {
+            ui.set_min_width(555.0);
+            ui.set_max_width(610.0);
+            if popup_header(ui, "行情分析") {
+                self.analysis.open = false;
+            }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                for method in analysis::Method::ALL {
+                    ui.selectable_value(&mut self.analysis.method, method, method.label());
+                }
+            });
+            let facts = self.chart.analysis_facts(self.analysis.method);
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .max_height(305.0)
+                .show(ui, |ui| {
+                    ui.label(RichText::new("本机分析").strong());
+                    if ready {
+                        ui.label(RichText::new(&label).small().color(DIM));
+                        for fact in &facts {
+                            ui.label(fact);
+                        }
+                    } else {
+                        ui.label("等待可用的已结束 K 线。");
+                    }
+                    if let Some(result) = &self.analysis.result {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new("AI 解读").strong());
+                        ui.label(
+                            RichText::new(&self.analysis.request_label)
+                                .small()
+                                .color(DIM),
+                        );
+                        match result {
+                            Ok(text) => {
+                                ui.label(text);
+                            }
+                            Err(error) => {
+                                ui.colored_label(ALERT, *error);
+                            }
+                        }
+                    }
+                });
+            ui.add_space(9.0);
+            let env_key = std::env::var("OPENAI_API_KEY")
+                .ok()
+                .filter(|key| !key.trim().is_empty());
+            if env_key.is_none() {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.analysis.key)
+                            .password(true)
+                            .desired_width(250.0)
+                            .hint_text("OpenAI API 密钥（仅本次运行）"),
+                    );
+                    ui.hyperlink_to("获取密钥", "https://platform.openai.com/api-keys");
+                });
+            }
+            ui.label(
+                RichText::new("点击后将公开 K 线和指标发送给 OpenAI，可能产生 API 费用。")
+                    .small()
+                    .color(DIM),
+            );
+            if self.analysis.pending.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("正在生成解读…");
+                });
+            } else {
+                let has_key = env_key.is_some() || !self.analysis.key.trim().is_empty();
+                if ui
+                    .add_enabled(ready && has_key, action("请 AI 解读"))
+                    .clicked()
+                {
+                    let key = env_key.unwrap_or_else(|| self.analysis.key.trim().into());
+                    let method = self.analysis.method;
+                    let market_label = label.clone();
+                    let data = closed[closed.len().saturating_sub(48)..].to_vec();
+                    let (send, receive) = mpsc::channel();
+                    let ctx = ctx.clone();
+                    self.analysis.request_label = format!("{} · {}", method.label(), label);
+                    self.analysis.result = None;
+                    self.analysis.pending = Some(receive);
+                    std::thread::spawn(move || {
+                        let _ = send.send(analysis::analyze(
+                            key.trim(),
+                            &market_label,
+                            method,
+                            &facts,
+                            &data,
+                        ));
+                        ctx.request_repaint();
+                    });
+                }
+            }
+        });
+    }
+
     fn rebuy_settings(&self, ui: &mut egui::Ui, draft: &mut Draft) {
         ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -1933,10 +2108,14 @@ impl eframe::App for Diary {
         while let Ok(event) = self.rx.try_recv() {
             self.event(event);
         }
-        if self.chart_fullscreen
+        if (self.analysis.open || self.chart_fullscreen)
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            self.toggle_chart_fullscreen(ctx);
+            if self.analysis.open {
+                self.analysis.open = false;
+            } else {
+                self.toggle_chart_fullscreen(ctx);
+            }
         }
         egui::CentralPanel::default()
             .frame(
@@ -1963,6 +2142,9 @@ impl eframe::App for Diary {
                     self.dashboard(ui, ctx);
                 }
             });
+        if !self.compact {
+            self.analysis_dialog(ctx);
+        }
         if self.chart_fullscreen {
             chart::draw_fullscreen_cursor(ctx);
         } else if !self.compact {

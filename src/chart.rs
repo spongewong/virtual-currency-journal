@@ -60,6 +60,7 @@ pub struct Chart {
     source: String,
     bars: usize,
     failed: bool,
+    updated_at: Option<std::time::Instant>,
 }
 
 impl Default for Chart {
@@ -70,6 +71,7 @@ impl Default for Chart {
             source: String::new(),
             bars: DEFAULT_BARS,
             failed: false,
+            updated_at: None,
         }
     }
 }
@@ -84,6 +86,7 @@ impl Chart {
         self.averages.iter_mut().for_each(Vec::clear);
         self.source.clear();
         self.failed = false;
+        self.updated_at = None;
     }
 
     pub fn update(&mut self, source: String, candles: Vec<Candle>) {
@@ -92,7 +95,30 @@ impl Chart {
             self.averages = EMA_STYLES.map(|(period, _, _)| ema(&candles, period));
             self.candles = candles;
             self.source = source;
+            self.updated_at = Some(std::time::Instant::now());
         }
+    }
+
+    pub fn closed_candles(&self) -> &[Candle] {
+        &self.candles[..self.candles.len().saturating_sub(1)]
+    }
+
+    pub fn analysis_facts(&self, method: crate::analysis::Method) -> Vec<String> {
+        let closed = self.closed_candles();
+        let averages = std::array::from_fn(|i| {
+            self.averages[i]
+                .get(closed.len().checked_sub(1)?)
+                .copied()
+                .flatten()
+        });
+        crate::analysis::report(method, closed, averages, levels(closed))
+    }
+
+    pub fn analysis_ready(&self) -> bool {
+        !self.failed
+            && self
+                .updated_at
+                .is_some_and(|stamp| stamp.elapsed().as_secs() <= 15)
     }
 
     pub fn reset_zoom(&mut self) {

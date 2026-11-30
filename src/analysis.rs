@@ -1,0 +1,214 @@
+use crate::{chart, market::Candle};
+use serde_json::{json, Value};
+use std::{sync::mpsc, time::Duration};
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub enum Method {
+    #[default]
+    Overview,
+    Trend,
+    Levels,
+    Momentum,
+    Volatility,
+}
+
+impl Method {
+    pub const ALL: [Self; 5] = [
+        Self::Overview,
+        Self::Trend,
+        Self::Levels,
+        Self::Momentum,
+        Self::Volatility,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "综合分析",
+            Self::Trend => "EMA 趋势",
+            Self::Levels => "支撑与压力",
+            Self::Momentum => "RSI 动量",
+            Self::Volatility => "ATR 波动",
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Panel {
+    pub open: bool,
+    pub method: Method,
+    pub key: String,
+    pub pending: Option<mpsc::Receiver<Result<String, &'static str>>>,
+    pub result: Option<Result<String, &'static str>>,
+    pub request_label: String,
+}
+
+pub fn report(
+    method: Method,
+    candles: &[Candle],
+    averages: [Option<f64>; 4],
+    levels: (Option<f64>, Option<f64>),
+) -> Vec<String> {
+    let Some(last) = candles.last() else {
+        return vec!["历史数据不足".into()];
+    };
+    let mut lines = Vec::new();
+    let price = |v: Option<f64>| v.map(chart::price).unwrap_or_else(|| "—".into());
+    if matches!(method, Method::Overview | Method::Trend) {
+        let [fast, middle, slow, long] = averages;
+        let structure = match (fast, middle, slow, long) {
+            (Some(a), Some(b), Some(c), Some(d)) if a > b && b > c && c > d => "多头排列",
+            (Some(a), Some(b), Some(c), Some(d)) if a < b && b < c && c < d => "空头排列",
+            _ if averages.iter().any(Option::is_none) => "部分均线历史不足",
+            _ => "均线交错",
+        };
+        lines.push(format!(
+            "{structure}。EMA 144 / 166 / 200 / 360：{} / {} / {} / {}。",
+            price(fast),
+            price(middle),
+            price(slow),
+            price(long)
+        ));
+    }
+    if matches!(method, Method::Overview | Method::Levels) {
+        lines.push(format!(
+            "摆动支撑 {}，压力 {}。基于近期高低点。",
+            price(levels.0),
+            price(levels.1)
+        ));
+    }
+    if matches!(method, Method::Overview | Method::Momentum) {
+        lines.push(match rsi(candles) {
+            Some(value) => format!(
+                "RSI(14) {value:.1}，{}。",
+                if value >= 70.0 {
+                    "进入超买区"
+                } else if value <= 30.0 {
+                    "进入超卖区"
+                } else {
+                    "处于中性区"
+                }
+            ),
+            None => "RSI(14) 需要至少 15 根已结束 K 线。".into(),
+        });
+    }
+    if matches!(method, Method::Overview | Method::Volatility) {
+        lines.push(match atr(candles) {
+            Some(value) => format!(
+                "ATR(14) {}，约为收盘价的 {:.2}%。",
+                chart::price(value),
+                value / last.close * 100.0
+            ),
+            None => "ATR(14) 需要至少 15 根已结束 K 线。".into(),
+        });
+    }
+    lines
+}
+
+fn rsi(candles: &[Candle]) -> Option<f64> {
+    let mut moves = candles.windows(2).map(|pair| pair[1].close - pair[0].close);
+    let (mut gain, mut loss) = (0.0, 0.0);
+    for _ in 0..14 {
+        let change = moves.next()?;
+        gain += change.max(0.0) / 14.0;
+        loss += (-change).max(0.0) / 14.0;
+    }
+    for change in moves {
+        gain = (13.0 * gain + change.max(0.0)) / 14.0;
+        loss = (13.0 * loss + (-change).max(0.0)) / 14.0;
+    }
+    Some(if gain == 0.0 && loss == 0.0 {
+        50.0
+    } else {
+        100.0 * gain / (gain + loss)
+    })
+}
+
+fn atr(candles: &[Candle]) -> Option<f64> {
+    let mut ranges = candles.windows(2).map(|pair| {
+        let previous = pair[0].close;
+        let bar = pair[1];
+        bar.high.max(previous) - bar.low.min(previous)
+    });
+    let mut value = 0.0;
+    for _ in 0..14 {
+        value += ranges.next()? / 14.0;
+    }
+    for range in ranges {
+        value = (13.0 * value + range) / 14.0;
+    }
+    Some(value)
+}
+
+pub fn analyze(
+    key: &str,
+    label: &str,
+    method: Method,
+    facts: &[String],
+    candles: &[Candle],
+) -> Result<String, &'static str> {
+    let recent: Vec<_> = candles[candles.len().saturating_sub(48)..]
+        .iter()
+        .map(|bar| json!([bar.stamp, bar.open, bar.high, bar.low, bar.close]))
+        .collect();
+    let input =
+        json!({"snapshot":label,"method":method.label(),"local_facts":facts,"ohlc_ms":recent});
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(30))
+        .redirects(0)
+        .build();
+    let result = agent.post("https://api.openai.com/v1/responses")
+        .set("Authorization", &format!("Bearer {key}"))
+        .send_json(json!({
+            "model": "gpt-5-mini",
+            "store": false,
+            "reasoning": {"effort":"minimal"},
+            "max_output_tokens": 1100,
+            "instructions": "你负责解读公开现货行情。用简体中文纯文本，简短说明现有数据支持的观察、相反情景和需要进一步确认的条件。不要编造数据、新闻或实时价格，不给下单指令或确定性预测。OHLC 只有已结束的K线，每行为UTC毫秒时间戳、开、高、低、收。仅使用提供的资料。",
+            "input": input.to_string()
+        }));
+    match result {
+        Ok(response) => response
+            .into_json::<Value>()
+            .ok()
+            .and_then(|value| response_text(&value))
+            .ok_or("AI 未返回可显示的解读。"),
+        Err(ureq::Error::Status(401 | 403, _)) => Err("API 密钥无效，或账号没有访问权限。"),
+        Err(ureq::Error::Status(429, _)) => Err("API 配额不足或请求过于频繁。"),
+        Err(ureq::Error::Status(_, _)) => Err("AI 接口暂时无法完成请求。"),
+        Err(_) => Err("暂时无法连接 OpenAI。"),
+    }
+}
+
+fn response_text(value: &Value) -> Option<String> {
+    let text = value["output"]
+        .as_array()?
+        .iter()
+        .filter(|item| item["type"] == "message")
+        .filter_map(|item| item["content"].as_array())
+        .flatten()
+        .filter(|part| part["type"] == "output_text")
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.trim().is_empty()).then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_trend_and_api_response() {
+        let bar = Candle {
+            stamp: 0,
+            open: 10.0,
+            high: 11.0,
+            low: 9.0,
+            close: 10.0,
+        };
+        assert_eq!(rsi(&[bar; 15]), Some(50.0));
+        assert!((atr(&[bar; 15]).unwrap() - 2.0).abs() < 1e-10);
+        assert!(rsi(&[bar; 14]).is_none());
+        assert_eq!(response_text(&json!({"output":[{"type":"reasoning"},{"type":"message","content":[{"type":"output_text","text":"走势"}]}]})).as_deref(), Some("走势"));
+    }
+}
