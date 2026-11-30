@@ -5,6 +5,7 @@ mod chart;
 mod glass;
 mod market;
 mod model;
+mod patterns;
 mod rebuy;
 
 use chrono::{DateTime, FixedOffset};
@@ -1676,7 +1677,11 @@ impl Diary {
                     ui.selectable_value(&mut self.analysis.method, method, method.label());
                 }
             });
-            let facts = self.chart.analysis_facts(self.analysis.method);
+            let facts = if ready {
+                self.chart.analysis_facts(self.analysis.method)
+            } else {
+                Vec::new()
+            };
             ui.add_space(6.0);
             egui::ScrollArea::vertical()
                 .max_height(305.0)
@@ -1724,7 +1729,7 @@ impl Diary {
                 });
             }
             ui.label(
-                RichText::new("点击后将公开 K 线和指标发送给 OpenAI，可能产生 API 费用。")
+                RichText::new("AI 解读可选。点击后发送公开 K 线和指标，可能产生 API 费用。")
                     .small()
                     .color(DIM),
             );

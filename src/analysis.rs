@@ -1,10 +1,11 @@
-use crate::{chart, market::Candle};
+use crate::{chart, market::Candle, patterns};
 use serde_json::{json, Value};
 use std::{sync::mpsc, time::Duration};
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub enum Method {
     #[default]
+    Patterns,
     Overview,
     Trend,
     Levels,
@@ -13,7 +14,8 @@ pub enum Method {
 }
 
 impl Method {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Patterns,
         Self::Overview,
         Self::Trend,
         Self::Levels,
@@ -23,6 +25,7 @@ impl Method {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Patterns => "形态识别",
             Self::Overview => "综合分析",
             Self::Trend => "EMA 趋势",
             Self::Levels => "支撑与压力",
@@ -48,6 +51,9 @@ pub fn report(
     averages: [Option<f64>; 4],
     levels: (Option<f64>, Option<f64>),
 ) -> Vec<String> {
+    if method == Method::Patterns {
+        return patterns::report(candles);
+    }
     let Some(last) = candles.last() else {
         return vec!["历史数据不足".into()];
     };
