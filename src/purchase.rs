@@ -434,6 +434,13 @@ impl Dialog {
             ui.label(RichText::new("请核对成交时间。截图未标时区时采用北京时间。").color(DIM));
         }
         ui.label(RichText::new("手续费以计价币填写，留空按零计算。").color(DIM));
+        let show_recorded_total = self
+            .image_rows
+            .iter()
+            .any(|row| row.receipt.total.is_some());
+        if show_recorded_total {
+            ui.label(RichText::new("截图中的实付或到账金额会直接用于统计。").color(DIM));
+        }
         egui::ScrollArea::both().max_height(315.0).show(ui, |ui| {
             egui::Grid::new("spot import rows")
                 .striped(true)
@@ -449,6 +456,9 @@ impl Dialog {
                         "手续费",
                     ] {
                         ui.strong(heading);
+                    }
+                    if show_recorded_total {
+                        ui.strong("实付 / 到账");
                     }
                     ui.end_row();
                     for (index, row) in self.image_rows.iter_mut().enumerate() {
@@ -468,6 +478,9 @@ impl Dialog {
                                     "选填"
                                 }),
                         );
+                        if show_recorded_total {
+                            ui.label(r.total.as_deref().unwrap_or("—"));
+                        }
                         ui.end_row();
                     }
                 });

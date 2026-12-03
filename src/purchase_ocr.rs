@@ -68,7 +68,7 @@ fn native_ocr() -> Result<Option<std::process::Output>, &'static str> {
         WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
     };
     let mut file = vec![0_u16; 32768];
-    let title: Vec<u16> = "选择现货买入截图\0".encode_utf16().collect();
+    let title: Vec<u16> = "选择现货成交截图\0".encode_utf16().collect();
     let filter: Vec<u16> = "图片\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff\0\0"
         .encode_utf16()
         .collect();
