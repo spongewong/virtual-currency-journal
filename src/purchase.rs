@@ -113,6 +113,79 @@ impl TradeTotals {
     }
 }
 
+fn scoped_trades(row: &Value, account: Option<&str>) -> Vec<(usize, model::Purchase)> {
+    let mut trades: Vec<_> = model::purchase_rows(row)
+        .filter(|(_, trade)| account.is_none_or(|account| trade.account == account))
+        .collect();
+    trades.sort_by_key(|(index, trade)| std::cmp::Reverse((trade.stamp, *index)));
+    trades
+}
+
+pub fn holding_line(asset: &str, position: &Value) -> String {
+    let quantity = model::base_quantity(position).map_or_else(|| "—".into(), display_amount);
+    let average = model::number(position, "average").map_or_else(|| "—".into(), chart::price);
+    format!(
+        "当前持有 {quantity} {asset}  ·  持仓均价 {average} {}",
+        currency(asset)
+    )
+}
+
+pub fn holding_trades(ui: &mut egui::Ui, asset: &str, row: &Value, account: Option<&str>) {
+    let trades = scoped_trades(row, account);
+    if trades.is_empty() {
+        ui.label(RichText::new("当前范围暂无录入的现货成交。").color(DIM));
+        return;
+    }
+    let mut totals = TradeTotals::default();
+    for (_, trade) in &trades {
+        totals.include(trade);
+    }
+    let unit = currency(asset);
+    ui.horizontal_wrapped(|ui| totals.show(ui, asset, unit));
+    if trades.len() > 8 {
+        ui.label(
+            RichText::new(format!("最近 8 笔 · 共 {} 笔 · 北京时间", trades.len())).color(DIM),
+        );
+    } else {
+        ui.label(RichText::new(format!("{} 笔 · 北京时间", trades.len())).color(DIM));
+    }
+    ui.add_space(SECTION_GAP / 2.0);
+    egui::ScrollArea::horizontal()
+        .id_salt("holding trade list")
+        .show(ui, |ui| {
+            egui::Grid::new("holding trade rows")
+                .striped(true)
+                .spacing([12.0, 8.0])
+                .show(ui, |ui| {
+                    for heading in [
+                        "成交时间",
+                        "账户",
+                        "方向",
+                        "成交数量",
+                        "成交单价",
+                        "买入成本 / 净收入",
+                    ] {
+                        ui.strong(heading);
+                    }
+                    ui.end_row();
+                    for (_, trade) in trades.iter().take(8) {
+                        ui.label(beijing(trade.stamp, "%Y-%m-%d %H:%M:%S"));
+                        ui.label(ledger_account(&trade.account));
+                        ui.label(trade.side.label());
+                        let quantity = if trade.side == model::Side::Buy {
+                            "+"
+                        } else {
+                            "−"
+                        };
+                        ui.label(format!("{quantity}{}", display_amount(trade.quantity)));
+                        ui.label(display_amount(trade.price));
+                        ui.label(format!("{} {unit}", display_amount(trade.total())));
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
 impl Dialog {
     pub fn history(asset: String, account: String, notice: String) -> Self {
         let mut dialog = Self::new(asset, account, Mode::History);
@@ -666,10 +739,7 @@ impl Dialog {
 
     fn show_entries(&self, ui: &mut egui::Ui, row: &Value, unit: &str) -> Option<Mode> {
         let mut requested = None;
-        let mut trades: Vec<_> = model::purchase_rows(row)
-            .filter(|(_, trade)| self.account == "*" || trade.account == self.account)
-            .collect();
-        trades.sort_by_key(|(index, trade)| std::cmp::Reverse((trade.stamp, *index)));
+        let trades = scoped_trades(row, (self.account != "*").then_some(self.account.as_str()));
         let mut totals = TradeTotals::default();
         for (_, trade) in &trades {
             totals.include(trade);
@@ -821,6 +891,41 @@ fn display_amount(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn holdings_details_follow_the_same_account_records_as_current_inventory() {
+        let mut config = serde_json::json!({
+            "BTC": {
+                "accounts": {"OKX": {"quantity": 1, "average": 50}},
+                "purchases": [
+                    {"account": "OKX", "side": "buy", "quantity": 1, "price": 60, "fee": 0, "stamp": 1},
+                    {"account": "OKX", "side": "sell", "quantity": 0.5, "price": 70, "fee": 1, "stamp": 2},
+                    {"account": "Gate", "side": "buy", "quantity": 2, "price": 80, "fee": 0, "stamp": 3}
+                ]
+            }
+        });
+        let records = scoped_trades(&config["BTC"], Some("OKX"));
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].1.side, model::Side::Sell);
+        let mut totals = TradeTotals::default();
+        for (_, record) in &records {
+            totals.include(record);
+        }
+        let position = model::tracked_position(&config["BTC"], "OKX");
+        assert_eq!(
+            model::base_quantity(&position),
+            Some(1.0 + totals.bought - totals.sold)
+        );
+        assert_eq!(model::number(&position, "average"), Some(55.0));
+        assert_eq!((totals.paid, totals.received), (60.0, 34.0));
+        assert_eq!(scoped_trades(&config["BTC"], None).len(), 3);
+        model::remove_purchase(&mut config, "BTC", records[0].0).unwrap();
+        assert_eq!(scoped_trades(&config["BTC"], Some("OKX")).len(), 1);
+        assert_eq!(
+            model::base_quantity(&model::tracked_position(&config["BTC"], "OKX")),
+            Some(2.0)
+        );
+    }
 
     #[test]
     fn edits_prefill_original_values_without_rounding() {

@@ -34,6 +34,8 @@ const DASHBOARD_SIZE: [f32; 2] = [856.0, 680.0];
 const DASHBOARD_GUTTER: f32 = 130.0;
 const DASHBOARD_BODY_TOP: f32 = 47.0;
 const DASHBOARD_BODY_HEIGHT: f32 = 745.0;
+const HOLDING_TOP: f32 = 270.0;
+const HOLDING_CARD_HEIGHT: f32 = 130.0;
 const TITLE_HEIGHT: f32 = 34.0;
 const DASHBOARD_SCALE_HEIGHT: f32 = 730.0;
 const BG: Color32 = Color32::from_rgb(40, 41, 45);
@@ -578,6 +580,11 @@ impl DashboardTab {
     }
 }
 
+fn holding_cards_bottom(count: usize) -> f32 {
+    let rows = count.div_ceil(3).max(1);
+    HOLDING_TOP + rows as f32 * HOLDING_CARD_HEIGHT + (rows - 1) as f32 * SECTION_GAP
+}
+
 struct WyckoffSnapshot {
     asset: String,
     requested: String,
@@ -590,6 +597,9 @@ struct Diary {
     purchase: Option<purchase::Dialog>,
     wyckoff: [Option<WyckoffSnapshot>; 3],
     dashboard_tab: DashboardTab,
+    holding_asset: String,
+    holding_notice: String,
+    scroll_to_holding: bool,
     config: Value,
     config_error: Option<String>,
     notice: Option<String>,
@@ -708,6 +718,9 @@ impl Diary {
             purchase: None,
             wyckoff: [None, None, None],
             dashboard_tab: DashboardTab::Holdings,
+            holding_asset: String::new(),
+            holding_notice: String::new(),
+            scroll_to_holding: false,
             config,
             config_error,
             notice: None,
@@ -855,17 +868,20 @@ impl Diary {
         }
         self.view = view;
         self.page = 0;
+        self.holding_notice.clear();
     }
 
     fn scoped_assets(&self) -> Vec<String> {
         model::assets(&self.config)
             .into_iter()
             .filter(|asset| {
+                let row = &self.config[asset];
                 self.view.is_empty()
-                    || !model::tracked_position(&self.config[asset], &self.view)
+                    || !model::account_record(row, &self.view)
                         .as_object()
                         .unwrap()
                         .is_empty()
+                    || model::purchases(row).any(|trade| trade.account == self.view)
                     || (asset == "USDT"
                         && model::number(&self.config["_balances"], &self.view).is_some())
             })
@@ -1504,17 +1520,20 @@ impl Diary {
     fn card(&self, canvas: &Board, asset: &str, x: f32, y: f32) {
         canvas.panel(x, y, 232.0, 130.0);
         canvas.coin(asset, x + 25.0, y + 24.0);
-        canvas.text(
-            x + 45.0,
-            y + 14.0,
-            format!(
-                "{asset}/{}{}",
-                currency(asset),
-                if asset == "USDT" { " 参考" } else { "" }
-            ),
-            13.0,
-            INK,
-        );
+        canvas
+            .painter
+            .with_clip_rect(canvas.rect(x + 45.0, y + 12.0, 128.0, 22.0))
+            .text(
+                canvas.pos(x + 45.0, y + 14.0),
+                egui::Align2::LEFT_TOP,
+                format!(
+                    "{asset}/{}{}",
+                    currency(asset),
+                    if asset == "USDT" { " 参考" } else { "" }
+                ),
+                egui::FontId::proportional(13.0),
+                INK,
+            );
         let position = self.record(asset);
         let price = self.quotes.get(asset).map(|q| q.price);
         canvas.text(x + 13.0, y + 42.0, price_text(asset, price), 21.0, INK);
@@ -1819,16 +1838,21 @@ impl Diary {
         let sections_y = 197.0;
         let chart_start = sections_y + 268.0 - DASHBOARD_BODY_TOP;
         let chart_height = (area.height() - chart_start - 10.0).max(291.0);
+        let (holding_page, pages) = self.page_assets();
         ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("dashboard content")
                 .max_height(area.height())
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let content_height = if self.dashboard_tab == DashboardTab::Chart {
-                        chart_start + chart_height + 10.0
-                    } else {
-                        DASHBOARD_BODY_HEIGHT
+                    let content_height = match self.dashboard_tab {
+                        DashboardTab::Chart => chart_start + chart_height + 10.0,
+                        DashboardTab::Holdings => {
+                            sections_y - DASHBOARD_BODY_TOP
+                                + holding_cards_bottom(holding_page.len())
+                                + if pages > 1 { 40.0 } else { SECTION_GAP }
+                        }
+                        DashboardTab::Rebuy => DASHBOARD_BODY_HEIGHT,
                     };
                     let (content, _) = ui.allocate_exact_size(
                         Vec2::new(710.0 * content_scale_x, content_height),
@@ -1848,12 +1872,24 @@ impl Diary {
                             content_scale_x,
                         },
                         chart_height,
+                        &holding_page,
+                        pages,
                     );
+                    if self.dashboard_tab == DashboardTab::Holdings {
+                        self.holding_details(ui);
+                    }
                 });
         });
     }
 
-    fn dashboard_sections(&mut self, ui: &mut egui::Ui, canvas: &Board, chart_height: f32) {
+    fn dashboard_sections(
+        &mut self,
+        ui: &mut egui::Ui,
+        canvas: &Board,
+        chart_height: f32,
+        assets: &[String],
+        pages: usize,
+    ) {
         self.overview(ui, canvas);
         canvas.detail(134.0, 207.0, self.status.clone(), DIM);
         for (index, tab) in DashboardTab::ALL.into_iter().enumerate() {
@@ -1873,7 +1909,7 @@ impl Diary {
             }
         }
         match self.dashboard_tab {
-            DashboardTab::Holdings => self.holdings(ui, canvas),
+            DashboardTab::Holdings => self.holdings(ui, canvas, assets, pages),
             DashboardTab::Rebuy => {
                 canvas.panel(132.0, 268.0, 708.0, 101.0);
                 self.rebuy_summary(ui, canvas);
@@ -1884,8 +1920,7 @@ impl Diary {
         }
     }
 
-    fn holdings(&mut self, ui: &mut egui::Ui, canvas: &Board) {
-        let (assets, pages) = self.page_assets();
+    fn holdings(&mut self, ui: &mut egui::Ui, canvas: &Board, assets: &[String], pages: usize) {
         if assets.is_empty() {
             canvas.text(145.0, 281.0, "当前账户暂无持仓", 20.0, INK);
             canvas.text(
@@ -1898,11 +1933,11 @@ impl Diary {
         }
         for (index, asset) in assets.iter().enumerate() {
             let x = 132.0 + (index % 3) as f32 * 238.0;
-            let y = 270.0 + (index / 3) as f32 * (130.0 + SECTION_GAP);
+            let y = HOLDING_TOP + (index / 3) as f32 * (HOLDING_CARD_HEIGHT + SECTION_GAP);
             self.card(canvas, asset, x, y);
             if ui
                 .interact(
-                    canvas.rect(x, y, 232.0, 130.0),
+                    canvas.rect(x, y + 39.0, 232.0, HOLDING_CARD_HEIGHT - 39.0),
                     ui.id().with(("holding chart", asset)),
                     egui::Sense::click(),
                 )
@@ -1913,27 +1948,100 @@ impl Diary {
                 self.select_chart_asset(asset);
                 self.dashboard_tab = DashboardTab::Chart;
             }
+            if ui
+                .put(
+                    canvas.rect(x + 178.0, y + 10.0, 45.0, 23.0),
+                    action("持仓").small(),
+                )
+                .on_hover_text("查看当前持仓和已录入成交")
+                .clicked()
+            {
+                if self.holding_asset != *asset {
+                    self.holding_notice.clear();
+                }
+                self.holding_asset.clone_from(asset);
+                self.scroll_to_holding = true;
+            }
         }
         if pages > 1 {
+            let y = holding_cards_bottom(assets.len()) + SECTION_GAP;
             if ui
-                .put(canvas.rect(715.0, 558.0, 32.0, 23.0), action("◀"))
+                .put(canvas.rect(715.0, y, 32.0, 23.0), action("◀"))
                 .clicked()
             {
                 self.page = (self.page + pages - 1) % pages;
             }
             canvas.painter.text(
-                canvas.pos(776.0, 570.0),
+                canvas.pos(776.0, y + 12.0),
                 egui::Align2::CENTER_CENTER,
                 format!("{} / {pages}", self.page + 1),
                 egui::FontId::proportional(13.0),
                 INK,
             );
             if ui
-                .put(canvas.rect(808.0, 558.0, 32.0, 23.0), action("▶"))
+                .put(canvas.rect(808.0, y, 32.0, 23.0), action("▶"))
                 .clicked()
             {
                 self.page = (self.page + 1) % pages;
             }
+        }
+    }
+
+    fn holding_details(&mut self, ui: &mut egui::Ui) {
+        let assets = self.scoped_assets();
+        if assets.is_empty() {
+            return;
+        }
+        let account = (!self.view.is_empty()).then_some(self.view.as_str());
+        if !assets.contains(&self.holding_asset) {
+            self.holding_asset = assets
+                .iter()
+                .find(|asset| {
+                    model::purchases(&self.config[*asset])
+                        .any(|trade| account.is_none_or(|account| trade.account == account))
+                })
+                .unwrap_or(&assets[0])
+                .clone();
+            self.holding_notice.clear();
+        }
+        let mut open = false;
+        Frame::new()
+            .fill(CARD)
+            .corner_radius(10)
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let heading = ui.strong("持仓与成交");
+                    if self.purchase.is_none() && std::mem::take(&mut self.scroll_to_holding) {
+                        heading.scroll_to_me(Some(egui::Align::TOP));
+                    }
+                    let previous = self.holding_asset.clone();
+                    egui::ComboBox::from_id_salt("holding asset")
+                        .selected_text(&self.holding_asset)
+                        .width(92.0)
+                        .show_ui(ui, |ui| {
+                            for asset in assets {
+                                ui.selectable_value(&mut self.holding_asset, asset.clone(), asset);
+                            }
+                        });
+                    if previous != self.holding_asset {
+                        self.holding_notice.clear();
+                    }
+                    ui.label(RichText::new(account_label(&self.view)).color(DIM));
+                    open = ui.add(action("查看全部成交")).clicked();
+                });
+                ui.add_space(SECTION_GAP / 2.0);
+                let asset = &self.holding_asset;
+                ui.strong(purchase::holding_line(asset, &self.record(asset)));
+                if !self.holding_notice.is_empty() {
+                    ui.label(RichText::new(&self.holding_notice).color(DIM));
+                }
+                let account = (!self.view.is_empty()).then_some(self.view.as_str());
+                purchase::holding_trades(ui, asset, &self.config[asset], account);
+            });
+        if open {
+            self.open_purchase_for(true, self.holding_asset.clone());
         }
     }
 
@@ -2494,13 +2602,6 @@ impl Diary {
     }
 
     fn open_purchase(&mut self, details: bool) {
-        if self.editor.is_some()
-            || self.password.is_some()
-            || self.analysis.open
-            || self.config_error.is_some()
-        {
-            return;
-        }
         let assets = model::assets(&self.config);
         let asset = assets
             .iter()
@@ -2508,6 +2609,18 @@ impl Diary {
             .or_else(|| assets.first())
             .cloned()
             .unwrap_or_default();
+        self.open_purchase_for(details, asset);
+    }
+
+    fn open_purchase_for(&mut self, details: bool, asset: String) {
+        if self.editor.is_some()
+            || self.purchase.is_some()
+            || self.password.is_some()
+            || self.analysis.open
+            || self.config_error.is_some()
+        {
+            return;
+        }
         let account = if details && self.view.is_empty() {
             "*".into()
         } else {
@@ -2584,7 +2697,26 @@ impl Diary {
                 Ok((asset, notice)) => {
                     self.config = next;
                     self.selection.lock().unwrap().assets = model::assets(&self.config);
-                    self.page = 0;
+                    if !self.view.is_empty() && self.view != draft.account {
+                        self.view.clear();
+                    }
+                    self.page = self
+                        .scoped_assets()
+                        .iter()
+                        .position(|coin| *coin == asset)
+                        .map_or(0, |index| index / PAGE);
+                    self.dashboard_tab = DashboardTab::Holdings;
+                    self.holding_asset.clone_from(&asset);
+                    self.holding_notice = if notice.is_empty() {
+                        "已保存，持仓已更新。".into()
+                    } else {
+                        notice
+                    };
+                    self.scroll_to_holding = true;
+                    if draft.mode == Mode::Add {
+                        ctx.request_repaint();
+                        return;
+                    }
                     let account = match draft.history_account {
                         Some(account)
                             if account == "*" || matches!(draft.mode, Mode::Delete(_)) =>
@@ -2593,7 +2725,11 @@ impl Diary {
                         }
                         _ => draft.account,
                     };
-                    self.purchase = Some(purchase::Dialog::history(asset, account, notice));
+                    self.purchase = Some(purchase::Dialog::history(
+                        asset,
+                        account,
+                        self.holding_notice.clone(),
+                    ));
                     return;
                 }
                 Err(error) => draft.error = error,
@@ -2725,6 +2861,24 @@ impl Diary {
                     });
                     if let Some(asset) = removal {
                         draft.clear(&asset);
+                    }
+                    let with_trades: Vec<_> = model::assets(&draft.data)
+                        .into_iter()
+                        .filter(|asset| {
+                            model::purchases(&self.config[asset])
+                                .any(|trade| trade.account == draft.profile)
+                        })
+                        .collect();
+                    if !with_trades.is_empty() {
+                        ui.add_space(8.0);
+                        card().show(ui, |ui| {
+                            ui.strong("已保存持仓");
+                            for asset in with_trades {
+                                let position =
+                                    model::tracked_position(&self.config[&asset], &draft.profile);
+                                ui.label(purchase::holding_line(&asset, &position));
+                            }
+                        });
                     }
                 }
                 true
