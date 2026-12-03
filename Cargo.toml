@@ -1,6 +1,6 @@
 [package]
 name = "virtual-diary"
-version = "2.8.4"
+version = "2.9.0"
 edition = "2021"
 
 [dependencies]
@@ -13,7 +13,7 @@ url = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Networking_WinHttp"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 strip = true

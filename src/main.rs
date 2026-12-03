@@ -7,6 +7,7 @@ mod market;
 mod model;
 mod patterns;
 mod purchase;
+mod purchase_ocr;
 mod rebuy;
 mod wyckoff;
 

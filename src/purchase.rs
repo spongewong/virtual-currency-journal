@@ -4,6 +4,7 @@ use crate::{
 use chrono::{NaiveDateTime, Utc};
 use eframe::egui::{self, RichText};
 use serde_json::Value;
+use std::sync::mpsc;
 
 const FIELD_WIDTH: f32 = 224.0;
 
@@ -27,6 +28,8 @@ pub struct Dialog {
     fee: String,
     cost: String,
     cost_per_coin: bool,
+    image_job: Option<mpsc::Receiver<Result<Option<crate::purchase_ocr::Receipt>, &'static str>>>,
+    image_note: String,
     pub error: String,
 }
 
@@ -44,6 +47,8 @@ impl Dialog {
             fee: String::new(),
             cost: String::new(),
             cost_per_coin: false,
+            image_job: None,
+            image_note: String::new(),
             error: String::new(),
         }
     }
@@ -118,6 +123,7 @@ impl Dialog {
         config: &Value,
         requested: &mut Option<Mode>,
     ) -> bool {
+        self.poll_image(config);
         if let Mode::Delete(index) = self.mode {
             let Some(trade) = model::purchase_at(&config[&self.asset], index) else {
                 ui.label("这笔买入记录不存在。");
@@ -153,6 +159,10 @@ impl Dialog {
         if assets.is_empty() {
             ui.label("请先在持仓设置添加币种。");
             return false;
+        }
+        if self.mode == Mode::Add {
+            self.image_controls(ui);
+            ui.add_space(SECTION_GAP / 2.0);
         }
         egui::Grid::new("purchase filters")
             .spacing([16.0, 8.0])
@@ -275,7 +285,81 @@ impl Dialog {
         if !self.error.is_empty() {
             ui.colored_label(ALERT, &self.error);
         }
-        true
+        self.image_job.is_none()
+    }
+
+    fn image_controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(self.image_job.is_none(), action("识别现货截图"))
+                .clicked()
+            {
+                self.error.clear();
+                self.image_note.clear();
+                let (send, receive) = mpsc::channel();
+                let ctx = ui.ctx().clone();
+                self.image_job = Some(receive);
+                std::thread::spawn(move || {
+                    let _ = send.send(crate::purchase_ocr::capture());
+                    ctx.request_repaint();
+                });
+            }
+            if self.image_job.is_some() {
+                ui.spinner();
+                ui.label("等待选择或正在识别…");
+            } else {
+                ui.label(RichText::new("选择一笔已成交的现货买入详情。").color(DIM));
+            }
+        });
+        if !self.image_note.is_empty() {
+            ui.label(RichText::new(&self.image_note).color(DIM));
+        }
+    }
+
+    fn poll_image(&mut self, config: &Value) {
+        let Some(job) = &self.image_job else { return };
+        let result = match job.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("图片识别中断，请重试。"),
+        };
+        self.image_job = None;
+        let receipt = match result {
+            Ok(Some(receipt)) => receipt,
+            Ok(None) => return,
+            Err(error) => {
+                self.error = error.into();
+                return;
+            }
+        };
+        if !config.get(&receipt.asset).is_some_and(Value::is_object) {
+            self.error = format!("识别到 {}，请先在持仓设置添加该币种。", receipt.asset);
+            return;
+        }
+        self.asset = receipt.asset;
+        if let Some(account) = receipt.account {
+            self.account = account.into();
+        }
+        self.date = receipt.date.unwrap_or_default();
+        self.quantity = receipt.quantity.unwrap_or_default();
+        self.price = receipt.price.unwrap_or_default();
+        self.fee = receipt.fee.unwrap_or_default();
+        self.cost = receipt.total.unwrap_or_default();
+        self.original_stamp = None;
+        self.cost_per_coin = false;
+        self.image_note = "已填写识别项，请核对并补齐空白。".into();
+        if receipt.account.is_none() {
+            self.image_note.push_str(" 请核对账户。");
+        }
+        if receipt.assumed_beijing {
+            self.image_note
+                .push_str(" 截图未标时区，时间暂按北京时间。");
+        }
+        if receipt.other_fee_currency {
+            self.image_note
+                .push_str(" 手续费币种不明或与计价币不同，请手动核对。");
+        }
+        self.error.clear();
     }
 
     fn show_entries(&self, ui: &mut egui::Ui, row: &Value, unit: &str) -> Option<Mode> {

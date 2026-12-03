@@ -11,6 +11,13 @@ app="$stage/虚拟日记.app/Contents"
 mkdir -p "$app/MacOS" "$app/Resources" dist
 lipo -create "$target/aarch64-apple-darwin/release/virtual-diary" \
     "$target/x86_64-apple-darwin/release/virtual-diary" -output "$app/MacOS/virtual-diary"
+for arch in arm64 x86_64; do
+    xcrun swiftc -O -target "$arch-apple-macos11.0" packaging/purchase_ocr.swift \
+        -o "$target/purchase-ocr-$arch"
+done
+lipo -create "$target/purchase-ocr-arm64" "$target/purchase-ocr-x86_64" \
+    -output "$app/MacOS/purchase-ocr"
+codesign --force --sign - "$app/MacOS/purchase-ocr"
 cp assets/app-icon.icns assets/OFL.txt "$app/Resources/"
 cat > "$app/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -21,11 +28,11 @@ cat > "$app/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>虚拟日记</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleIconFile</key><string>app-icon.icns</string>
-  <key>CFBundleShortVersionString</key><string>2.8.4</string>
-  <key>CFBundleVersion</key><string>2.8.4</string>
+  <key>CFBundleShortVersionString</key><string>2.9.0</string>
+  <key>CFBundleVersion</key><string>2.9.0</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
 </dict></plist>
 PLIST
 codesign --force --sign - "$stage/虚拟日记.app"
-pkgbuild --root "$stage" --identifier local.btc.desktop.quote --version 2.8.4 \
+pkgbuild --root "$stage" --identifier local.btc.desktop.quote --version 2.9.0 \
     --install-location /Applications "dist/虚拟日记-macOS-安装包.pkg"
