@@ -1,11 +1,13 @@
-use crate::{chart, market::Candle, patterns};
+use crate::{chart, market::Candle, patterns, wyckoff};
 use serde_json::{json, Value};
 use std::{sync::mpsc, time::Duration};
+use wyckoff::Bias;
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub enum Method {
     #[default]
     Patterns,
+    Synthesis,
     Overview,
     Trend,
     Levels,
@@ -14,7 +16,8 @@ pub enum Method {
 }
 
 impl Method {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
+        Self::Synthesis,
         Self::Patterns,
         Self::Overview,
         Self::Trend,
@@ -26,6 +29,7 @@ impl Method {
     pub fn label(self) -> &'static str {
         match self {
             Self::Patterns => "形态识别",
+            Self::Synthesis => "趋势总览",
             Self::Overview => "综合分析",
             Self::Trend => "EMA 趋势",
             Self::Levels => "支撑与压力",
@@ -53,6 +57,24 @@ pub fn report(
 ) -> Vec<String> {
     if method == Method::Patterns {
         return patterns::report(candles);
+    }
+    if method == Method::Synthesis {
+        return synthesis(candles, averages, levels).map_or_else(
+            || vec!["趋势总览至少需要 15 根已收盘 K 线。".into()],
+            |mut summary| {
+                summary.facts.push(
+                    summary
+                        .signals
+                        .iter()
+                        .map(|(name, signal)| {
+                            format!("{name} {}", signal.map_or("数据不足", Bias::label))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                );
+                summary.facts
+            },
+        );
     }
     let Some(last) = candles.last() else {
         return vec!["历史数据不足".into()];
@@ -108,6 +130,237 @@ pub fn report(
         });
     }
     lines
+}
+
+pub struct Synthesis {
+    pub facts: Vec<String>,
+    pub signals: [(&'static str, Option<Bias>); 7],
+    pub heat: Vec<VolumeBand>,
+}
+
+pub struct VolumeBand {
+    pub low: f64,
+    pub high: f64,
+    pub share: f64,
+}
+
+pub fn synthesis(
+    bars: &[Candle],
+    ema: [Option<f64>; 4],
+    levels: (Option<f64>, Option<f64>),
+) -> Option<Synthesis> {
+    use Bias::{Down, Neutral, Up};
+    let last = bars.last()?;
+    let rsi_value = rsi(bars)?;
+    let recent = &bars[bars.len().saturating_sub(60)..];
+    let pivots = |is_high| {
+        recent
+            .windows(5)
+            .enumerate()
+            .filter_map(move |(i, window)| {
+                let value = |bar: &Candle| if is_high { bar.high } else { -bar.low };
+                let point = value(&window[2]);
+                [0, 1, 3, 4]
+                    .into_iter()
+                    .all(|i| point > value(&window[i]))
+                    .then_some((bars.len() - recent.len() + i + 2, point))
+            })
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>()
+    };
+    let highs = pivots(true);
+    let lows = pivots(false);
+    let structure = match (highs.as_slice(), lows.as_slice()) {
+        ([(_, high), (_, former_high)], [(_, low), (_, former_low)]) => {
+            Some(if high > former_high && low < former_low {
+                Up
+            } else if high < former_high && low > former_low {
+                Down
+            } else {
+                Neutral
+            })
+        }
+        _ => None,
+    };
+    let diverges = |points: &[(usize, f64)], high| -> Option<bool> {
+        let [(new, price), (old, prior)] = points else {
+            return None;
+        };
+        let change = rsi(&bars[..=*new])? - rsi(&bars[..=*old])?;
+        Some(price > prior && if high { change <= -2.0 } else { change >= 2.0 })
+    };
+    let divergence = match (diverges(&highs, true), diverges(&lows, false)) {
+        (Some(true), Some(true)) => Some(Neutral),
+        (Some(true), _) => Some(Down),
+        (_, Some(true)) => Some(Up),
+        (Some(_), Some(_)) => Some(Neutral),
+        _ => None,
+    };
+    let wy = wyckoff::read(bars);
+    let wy_bias = wy.volume_ratio.map(|_| wy.bias);
+    let ema_bias = match ema {
+        [Some(a), Some(b), Some(c), Some(d)] => {
+            Some(if a > b && b > c && c > d && last.close > a {
+                Up
+            } else if a < b && b < c && c < d && last.close < a {
+                Down
+            } else {
+                Neutral
+            })
+        }
+        _ => None,
+    };
+    let momentum = if rsi_value >= 55.0 {
+        Up
+    } else if rsi_value <= 45.0 {
+        Down
+    } else {
+        Neutral
+    };
+    let prior = &bars[bars.len().saturating_sub(21)..bars.len() - 1];
+    let average = prior
+        .iter()
+        .map(|bar| bar.volume)
+        .sum::<Option<f64>>()
+        .map(|sum| sum / prior.len() as f64)
+        .filter(|avg| *avg > 0.0);
+    let relative = last.volume.zip(average).map(|(vol, avg)| vol / avg);
+    let volume_bias = relative.map(|ratio| {
+        if ratio < 1.25 {
+            Neutral
+        } else if last.close > last.open && last.close > bars[bars.len() - 2].close {
+            Up
+        } else if last.close < last.open && last.close < bars[bars.len() - 2].close {
+            Down
+        } else {
+            Neutral
+        }
+    });
+    let heat = volume_bands(&bars[bars.len().saturating_sub(40)..]);
+    let peak = heat.iter().max_by(|a, b| a.share.total_cmp(&b.share));
+    let heat_bias = peak.map(|band| {
+        if last.close > band.high {
+            Up
+        } else if last.close < band.low {
+            Down
+        } else {
+            Neutral
+        }
+    });
+    let signals = [
+        ("K 线结构", structure),
+        ("量价配合", volume_bias),
+        ("威科夫", wy_bias),
+        ("EMA", ema_bias),
+        ("RSI", Some(momentum)),
+        ("RSI 背离", divergence),
+        ("成交密集区", heat_bias),
+    ];
+    let up = signals
+        .iter()
+        .filter(|(_, signal)| *signal == Some(Up))
+        .count();
+    let down = signals
+        .iter()
+        .filter(|(_, signal)| *signal == Some(Down))
+        .count();
+    let direction = |bias, agrees, opposed| {
+        agrees >= 3
+            && agrees > opposed + 1
+            && [wy_bias, divergence]
+                .into_iter()
+                .all(|signal| signal != Some(if bias == Up { Down } else { Up }))
+    };
+    let conclusion = if direction(Up, up, down) {
+        Up
+    } else if direction(Down, down, up) {
+        Down
+    } else {
+        Neutral
+    };
+    let price = |value: Option<f64>| value.map_or_else(|| "—".into(), chart::price);
+    let divergence_text = match (diverges(&highs, true), diverges(&lows, false), divergence) {
+        (Some(true), Some(true), _) => "顶、底背离同时出现，方向待确认",
+        (_, _, Some(Up)) => "底背离候选，价格创新低时 RSI 抬升",
+        (_, _, Some(Down)) => "顶背离候选，价格创新高时 RSI 回落",
+        (_, _, Some(Neutral)) => "近端已确认摆动点无明显 RSI 背离",
+        _ => "已确认摆动点不足，暂无法比较背离",
+    };
+    let mut facts = vec![
+        format!(
+            "趋势总览 · {}    偏多 {up} 项 / 偏空 {down} 项",
+            conclusion.label()
+        ),
+        format!("威科夫 · {}，{}", wy.phase, wy.evidence),
+        format!(
+            "结构与成交量 · {} · 收盘量比 {}",
+            match structure {
+                Some(Up) => "高低点抬升",
+                Some(Down) => "高低点下移",
+                Some(Neutral) => "高低点方向分化",
+                _ => "摆动点不足",
+            },
+            relative.map_or_else(|| "—".into(), |v| format!("{v:.2}×"))
+        ),
+        format!(
+            "前高 {} · 前低 {} · 支撑 {} · 压力 {}",
+            price(highs.first().map(|point| point.1)),
+            price(lows.first().map(|point| -point.1)),
+            price(levels.0),
+            price(levels.1)
+        ),
+        format!("RSI(14) {rsi_value:.1} · {divergence_text}"),
+    ];
+    if let Some(peak) = peak {
+        facts.push(format!(
+            "成交密集区 {}–{}，约占 {:.0}% 成交量",
+            chart::price(peak.low),
+            chart::price(peak.high),
+            100.0 * peak.share
+        ));
+    }
+    Some(Synthesis {
+        facts,
+        signals,
+        heat,
+    })
+}
+
+fn volume_bands(bars: &[Candle]) -> Vec<VolumeBand> {
+    const BINS: usize = 8;
+    let Some(total) = bars
+        .iter()
+        .map(|bar| bar.volume)
+        .sum::<Option<f64>>()
+        .filter(|v| *v > 0.0)
+    else {
+        return Vec::new();
+    };
+    let min = bars.iter().map(|bar| bar.low).fold(f64::INFINITY, f64::min);
+    let max = bars
+        .iter()
+        .map(|bar| bar.high)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let width = (max - min) / BINS as f64;
+    if width <= 0.0 {
+        return Vec::new();
+    }
+    let mut volume = [0.0; BINS];
+    for bar in bars {
+        let index = (((bar.close - min) / width) as usize).min(BINS - 1);
+        volume[index] += bar.volume.unwrap_or_default();
+    }
+    volume
+        .into_iter()
+        .enumerate()
+        .rev()
+        .map(|(i, volume)| VolumeBand {
+            low: min + i as f64 * width,
+            high: min + (i + 1) as f64 * width,
+            share: volume / total,
+        })
+        .collect()
 }
 
 fn rsi(candles: &[Candle]) -> Option<f64> {
@@ -300,6 +553,32 @@ fn response_text(value: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthesis_reports_volume_bands_and_preserves_missing_data() {
+        let mut bars: Vec<_> = (0..30)
+            .map(|i| Candle {
+                stamp: i,
+                open: 100.0 + i as f64,
+                high: 102.0 + i as f64,
+                low: 99.0 + i as f64,
+                close: 101.0 + i as f64,
+                volume: Some(10.0),
+            })
+            .collect();
+        let summary = synthesis(&bars, [None; 4], (Some(105.0), None)).unwrap();
+        assert!(summary
+            .facts
+            .iter()
+            .any(|line| line.contains("支撑 105.00")));
+        assert_eq!(summary.heat.len(), 8);
+        assert!((summary.heat.iter().map(|band| band.share).sum::<f64>() - 1.0).abs() < 1e-12);
+        bars.last_mut().unwrap().volume = None;
+        let summary = synthesis(&bars, [None; 4], (None, None)).unwrap();
+        assert!(summary.heat.is_empty());
+        assert_eq!(summary.signals[1].1, None);
+        assert_eq!(summary.signals[2].1, None);
+    }
 
     #[test]
     #[ignore = "requires network access to OpenAI"]

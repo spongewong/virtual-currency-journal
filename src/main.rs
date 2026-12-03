@@ -6,6 +6,7 @@ mod glass;
 mod market;
 mod model;
 mod patterns;
+mod purchase;
 mod rebuy;
 mod wyckoff;
 
@@ -24,6 +25,8 @@ use std::{
 
 const NAME: &str = "虚拟日记";
 const PAGE: usize = 6;
+const ROW_HEIGHT: f32 = 30.0;
+const SECTION_GAP: f32 = 12.0;
 const DASHBOARD_SIZE: [f32; 2] = [856.0, 680.0];
 const BG: Color32 = Color32::from_rgb(40, 41, 45);
 const CARD: Color32 = Color32::from_rgb(34, 34, 34);
@@ -146,6 +149,75 @@ enum PopupAction {
     None,
     Dismiss,
     Primary,
+}
+
+fn show_trend_summary(ui: &mut egui::Ui, summary: analysis::Synthesis) {
+    for (index, fact) in summary.facts.into_iter().enumerate() {
+        if index == 0 {
+            ui.strong(fact);
+        } else {
+            ui.label(fact);
+        }
+    }
+    ui.add_space(SECTION_GAP);
+    ui.strong("多指标对照");
+    egui::Grid::new("trend comparison")
+        .striped(true)
+        .spacing([23.0, 9.0])
+        .show(ui, |ui| {
+            for (label, signal) in summary.signals {
+                let color = match signal {
+                    Some(wyckoff::Bias::Up) => GAIN,
+                    Some(wyckoff::Bias::Down) => LOSS,
+                    Some(wyckoff::Bias::Neutral) => INK,
+                    None => DIM,
+                };
+                ui.label(label);
+                ui.colored_label(color, signal.map_or("数据不足", wyckoff::Bias::label));
+                ui.end_row();
+            }
+        });
+    ui.add_space(SECTION_GAP);
+    ui.strong("成交量热力图");
+    if summary.heat.is_empty() {
+        ui.label("成交量历史不足或价格区间过窄。");
+        return;
+    }
+    ui.label(
+        RichText::new("近期最多 40 根已收盘 K 线，成交量按各根收盘价分区归类。")
+            .small()
+            .color(DIM),
+    );
+    let peak = summary
+        .heat
+        .iter()
+        .map(|band| band.share)
+        .fold(0.0_f64, f64::max);
+    egui::Grid::new("volume heat by price")
+        .spacing([14.0, 6.0])
+        .show(ui, |ui| {
+            for band in summary.heat {
+                ui.label(format!(
+                    "{}–{}",
+                    chart::price(band.low),
+                    chart::price(band.high)
+                ));
+                let intensity = (band.share / peak) as f32;
+                let shade = Color32::from_rgb(
+                    (42.0 + 59.0 * intensity) as u8,
+                    (43.0 + 86.0 * intensity) as u8,
+                    (46.0 + 163.0 * intensity) as u8,
+                );
+                ui.add(
+                    egui::ProgressBar::new(intensity)
+                        .desired_width(150.0)
+                        .desired_height(14.0)
+                        .fill(shade),
+                );
+                ui.label(format!("{:.1}%", band.share * 100.0));
+                ui.end_row();
+            }
+        });
 }
 
 struct Board {
@@ -444,6 +516,7 @@ struct WyckoffSnapshot {
 }
 
 struct Diary {
+    purchase: Option<purchase::Dialog>,
     wyckoff: [Option<WyckoffSnapshot>; 3],
     dashboard_tab: DashboardTab,
     config: Value,
@@ -561,6 +634,7 @@ impl Diary {
         }));
         let rx = market::start(selection.clone(), ctx.clone());
         Self {
+            purchase: None,
             wyckoff: [None, None, None],
             dashboard_tab: DashboardTab::Holdings,
             config,
@@ -717,7 +791,7 @@ impl Diary {
             .into_iter()
             .filter(|asset| {
                 self.view.is_empty()
-                    || !model::account_record(&self.config[asset], &self.view)
+                    || !model::tracked_position(&self.config[asset], &self.view)
                         .as_object()
                         .unwrap()
                         .is_empty()
@@ -753,6 +827,7 @@ impl Diary {
 
     fn open_editor(&mut self) {
         if self.editor.is_none()
+            && self.purchase.is_none()
             && self.password.is_none()
             && !self.analysis.open
             && self.config_error.is_none()
@@ -1187,15 +1262,26 @@ impl Diary {
         }
         if ui
             .put(
-                canvas.rect(247.0, 12.0, 108.0, 24.0),
+                canvas.rect(244.0, 12.0, 108.0, ROW_HEIGHT),
                 action("编辑 / 添加持仓"),
             )
             .clicked()
         {
             self.open_editor();
         }
+        for (x, label, details) in [(364.0, "追加买入", false), (456.0, "买入明细", true)] {
+            if ui
+                .put(canvas.rect(x, 12.0, 80.0, ROW_HEIGHT), action(label))
+                .clicked()
+            {
+                self.open_purchase(details);
+            }
+        }
         if ui
-            .put(canvas.rect(650.0, 12.0, 104.0, 24.0), action("迷你行情条"))
+            .put(
+                canvas.rect(650.0, 12.0, 104.0, ROW_HEIGHT),
+                action("迷你行情条"),
+            )
             .clicked()
         {
             self.minimize(ctx);
@@ -1206,7 +1292,7 @@ impl Diary {
             "置顶"
         };
         if ui
-            .put(canvas.rect(762.0, 12.0, 78.0, 24.0), action(pin))
+            .put(canvas.rect(762.0, 12.0, 78.0, ROW_HEIGHT), action(pin))
             .clicked()
         {
             self.topmost = !self.topmost;
@@ -1391,7 +1477,7 @@ impl Diary {
         }
     }
 
-    fn wyckoff_panel(&self, canvas: &Board) {
+    fn wyckoff_panel(&mut self, ui: &mut egui::Ui, canvas: &Board) {
         let snapshots = self.wyckoff.each_ref().map(|item| {
             item.as_ref().filter(|item| {
                 item.asset == self.chart_asset
@@ -1409,9 +1495,19 @@ impl Diary {
         } else {
             format!("{} / {}", self.chart_asset, currency(&self.chart_asset))
         };
-        canvas.panel(132.0, 45.0, 708.0, 232.0);
+        canvas.panel(132.0, 50.0, 708.0, 264.0);
         canvas.text(146.0, 55.0, "威科夫走势", 16.0, INK);
         canvas.text(411.0, 57.0, instrument, 13.0, DIM);
+        if ui
+            .put(
+                canvas.rect(718.0, 55.0, 108.0, ROW_HEIGHT),
+                action("趋势总览"),
+            )
+            .clicked()
+        {
+            self.analysis.method = analysis::Method::Synthesis;
+            self.analysis.open = true;
+        }
         canvas.text(146.0, 82.0, "时间周期", 12.0, DIM);
         canvas.text(333.0, 82.0, "方向判断", 12.0, DIM);
 
@@ -1424,7 +1520,7 @@ impl Diary {
         .into_iter()
         .enumerate()
         {
-            let y = 105.0 + i as f32 * 22.0;
+            let y = 112.0 + i as f32 * 27.0;
             rule(y - 4.0);
             canvas.text(146.0, y, title, 13.0, INK);
             let (text, color) = if let Some(item) = snapshots[i] {
@@ -1509,8 +1605,8 @@ impl Diary {
             },
         );
         for (y, label, value) in [
-            (171.0, "中期上涨目标", upside),
-            (193.0, "中期强势反转目标", reversal),
+            (193.0, "中期上涨目标", upside),
+            (220.0, "中期强势反转目标", reversal),
         ] {
             rule(y - 4.0);
             canvas.text(146.0, y, label, 13.0, INK);
@@ -1522,8 +1618,8 @@ impl Diary {
                 if targets.is_some() { INK } else { DIM },
             );
         }
-        rule(215.0);
-        canvas.text(146.0, 221.0, "关键观察位", 12.0, DIM);
+        rule(243.0);
+        canvas.text(146.0, 250.0, "关键观察位", 12.0, DIM);
         let levels = [
             (
                 "底部防守",
@@ -1541,7 +1637,7 @@ impl Diary {
         for (i, (label, level)) in levels.into_iter().enumerate() {
             canvas.text(
                 146.0 + i as f32 * 225.0,
-                242.0,
+                270.0,
                 format!(
                     "{label}  {}",
                     level.map_or_else(|| "—".into(), chart::price)
@@ -1552,7 +1648,7 @@ impl Diary {
         }
         canvas.text(
             146.0,
-            260.0,
+            292.0,
             "吸筹与底部有待量价确认 · 目标为满足条件后的量度参考",
             10.0,
             DIM,
@@ -1602,9 +1698,9 @@ impl Diary {
         self.account_toolbar(ui, &canvas, ctx);
         let area = canvas.rect(
             130.0,
-            40.0,
+            47.0,
             726.0,
-            (window.bottom() - origin.y - 46.0).max(0.0),
+            (window.bottom() - origin.y - 53.0).max(0.0),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
             egui::ScrollArea::vertical()
@@ -1613,17 +1709,17 @@ impl Diary {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let (content, _) =
-                        ui.allocate_exact_size(Vec2::new(710.0, 690.0), egui::Sense::hover());
+                        ui.allocate_exact_size(Vec2::new(710.0, 745.0), egui::Sense::hover());
                     let canvas = Board {
                         painter: ui.painter().clone(),
-                        origin: content.min - Vec2::new(130.0, 40.0),
+                        origin: content.min - Vec2::new(130.0, 47.0),
                     };
-                    self.wyckoff_panel(&canvas);
+                    self.wyckoff_panel(ui, &canvas);
                     self.dashboard_sections(
                         ui,
                         &Board {
                             painter: canvas.painter.clone(),
-                            origin: canvas.pos(0.0, 156.0),
+                            origin: canvas.pos(0.0, 197.0),
                         },
                     );
                 });
@@ -1673,7 +1769,7 @@ impl Diary {
         }
         for (index, asset) in assets.iter().enumerate() {
             let x = 132.0 + (index % 3) as f32 * 238.0;
-            let y = 268.0 + (index / 3) as f32 * 138.0;
+            let y = 270.0 + (index / 3) as f32 * (130.0 + SECTION_GAP);
             self.card(canvas, asset, x, y);
             if ui
                 .interact(
@@ -1691,20 +1787,20 @@ impl Diary {
         }
         if pages > 1 {
             if ui
-                .put(canvas.rect(715.0, 543.0, 32.0, 23.0), action("◀"))
+                .put(canvas.rect(715.0, 558.0, 32.0, 23.0), action("◀"))
                 .clicked()
             {
                 self.page = (self.page + pages - 1) % pages;
             }
             canvas.painter.text(
-                canvas.pos(776.0, 555.0),
+                canvas.pos(776.0, 570.0),
                 egui::Align2::CENTER_CENTER,
                 format!("{} / {pages}", self.page + 1),
                 egui::FontId::proportional(13.0),
                 INK,
             );
             if ui
-                .put(canvas.rect(808.0, 543.0, 32.0, 23.0), action("▶"))
+                .put(canvas.rect(808.0, 558.0, 32.0, 23.0), action("▶"))
                 .clicked()
             {
                 self.page = (self.page + 1) % pages;
@@ -1933,13 +2029,16 @@ impl Diary {
         glass::Glass::backdrop(ctx, id, glass);
         let viewport = ctx.screen_rect();
         let max_width = (viewport.width() - 44.0).clamp(1.0, 680.0);
-        let max_body = (viewport.height() - 112.0).max(1.0);
         let response = egui::Modal::new(id)
             .area(egui::Modal::default_area(id).default_width(max_width + 20.0))
             .frame(popup_frame())
             .backdrop_color(Color32::from_black_alpha(126))
             .show(ctx, |ui| {
                 ui.set_max_width(max_width);
+                ui.spacing_mut().item_spacing = Vec2::new(9.0, 8.0);
+                let chrome_height =
+                    34.0 + ROW_HEIGHT + SECTION_GAP + 4.0 * ui.spacing().item_spacing.y + 44.0;
+                let max_body = (viewport.height() - chrome_height).max(1.0);
                 let width_of = |label: &str, font: egui::FontId| {
                     ui.fonts(|fonts| fonts.layout_no_wrap(label.into(), font, INK).size().x)
                 };
@@ -1961,9 +2060,11 @@ impl Diary {
                     .inner;
                 let right = ui.min_rect().right();
                 header.max.x = right;
-                ui.add_space(8.0);
-                let (footer, _) =
-                    ui.allocate_exact_size(Vec2::new(header.width(), 26.0), egui::Sense::hover());
+                ui.add_space(SECTION_GAP);
+                let (footer, _) = ui.allocate_exact_size(
+                    Vec2::new(header.width(), ROW_HEIGHT),
+                    egui::Sense::hover(),
+                );
                 let button_rect = |right| {
                     egui::Rect::from_min_size(
                         egui::pos2(right - button_width, footer.top()),
@@ -2045,8 +2146,15 @@ impl Diary {
                 ui.label(RichText::new("本机分析").strong());
                 if ready {
                     ui.label(RichText::new(&label).small().color(DIM));
-                    for fact in self.chart.analysis_facts(self.analysis.method) {
-                        ui.label(fact);
+                    if let Some(summary) = (self.analysis.method == analysis::Method::Synthesis)
+                        .then(|| self.chart.synthesis())
+                        .flatten()
+                    {
+                        show_trend_summary(ui, summary);
+                    } else {
+                        for fact in self.chart.analysis_facts(self.analysis.method) {
+                            ui.label(fact);
+                        }
                     }
                 } else {
                     ui.label("等待可用的已结束 K 线。");
@@ -2237,6 +2345,80 @@ impl Diary {
         }
     }
 
+    fn open_purchase(&mut self, details: bool) {
+        if self.editor.is_some()
+            || self.password.is_some()
+            || self.analysis.open
+            || self.config_error.is_some()
+        {
+            return;
+        }
+        let assets = model::assets(&self.config);
+        let asset = assets
+            .iter()
+            .find(|asset| **asset == self.chart_asset)
+            .or_else(|| assets.first())
+            .cloned()
+            .unwrap_or_default();
+        let account = if details && self.view.is_empty() {
+            "*".into()
+        } else {
+            self.view.clone()
+        };
+        self.purchase = Some(purchase::Dialog::new(asset, account, details));
+    }
+
+    fn purchase_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.purchase.take() else {
+            return;
+        };
+        let (title, dismiss, primary) = if draft.details {
+            ("买入明细", "关闭", "追加买入")
+        } else {
+            ("追加买入", "取消", "保存")
+        };
+        let action = Self::popup(
+            &self.glass,
+            ctx,
+            "purchase modal",
+            title,
+            dismiss,
+            primary,
+            |ui| draft.show(ui, &self.config),
+        );
+        if action == PopupAction::Dismiss {
+            return;
+        }
+        if action == PopupAction::Primary {
+            if draft.details {
+                let account = if draft.account == "*" {
+                    self.view.clone()
+                } else {
+                    draft.account
+                };
+                self.purchase = Some(purchase::Dialog::new(draft.asset, account, false));
+                return;
+            }
+            let mut next = self.config.clone();
+            let result = draft
+                .entry()
+                .map_err(str::to_owned)
+                .and_then(|entry| {
+                    model::add_purchase(&mut next, &draft.asset, entry).map_err(str::to_owned)
+                })
+                .and_then(|()| model::save(&next));
+            match result {
+                Ok(()) => {
+                    self.config = next;
+                    self.purchase = Some(purchase::Dialog::new(draft.asset, draft.account, true));
+                    return;
+                }
+                Err(error) => draft.error = error,
+            }
+        }
+        self.purchase = Some(draft);
+    }
+
     fn settings(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.editor.take() else {
             return;
@@ -2292,7 +2474,7 @@ impl Diary {
                                     );
                                 });
                             ui.label(
-                                RichText::new("切换账户可分别录入，保存时一并生效。")
+                                RichText::new("这里填写原始持仓，追加买入另行累计。")
                                     .small()
                                     .color(DIM),
                             );
@@ -2496,6 +2678,7 @@ impl eframe::App for Diary {
         } else if !self.compact {
             self.settings(ctx);
             self.password_dialog(ctx);
+            self.purchase_dialog(ctx);
         }
         ctx.request_repaint_after(Duration::from_secs(1));
     }

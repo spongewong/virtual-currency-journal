@@ -105,13 +105,26 @@ impl Chart {
 
     pub fn analysis_facts(&self, method: crate::analysis::Method) -> Vec<String> {
         let closed = self.closed_candles();
-        let averages = std::array::from_fn(|i| {
+        crate::analysis::report(
+            method,
+            closed,
+            self.closed_averages(closed.len()),
+            levels(closed),
+        )
+    }
+
+    pub fn synthesis(&self) -> Option<crate::analysis::Synthesis> {
+        let closed = self.closed_candles();
+        crate::analysis::synthesis(closed, self.closed_averages(closed.len()), levels(closed))
+    }
+
+    fn closed_averages(&self, count: usize) -> [Option<f64>; 4] {
+        std::array::from_fn(|i| {
             self.averages[i]
-                .get(closed.len().checked_sub(1)?)
+                .get(count.checked_sub(1)?)
                 .copied()
                 .flatten()
-        });
-        crate::analysis::report(method, closed, averages, levels(closed))
+        })
     }
 
     pub fn analysis_ready(&self) -> bool {

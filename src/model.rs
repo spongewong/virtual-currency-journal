@@ -127,6 +127,134 @@ pub fn base_quantity(row: &Value) -> Option<f64> {
         .or_else(|| Some(number(row, "cost")? / number(row, "average").filter(|v| *v > 0.0)?))
 }
 
+#[derive(Clone, Debug)]
+pub struct Purchase {
+    pub account: String,
+    pub stamp: i64,
+    pub quantity: f64,
+    pub price: f64,
+    pub fee: f64,
+}
+
+impl Purchase {
+    pub fn amount(&self) -> f64 {
+        self.quantity * self.price
+    }
+
+    pub fn total(&self) -> f64 {
+        self.amount() + self.fee
+    }
+}
+
+pub fn purchases(row: &Value) -> impl Iterator<Item = Purchase> + '_ {
+    row["purchases"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            Some(Purchase {
+                account: entry["account"].as_str()?.into(),
+                stamp: entry["stamp"].as_i64()?,
+                quantity: number(entry, "quantity")?,
+                price: number(entry, "price")?,
+                fee: number(entry, "fee")?,
+            })
+        })
+        .filter(|entry| {
+            (entry.account.is_empty() || ACCOUNTS.contains(&entry.account.as_str()))
+                && entry.quantity > 0.0
+                && entry.price > 0.0
+                && entry.fee >= 0.0
+                && entry.total().is_finite()
+        })
+}
+
+pub fn add_purchase(
+    config: &mut Value,
+    asset: &str,
+    purchase: Purchase,
+) -> Result<(), &'static str> {
+    if !purchase.account.is_empty() && !ACCOUNTS.contains(&purchase.account.as_str()) {
+        return Err("请选择实际买入账户");
+    }
+    if !(purchase.quantity > 0.0
+        && purchase.price > 0.0
+        && purchase.fee >= 0.0
+        && purchase.total().is_finite())
+    {
+        return Err("买入数值无效");
+    }
+    let row = &config[asset];
+    let current = tracked_position(row, &purchase.account);
+    if number(&current, "cost").is_some_and(|cost| cost > 0.0) && base_quantity(&current).is_none()
+    {
+        return Err("请先在持仓设置补齐原始数量或均价，以便累计买入");
+    }
+    let row = config
+        .get_mut(asset)
+        .and_then(Value::as_object_mut)
+        .ok_or("请先在持仓设置添加币种")?;
+    let purchases = row.entry("purchases").or_insert_with(|| json!([]));
+    purchases
+        .as_array_mut()
+        .ok_or("买入记录格式异常")?
+        .push(json!({
+            "account": purchase.account,
+            "stamp": purchase.stamp,
+            "quantity": purchase.quantity,
+            "price": purchase.price,
+            "fee": purchase.fee,
+        }));
+    Ok(())
+}
+
+fn position_with_purchases(mut snapshot: Value, entries: impl Iterator<Item = Purchase>) -> Value {
+    let (count, added_qty, added_cost) = entries.fold((0, 0.0, 0.0), |(n, q, c), trade| {
+        (n + 1, q + trade.quantity, c + trade.total())
+    });
+    if count > 0 {
+        let base_qty = base_quantity(&snapshot);
+        let has_original = base_qty.unwrap_or_default() > 0.0
+            || (base_qty.is_none() && number(&snapshot, "cost").is_some_and(|cost| cost > 0.0));
+        let quantity = base_qty.unwrap_or_default() + added_qty;
+        snapshot["quantity"] = json!(quantity);
+        let original_cost = if has_original {
+            base_qty.and_then(|qty| {
+                number(&snapshot, "cost")
+                    .filter(|cost| *cost > 0.0)
+                    .or_else(|| number(&snapshot, "average").map(|avg| avg * qty))
+            })
+        } else {
+            Some(0.0)
+        };
+        if let Some(cost) = original_cost {
+            let total = cost + added_cost;
+            snapshot["cost"] = json!(total);
+            snapshot["average"] = json!(total / quantity);
+        } else {
+            snapshot["cost"] = Value::Null;
+            snapshot["average"] = Value::Null;
+        }
+    }
+    snapshot
+}
+
+pub fn tracked_position(row: &Value, account: &str) -> Value {
+    let snapshot = if account.is_empty() {
+        if account_quantities(row).next().is_some() {
+            json!({"watch":row["watch"]})
+        } else {
+            json!({"quantity":row["quantity"], "average":row["average"], "cost":row["cost"], "watch":row["watch"]})
+        }
+    } else {
+        account_record(row, account)
+    };
+    position_with_purchases(
+        snapshot,
+        purchases(row).filter(|entry| entry.account == account),
+    )
+}
+
 pub fn account_quantities(row: &Value) -> impl Iterator<Item = (&'static str, Value, f64)> + '_ {
     ACCOUNTS.into_iter().filter_map(move |account| {
         let record = account_record(row, account);
@@ -135,34 +263,51 @@ pub fn account_quantities(row: &Value) -> impl Iterator<Item = (&'static str, Va
 }
 
 pub fn quantity(row: &Value) -> Option<f64> {
-    let mut split = account_quantities(row).peekable();
-    if split.peek().is_some() {
-        Some(split.map(|(_, _, qty)| qty).sum())
-    } else {
-        base_quantity(row)
-    }
+    base_quantity(&shown_position(row, ""))
 }
 
 pub fn shown_position(row: &Value, account: &str) -> Value {
     if !account.is_empty() {
-        return account_record(row, account);
+        return tracked_position(row, account);
     }
     let split: Vec<_> = account_quantities(row).collect();
-    if split.is_empty() {
+    if split.is_empty() && row["purchases"].as_array().is_none_or(Vec::is_empty) {
         return row.clone();
     }
-    let sum: f64 = split.iter().map(|(_, _, quantity)| quantity).sum();
+    let mut bases = Vec::new();
+    if split.is_empty() {
+        bases.extend(base_quantity(row).map(|qty| (row.clone(), qty)));
+    } else {
+        bases.extend(split.into_iter().map(|(_, snapshot, qty)| (snapshot, qty)));
+    }
+    if bases.is_empty() {
+        return position_with_purchases(
+            json!({"average":row["average"], "cost":row["cost"], "watch":row["watch"]}),
+            purchases(row),
+        );
+    }
+    let sum: f64 = bases.iter().map(|(_, quantity)| quantity).sum();
     let mut result = json!({"quantity":sum, "watch":row["watch"]});
-    let basis = split
+    let basis = bases
         .iter()
-        .filter(|(_, _, quantity)| *quantity > 0.0)
-        .try_fold(0.0, |acc, (_, record, quantity)| {
-            Some(acc + number(record, "average")? * quantity)
+        .filter(|(_, quantity)| *quantity > 0.0)
+        .try_fold(0.0, |acc, (record, quantity)| {
+            Some(
+                acc + number(record, "cost")
+                    .filter(|cost| *cost > 0.0)
+                    .or_else(|| number(record, "average").map(|avg| avg * quantity))?,
+            )
         });
     if let Some(basis) = basis.filter(|_| sum > 0.0) {
         result["average"] = json!(basis / sum);
+        if bases
+            .iter()
+            .any(|(record, _)| number(record, "cost").is_some())
+        {
+            result["cost"] = json!(basis);
+        }
     }
-    result
+    position_with_purchases(result, purchases(row))
 }
 
 pub fn pnl(row: &Value, price: Option<f64>) -> Option<(f64, f64)> {
@@ -238,6 +383,40 @@ pub fn portfolio(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn purchases_add_to_existing_positions_once_without_faking_history() {
+        let mut config = json!({"BTC":{"quantity":1,"average":58000},"ETH":{"accounts":{"Gate":{"quantity":2}}}});
+        let trade = |account: &str, stamp, price, fee| Purchase {
+            stamp,
+            price,
+            fee,
+            account: account.into(),
+            quantity: 1.0,
+        };
+        add_purchase(&mut config, "BTC", trade("Gate", 1, 62000.0, 100.0)).unwrap();
+        assert_eq!(quantity(&config["BTC"]), Some(2.0));
+        assert_eq!(
+            number(&shown_position(&config["BTC"], ""), "average"),
+            Some(60050.0)
+        );
+        assert_eq!(
+            number(&shown_position(&config["BTC"], "Gate"), "cost"),
+            Some(62100.0)
+        );
+        assert_eq!(purchases(&config["BTC"]).count(), 1);
+        add_purchase(&mut config, "BTC", trade("", 2, 60000.0, 0.0)).unwrap();
+        assert_eq!(quantity(&config["BTC"]), Some(3.0));
+        assert_eq!(
+            number(&shown_position(&config["BTC"], ""), "cost"),
+            Some(180100.0)
+        );
+        add_purchase(&mut config, "ETH", trade("Gate", 3, 1900.0, 0.0)).unwrap();
+        let position = shown_position(&config["ETH"], "Gate");
+        assert_eq!(quantity(&position), Some(3.0));
+        assert_eq!(number(&position, "average"), None);
+        let saved: Value = serde_json::from_str(&config.to_string()).unwrap();
+        assert_eq!(quantity(&saved["BTC"]), Some(3.0));
+    }
     #[test]
     fn accounts_and_legacy_balance_are_counted_once() {
         let value = json!({"BTC":{"quantity":99,"accounts":{"Binance":1,"OKX":2,"Gate":3,"钱包":{"quantity":4,"average":10}}},
