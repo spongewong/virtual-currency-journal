@@ -319,6 +319,7 @@ mod tests {
             high: 11.0,
             low: 9.0,
             close: 10.0,
+            volume: None,
         };
         assert_eq!(rsi(&[bar; 15]), Some(50.0));
         assert!((atr(&[bar; 15]).unwrap() - 2.0).abs() < 1e-10);

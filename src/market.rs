@@ -391,6 +391,7 @@ impl Period {
                 last.high = last.high.max(candle.high);
                 last.low = last.low.min(candle.low);
                 last.close = candle.close;
+                last.volume = last.volume.zip(candle.volume).map(|(a, b)| a + b);
             } else {
                 candle.stamp = stamp;
                 grouped.push(candle);
@@ -407,6 +408,7 @@ pub struct Candle {
     pub high: f64,
     pub low: f64,
     pub close: f64,
+    pub volume: Option<f64>,
 }
 
 impl Candle {
@@ -417,6 +419,7 @@ impl Candle {
             high: rate / self.low,
             low: rate / self.high,
             close: rate / self.close,
+            volume: None,
         }
     }
 }
@@ -435,6 +438,7 @@ fn parse_candle(row: &Value, market: &str) -> Option<Candle> {
         high: price(high)?,
         low: price(low)?,
         close: price(close)?,
+        volume: float(&row[if market == "Gate" { 6 } else { 5 }]).filter(|volume| *volume >= 0.0),
     };
     if candle.high < candle.open.max(candle.close) || candle.low > candle.open.min(candle.close) {
         return None;
@@ -984,6 +988,7 @@ mod tests {
             high,
             low: 8.0,
             close,
+            volume: Some(10.0),
         };
         let mut cache = vec![bar(0, 14.0, 12.0), bar(1, 30.0, 13.0), bar(2, 18.0, 15.0)];
         merge_recent(&mut cache, vec![bar(2, 21.0, 20.0)], Period::FourDays);
@@ -993,6 +998,7 @@ mod tests {
         };
         let chart = feed.display("BTC", Period::FourDays, None);
         assert_eq!(chart.len(), 1);
+        assert_eq!(chart[0].volume, Some(30.0));
         assert_eq!(
             [chart[0].open, chart[0].high, chart[0].low, chart[0].close],
             [10.0, 30.0, 8.0, 20.0]
@@ -1013,6 +1019,7 @@ mod tests {
             high,
             low,
             close,
+            volume: Some(10.0),
         };
         let jan = candle("2025-01-01", 10.0, 14.0, 9.0, 13.0);
         let apr = candle("2025-04-01", 13.0, 20.0, 8.0, 18.0);
@@ -1062,10 +1069,13 @@ mod tests {
     #[test]
     fn normalizes_candle_fields_and_inverts_usdt_range() {
         let gate = serde_json::json!(["1700000000", "100", "4", "5", "2", "3", "50", "true"]);
-        let okx = serde_json::json!(["1700000000000", "3", "5", "2", "4"]);
-        let binance = serde_json::json!([1700000000000_i64, "3", "5", "2", "4"]);
+        let okx = serde_json::json!(["1700000000000", "3", "5", "2", "4", "50"]);
+        let binance = serde_json::json!([1700000000000_i64, "3", "5", "2", "4", "50"]);
         for (market, row) in [("Gate", gate), ("OKX", okx), ("Binance", binance)] {
-            let candle = parse_candle(&row, market).unwrap().inverted(10.0);
+            let candle = parse_candle(&row, market).unwrap();
+            assert_eq!(candle.volume, Some(50.0));
+            let candle = candle.inverted(10.0);
+            assert_eq!(candle.volume, None);
             assert_eq!(candle.stamp, 1700000000000);
             assert_eq!(
                 [candle.open, candle.high, candle.low, candle.close],

@@ -7,6 +7,7 @@ mod market;
 mod model;
 mod patterns;
 mod rebuy;
+mod wyckoff;
 
 use chrono::{DateTime, FixedOffset};
 use eframe::egui::{
@@ -23,6 +24,9 @@ use std::{
 
 const NAME: &str = "虚拟日记";
 const PAGE: usize = 6;
+const DASHBOARD_SIZE: [f32; 2] = [784.0, 687.0];
+const SIGNAL_ROW: f32 = 84.0;
+const HOLDINGS_HEADING: f32 = 18.0;
 const BG: Color32 = Color32::from_rgb(40, 41, 45);
 const CARD: Color32 = Color32::from_rgb(34, 34, 34);
 const DIM: Color32 = Color32::from_rgb(181, 181, 181);
@@ -47,8 +51,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title(NAME)
             .with_icon(icon)
-            .with_inner_size([784.0, 585.0])
-            .with_min_inner_size([784.0, 585.0])
+            .with_inner_size(DASHBOARD_SIZE)
+            .with_min_inner_size(DASHBOARD_SIZE)
             .with_transparent(true)
             .with_decorations(false)
             .with_always_on_top(),
@@ -780,7 +784,9 @@ impl Diary {
     fn restore(&mut self, ctx: &egui::Context) {
         self.compact_position = ctx.input(|input| input.viewport().outer_rect.map(|rect| rect.min));
         self.compact = false;
-        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(784.0, 585.0)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::from(
+            DASHBOARD_SIZE,
+        )));
         if let Some((position, size)) = self.normal {
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
@@ -1303,19 +1309,94 @@ impl Diary {
         );
     }
 
+    fn wyckoff_panel(&self, canvas: &Board) {
+        let bars = self.chart.closed_candles();
+        let ready = self.chart.analysis_ready() && !bars.is_empty();
+        let (bias, phase, evidence, range, ratio) = if self.chart_asset.is_empty() {
+            (None, "待选币种", "从下方 K 线选择或输入币种", None, None)
+        } else if self.chart_asset == "USDT" {
+            (
+                None,
+                "参考折算",
+                "USDT/CNY 为折算行情，缺少对应现货成交量",
+                None,
+                None,
+            )
+        } else if ready {
+            let signal = wyckoff::read(bars);
+            (
+                Some(signal.bias),
+                signal.phase,
+                signal.evidence,
+                signal.range,
+                signal.volume_ratio,
+            )
+        } else {
+            let status = if self.chart.source().is_empty() {
+                "等待已收盘 K 线"
+            } else {
+                "行情更新中，等待可用 K 线"
+            };
+            (None, "待判断", status, None, None)
+        };
+        let color = match bias {
+            Some(wyckoff::Bias::Up) => GAIN,
+            Some(wyckoff::Bias::Down) => LOSS,
+            _ => INK,
+        };
+        canvas.panel(66.0, 10.0, 708.0, 76.0);
+        canvas.text(82.0, 20.0, "威科夫走势", 13.0, DIM);
+        canvas.text(
+            82.0,
+            39.0,
+            bias.map_or("—", wyckoff::Bias::label),
+            26.0,
+            color,
+        );
+        canvas.text(155.0, 49.0, phase, 13.0, INK);
+        canvas.line(&[(231.0, 24.0), (231.0, 72.0)], BG, 1.0);
+        canvas.text(247.0, 20.0, "量价依据", 13.0, DIM);
+        canvas.text(247.0, 38.0, evidence, 13.0, INK);
+        if let Some((low, high)) = range {
+            let range = format!("区间 {}–{}", chart::price(low), chart::price(high));
+            canvas.detail(247.0, 61.0, range, DIM);
+            if let Some(ratio) = ratio {
+                canvas.text(454.0, 61.0, format!("量比 {ratio:.2}×"), 11.0, DIM);
+            }
+        }
+        canvas.line(&[(556.0, 24.0), (556.0, 72.0)], BG, 1.0);
+        let instrument = if self.chart_asset.is_empty() {
+            "—".into()
+        } else {
+            format!("{}/{}", self.chart_asset, currency(&self.chart_asset))
+        };
+        canvas.detail(572.0, 21.0, instrument, DIM);
+        let period = self.chart_period.label();
+        let context = if ready {
+            format!("{period} · {}", self.chart.source())
+        } else {
+            period.into()
+        };
+        canvas.text(572.0, 38.0, context, 16.0, INK);
+        if let Some(bar) = bars.last().filter(|_| ready) {
+            let time = beijing(bar.stamp, self.chart_period.time_format());
+            canvas.text(572.0, 62.0, format!("K 线起始 {time}"), 11.0, DIM);
+        }
+    }
+
     fn dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let window = ui.max_rect();
         self.titlebar(ui, ctx, window);
         let origin = window.min
             + Vec2::new(
-                ((window.width() - 784.0) / 2.0).max(0.0),
-                34.0 + ((window.height() - 585.0) / 2.0).max(0.0),
+                ((window.width() - DASHBOARD_SIZE[0]) / 2.0).max(0.0),
+                34.0 + ((window.height() - DASHBOARD_SIZE[1]) / 2.0).max(0.0),
             );
         let canvas = Board {
             painter: ui.painter().clone(),
             origin,
         };
-        canvas.panel(10.0, 10.0, 48.0, 504.0);
+        canvas.panel(10.0, 10.0, 48.0, 504.0 + SIGNAL_ROW + HOLDINGS_HEADING);
         canvas
             .painter
             .circle_filled(canvas.pos(34.0, 35.0), 14.0, INK);
@@ -1372,8 +1453,18 @@ impl Diary {
                 egui::WindowLevel::Normal
             }));
         }
-        self.chart_panel(ui, canvas.rect(66.0, 10.0, 489.0, 228.0));
-        self.overview(ui, &canvas);
+        self.wyckoff_panel(&canvas);
+        let chart_row = Board {
+            painter: canvas.painter.clone(),
+            origin: canvas.pos(0.0, SIGNAL_ROW),
+        };
+        self.chart_panel(ui, chart_row.rect(66.0, 10.0, 489.0, 228.0));
+        self.overview(ui, &chart_row);
+        canvas.text(68.0, 244.0 + SIGNAL_ROW, "持仓", 13.0, DIM);
+        let canvas = Board {
+            painter: canvas.painter.clone(),
+            origin: canvas.pos(0.0, SIGNAL_ROW + HOLDINGS_HEADING),
+        };
         let (assets, pages) = self.page_assets();
         if assets.is_empty() {
             canvas.text(79.0, 271.0, "当前账户暂无持仓", 20.0, INK);
