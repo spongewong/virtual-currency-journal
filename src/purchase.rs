@@ -4,7 +4,10 @@ use crate::{
 use chrono::{NaiveDateTime, Utc};
 use eframe::egui::{self, RichText};
 use serde_json::Value;
-use std::{collections::HashMap, sync::mpsc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::mpsc,
+};
 
 const FIELD_WIDTH: f32 = 224.0;
 
@@ -33,6 +36,8 @@ pub struct Dialog {
     image_note: String,
     imported: bool,
     image_rows: Vec<ImportRow>,
+    card_import: bool,
+    confirmed_spot: bool,
     pub error: String,
 }
 
@@ -40,6 +45,72 @@ struct ImportRow {
     selected: bool,
     receipt: crate::purchase_ocr::Receipt,
     fee: String,
+}
+
+impl ImportRow {
+    fn trade(&self, account: &str) -> Result<model::Purchase, String> {
+        let receipt = &self.receipt;
+        let mut draft = Dialog::new(receipt.asset.clone(), account.to_owned(), Mode::Add);
+        draft.side = receipt.side;
+        draft.date = receipt.date.clone().unwrap_or_default();
+        draft.quantity = receipt.quantity.clone().unwrap_or_default();
+        draft.price = receipt.price.clone().unwrap_or_default();
+        draft.fee = self.fee.clone();
+        draft.cost = receipt.total.clone().unwrap_or_default();
+        draft
+            .entry()
+            .map_err(|error| format!("{} {}  {error}", receipt.asset, draft.date))
+    }
+}
+
+#[derive(Default)]
+struct TradeTotals {
+    bought: f64,
+    buy_amount: f64,
+    paid: f64,
+    sold: f64,
+    received: f64,
+}
+
+impl TradeTotals {
+    fn include(&mut self, trade: &model::Purchase) {
+        match trade.side {
+            model::Side::Buy => {
+                self.bought += trade.quantity;
+                self.buy_amount += trade.amount();
+                self.paid += trade.total();
+            }
+            model::Side::Sell => {
+                self.sold += trade.quantity;
+                self.received += trade.total();
+            }
+        }
+    }
+
+    fn show(&self, ui: &mut egui::Ui, asset: &str, unit: &str) {
+        ui.label(format!(
+            "买入 {} {asset} · 支出 {} {unit}",
+            display_amount(self.bought),
+            display_amount(self.paid)
+        ));
+        ui.label(format!(
+            "卖出 {} {asset} · 净收入 {} {unit}",
+            display_amount(self.sold),
+            display_amount(self.received)
+        ));
+        let delta = self.bought - self.sold;
+        ui.label(format!(
+            "持仓净变动 {}{} {asset}",
+            if delta > 0.0 { "+" } else { "" },
+            display_amount(delta)
+        ));
+        if self.bought > 0.0 {
+            ui.label(format!(
+                "成交加权买价 {} {unit}",
+                chart::price(self.buy_amount / self.bought)
+            ));
+        }
+    }
 }
 
 impl Dialog {
@@ -67,6 +138,8 @@ impl Dialog {
             image_note: String::new(),
             imported: false,
             image_rows: Vec::new(),
+            card_import: false,
+            confirmed_spot: false,
             error: String::new(),
         }
     }
@@ -183,7 +256,9 @@ impl Dialog {
             ui.add_space(SECTION_GAP / 2.0);
             if !self.image_rows.is_empty() {
                 self.show_import(ui);
-                return self.image_job.is_none() && self.image_rows.iter().any(|row| row.selected);
+                return self.image_job.is_none()
+                    && (!self.card_import || self.confirmed_spot)
+                    && self.image_rows.iter().any(|row| row.selected);
             }
         }
         let mut assets = model::assets(config);
@@ -326,23 +401,23 @@ impl Dialog {
 
     fn image_controls(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(self.image_job.is_none(), action("识别现货截图"))
-                .clicked()
-            {
+            let ready = self.image_job.is_none();
+            let from_file = ui.add_enabled(ready, action("导入图片")).clicked();
+            let from_screen = ui.add_enabled(ready, action("截图识别")).clicked();
+            if from_file || from_screen {
                 self.error.clear();
                 self.image_note.clear();
                 let (send, receive) = mpsc::channel();
                 let ctx = ui.ctx().clone();
                 self.image_job = Some(receive);
                 std::thread::spawn(move || {
-                    let _ = send.send(crate::purchase_ocr::capture());
+                    let _ = send.send(crate::purchase_ocr::capture(from_screen));
                     ctx.request_repaint();
                 });
             }
             if self.image_job.is_some() {
                 ui.spinner();
-                ui.label("等待选择或正在识别…");
+                ui.label("等待图片或正在识别…");
             } else {
                 ui.label(RichText::new("可识别现货成交详情或成交列表。").color(DIM));
             }
@@ -370,9 +445,11 @@ impl Dialog {
         };
         self.error.clear();
         self.image_rows.clear();
+        self.card_import = import.card_layout;
+        self.confirmed_spot = false;
         if import.is_list {
             self.image_note = format!(
-                "识别到 {} 笔现货成交，跳过 {} 笔。请核对后保存。",
+                "识别到 {} 笔成交，跳过 {} 笔。请核对后保存。",
                 import.receipts.len(),
                 import.skipped
             );
@@ -421,10 +498,23 @@ impl Dialog {
     }
 
     fn show_import(&mut self, ui: &mut egui::Ui) {
+        let previous_account = self.account.clone();
         ui.horizontal(|ui| {
-            ui.label("成交账户");
+            ui.label("入账账户");
             account_picker(ui, &mut self.account, false);
         });
+        if self.account != previous_account {
+            self.confirmed_spot = false;
+        }
+        if self.card_import {
+            ui.checkbox(
+                &mut self.confirmed_spot,
+                "我已核对，所选记录属于此账户的现货成交",
+            );
+            ui.label(
+                RichText::new("截图仅显示月日时，年份按最近日期推算。可直接修改时间。").color(DIM),
+            );
+        }
         ui.add_space(SECTION_GAP / 2.0);
         if self
             .image_rows
@@ -462,9 +552,12 @@ impl Dialog {
                     }
                     ui.end_row();
                     for (index, row) in self.image_rows.iter_mut().enumerate() {
-                        let r = &row.receipt;
+                        let r = &mut row.receipt;
                         ui.push_id(index, |ui| ui.checkbox(&mut row.selected, ""));
-                        ui.label(r.date.as_deref().unwrap_or("—"));
+                        ui.add(
+                            egui::TextEdit::singleline(r.date.get_or_insert_with(String::new))
+                                .desired_width(145.0),
+                        );
                         ui.label(format!("{}/{}", r.asset, currency(&r.asset)));
                         ui.label(r.side.label());
                         ui.label(r.quantity.as_deref().unwrap_or("—"));
@@ -485,6 +578,31 @@ impl Dialog {
                     }
                 });
         });
+        let mut totals: BTreeMap<&str, TradeTotals> = BTreeMap::new();
+        let mut invalid = false;
+        for row in self.image_rows.iter().filter(|row| row.selected) {
+            match row.trade(&self.account) {
+                Ok(trade) => totals
+                    .entry(&row.receipt.asset)
+                    .or_default()
+                    .include(&trade),
+                Err(_) => invalid = true,
+            }
+        }
+        if invalid {
+            ui.colored_label(ALERT, "勾选的记录里有无效的时间或金额，请核对。");
+        } else if !totals.is_empty() {
+            ui.add_space(SECTION_GAP / 2.0);
+            let height = totals.len() as f32 * (ROW_HEIGHT + 10.0);
+            egui::ScrollArea::vertical()
+                .id_salt("spot import totals")
+                .max_height(height.min(96.0))
+                .show(ui, |ui| {
+                    for (asset, total) in totals {
+                        ui.horizontal_wrapped(|ui| total.show(ui, asset, currency(asset)));
+                    }
+                });
+        }
         if !self.error.is_empty() {
             ui.colored_label(ALERT, &self.error);
         }
@@ -500,20 +618,12 @@ impl Dialog {
             model::add_purchase(config, &self.asset, entry)?;
             return Ok((self.asset.clone(), String::new()));
         }
+        if self.card_import && !self.confirmed_spot {
+            return Err("请核对现货成交和入账账户。".into());
+        }
         let mut entries = Vec::new();
         for row in self.image_rows.iter().filter(|row| row.selected) {
-            let r = &row.receipt;
-            let mut draft = Self::new(r.asset.clone(), self.account.clone(), Mode::Add);
-            draft.side = r.side;
-            draft.date = r.date.clone().unwrap_or_default();
-            draft.quantity = r.quantity.clone().unwrap_or_default();
-            draft.price = r.price.clone().unwrap_or_default();
-            draft.fee = row.fee.clone();
-            draft.cost = r.total.clone().unwrap_or_default();
-            let entry = draft
-                .entry()
-                .map_err(|error| format!("{} {}  {error}", r.asset, draft.date))?;
-            entries.push((r.asset.as_str(), entry));
+            entries.push((row.receipt.asset.as_str(), row.trade(&self.account)?));
         }
         entries.sort_by_key(|(_, entry)| entry.stamp);
         let mut first = None;
@@ -560,18 +670,9 @@ impl Dialog {
             .filter(|(_, trade)| self.account == "*" || trade.account == self.account)
             .collect();
         trades.sort_by_key(|(index, trade)| std::cmp::Reverse((trade.stamp, *index)));
-        let (mut bought, mut paid, mut sold, mut received) = (0.0, 0.0, 0.0, 0.0);
+        let mut totals = TradeTotals::default();
         for (_, trade) in &trades {
-            match trade.side {
-                model::Side::Buy => {
-                    bought += trade.quantity;
-                    paid += trade.total();
-                }
-                model::Side::Sell => {
-                    sold += trade.quantity;
-                    received += trade.total();
-                }
-            }
+            totals.include(trade);
         }
         ui.label(
             RichText::new(format!(
@@ -581,21 +682,8 @@ impl Dialog {
             .color(DIM),
         );
         if !trades.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!(
-                    "累计买入 {} {} · 支出 {} {unit}",
-                    display_amount(bought),
-                    self.asset,
-                    display_amount(paid)
-                ));
-                ui.label(format!(
-                    "累计卖出 {} {} · 净收入 {} {unit}",
-                    display_amount(sold),
-                    self.asset,
-                    display_amount(received)
-                ));
-            });
-            if sold > 0.0 {
+            ui.horizontal_wrapped(|ui| totals.show(ui, &self.asset, unit));
+            if totals.sold > 0.0 {
                 let position = if self.account == "*" {
                     model::shown_position(row, "")
                 } else {

@@ -1,5 +1,5 @@
 use crate::model::Side;
-use chrono::{Duration, NaiveDateTime};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Utc};
 use std::process::Command;
 
 #[derive(Debug)]
@@ -20,10 +20,11 @@ pub struct Import {
     pub receipts: Vec<Receipt>,
     pub skipped: usize,
     pub is_list: bool,
+    pub card_layout: bool,
 }
 
-pub fn capture() -> Result<Option<Import>, &'static str> {
-    let Some(output) = native_ocr()? else {
+pub fn capture(screen: bool) -> Result<Option<Import>, &'static str> {
+    let Some(output) = native_ocr(screen)? else {
         return Ok(None);
     };
     match output.status.code() {
@@ -38,6 +39,8 @@ pub fn capture() -> Result<Option<Import>, &'static str> {
         Some(3) => Err("系统缺少 OCR 语言。请在 Windows 语言设置中安装截图对应的文字识别语言。"),
         Some(5) => Err("图片超过 30 MB，请先裁剪订单详情。"),
         Some(6) => Err("图片没有识别到文字，请选择清晰的订单截图。"),
+        Some(7) => Err("未收到截图。可重新框选，或保存截图后选择导入图片。"),
+        Some(8) => Err("无法启动系统截图，请检查系统的截图功能和权限。"),
         _ => Err("本机无法读取这张图片，请尝试 PNG 或 JPG。"),
     }
 }
@@ -47,19 +50,56 @@ fn extract_image_text(text: &str) -> Result<Import, &'static str> {
     let (detail, table) = text
         .split_once("\n===OCR TABLE===\n")
         .unwrap_or((&text, &text));
-    match extract_table(&normalize(table)) {
+    let (table, alternate) = table
+        .split_once("\n===OCR CARD ALT===\n")
+        .unwrap_or((table, ""));
+    let table = normalize(table);
+    let today = (Utc::now() + Duration::hours(8)).date_naive();
+    if let Some(cards) = extract_cards(&table, today) {
+        let alternate =
+            extract_cards(&normalize(alternate), today).filter(|rows| rows.len() == cards.len());
+        let count = cards.len();
+        let receipts: Vec<_> = match alternate {
+            Some(alternate) => cards
+                .into_iter()
+                .zip(alternate)
+                .filter_map(|(first, second)| match (first, second) {
+                    (Some(a), Some(b))
+                        if (a.asset.as_str(), a.side, &a.date, &a.quantity, &a.price)
+                            != (b.asset.as_str(), b.side, &b.date, &b.quantity, &b.price) =>
+                    {
+                        None
+                    }
+                    (first, second) => first.or(second),
+                })
+                .collect(),
+            None => cards.into_iter().flatten().collect(),
+        };
+        return if receipts.is_empty() {
+            Err("历史委托中没有读到可核对的完整成交。请保留每笔的交易对、方向、时间、已成交量和成交均价。")
+        } else {
+            Ok(Import {
+                skipped: count - receipts.len(),
+                receipts,
+                is_list: true,
+                card_layout: true,
+            })
+        };
+    }
+    match extract_table(&table) {
         Some(result) => result,
         None => extract(detail).map(|receipt| Import {
             receipts: vec![receipt],
             skipped: 0,
             is_list: false,
+            card_layout: false,
         }),
     }
 }
 
 #[cfg(windows)]
-fn native_ocr() -> Result<Option<std::process::Output>, &'static str> {
-    use std::os::windows::{ffi::OsStringExt, process::CommandExt};
+fn choose_image() -> Result<Option<std::ffi::OsString>, &'static str> {
+    use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::UI::{
         Controls::Dialogs::{
             CommDlgExtendedError, GetOpenFileNameW, OFN_DONTADDTORECENT, OFN_EXPLORER,
@@ -106,37 +146,59 @@ fn native_ocr() -> Result<Option<std::process::Output>, &'static str> {
             .unwrap_or(file.len());
         std::ffi::OsString::from_wide(&file[..end])
     };
+    Ok(Some(selected))
+}
+
+#[cfg(windows)]
+fn native_ocr(screen: bool) -> Result<Option<std::process::Output>, &'static str> {
+    use std::os::windows::process::CommandExt;
     let root = std::env::var_os("SystemRoot").ok_or("找不到 Windows 图片识别组件")?;
     let shell =
         std::path::PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    Command::new(shell)
+    let mut command = Command::new(shell);
+    command
         .args([
             "-NoLogo",
             "-NoProfile",
             "-NonInteractive",
+            "-STA",
             "-Command",
             include_str!("purchase_ocr.ps1"),
         ])
-        .env("DIARY_OCR_IMAGE", selected)
-        .creation_flags(0x08000000)
+        .env_remove("DIARY_OCR_SCREEN")
+        .env_remove("DIARY_OCR_IMAGE")
+        .creation_flags(0x08000000);
+    if screen {
+        command.env("DIARY_OCR_SCREEN", "1");
+    } else {
+        let Some(selected) = choose_image()? else {
+            return Ok(None);
+        };
+        command.env("DIARY_OCR_IMAGE", selected);
+    }
+    command
         .output()
         .map(Some)
         .map_err(|_| "找不到 Windows 图片识别组件")
 }
 
 #[cfg(target_os = "macos")]
-fn native_ocr() -> Result<Option<std::process::Output>, &'static str> {
+fn native_ocr(screen: bool) -> Result<Option<std::process::Output>, &'static str> {
     let helper = std::env::current_exe()
         .map_err(|_| "找不到 macOS 图片识别组件")?
         .with_file_name("purchase-ocr");
-    Command::new(helper)
+    let mut command = Command::new(helper);
+    if screen {
+        command.arg("--capture");
+    }
+    command
         .output()
         .map(Some)
         .map_err(|_| "找不到 macOS 图片识别组件，请使用安装版。")
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn native_ocr() -> Result<Option<std::process::Output>, &'static str> {
+fn native_ocr(_screen: bool) -> Result<Option<std::process::Output>, &'static str> {
     Err("图片识别适用于 Windows 和 macOS。")
 }
 
@@ -238,6 +300,177 @@ fn side(text: &str) -> Option<Side> {
         (false, true) => Some(Side::Sell),
         _ => None,
     }
+}
+
+fn extract_cards(text: &str, today: NaiveDate) -> Option<Vec<Option<Receipt>>> {
+    let rows: Vec<_> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let account = identify_account(text);
+    let metric_label = |cell: &str, labels: &[&str]| {
+        let compact: String = cell.split_whitespace().collect();
+        let (name, unit) = compact
+            .split_once('(')
+            .map_or((compact.as_str(), None), |(name, unit)| {
+                (name, unit.strip_suffix(')'))
+            });
+        labels
+            .iter()
+            .any(|label| name == label.replace(' ', ""))
+            .then(|| unit.map(str::to_owned))
+    };
+    let cells = |line: &str| line.split(['\t', '|']).count();
+    let mut cards = Vec::new();
+    let mut start = 0;
+    for (index, line) in rows.iter().enumerate() {
+        let headers: Vec<_> = line.split(['\t', '|']).collect();
+        let quantity_column = headers
+            .iter()
+            .enumerate()
+            .find_map(|(column, label)| metric_label(label, QUANTITY).map(|unit| (column, unit)));
+        let price_column = headers
+            .iter()
+            .enumerate()
+            .find_map(|(column, label)| metric_label(label, PRICE).map(|unit| (column, unit)));
+        let (Some((qty_col, qty_unit)), Some((price_col, price_unit))) =
+            (quantity_column, price_column)
+        else {
+            continue;
+        };
+        let header = rows[start..index].join("\n");
+        let potential_values = rows.get(index + 1).copied();
+        start = index + 1;
+        if potential_values
+            .is_some_and(|line| line.trim_start().starts_with(|c: char| c.is_ascii_digit()))
+        {
+            start += 1;
+        }
+        let receipt = (|| {
+            let values = potential_values.filter(|values| cells(values) == headers.len())?;
+            let values: Vec<_> = values.split(['\t', '|']).collect();
+            let compact: String = header.split_whitespace().collect();
+            if [
+                "部分成交",
+                "未成交",
+                "未完全成交",
+                "已撤",
+                "已取消",
+                "合约",
+                "合約",
+                "永续",
+                "永續",
+                "杠杆",
+                "槓桿",
+                "平仓",
+                "平倉",
+                "开仓",
+                "開倉",
+                "FUTURES",
+                "PERPETUAL",
+                "MARGIN",
+                "SWAP",
+                "PARTIALLYFILLED",
+                "CANCELLED",
+                "CANCELED",
+                "UNFILLED",
+            ]
+            .iter()
+            .any(|word| compact.contains(word))
+            {
+                return None;
+            }
+            if !["完全成交", "全部成交", "已成交", "FILLED"]
+                .iter()
+                .any(|word| compact.contains(word))
+            {
+                return None;
+            }
+            let (asset, quote) = pair(&header).ok()?;
+            if qty_unit.is_some_and(|unit| unit != asset)
+                || price_unit.is_some_and(|unit| unit != quote)
+            {
+                return None;
+            }
+            let direction = side(&header)?;
+            let dates: Vec<_> = header
+                .lines()
+                .flat_map(|line| line.split('\t'))
+                .filter_map(|line| card_date(line, today))
+                .collect();
+            let date = unique(dates.iter().map(|(date, _)| date.clone())).ok()??;
+            let assumed_beijing = dates.iter().any(|(_, assumed)| *assumed);
+            let quantity =
+                numeric(values[qty_col], Some(&asset), true).filter(|value| value != "0")?;
+            let price =
+                numeric(values[price_col], Some(&quote), true).filter(|value| value != "0")?;
+            let fee_col = headers
+                .iter()
+                .position(|label| metric_label(label, FEE).is_some());
+            let fee = fee_col.and_then(|col| numeric(values[col], Some(&quote), false));
+            let other_fee_currency =
+                fee_col.is_some_and(|col| !values[col].trim().is_empty() && fee.is_none());
+            let total = headers
+                .iter()
+                .position(|label| {
+                    metric_label(
+                        label,
+                        if direction == Side::Buy {
+                            BUY_TOTAL
+                        } else {
+                            SELL_TOTAL
+                        },
+                    )
+                    .is_some()
+                })
+                .and_then(|col| numeric(values[col], Some(&quote), true));
+            Some(Receipt {
+                asset,
+                side: direction,
+                account,
+                quantity: Some(quantity),
+                price: Some(price),
+                fee,
+                total,
+                date: Some(date),
+                assumed_beijing,
+                other_fee_currency,
+            })
+        })();
+        cards.push(receipt);
+    }
+    let compact: String = text.split_whitespace().collect();
+    (!cards.is_empty()
+        && (cards.len() > 1
+            || ["历史委托", "歷史委託", "ORDERHISTORY"]
+                .iter()
+                .any(|word| compact.contains(word))))
+    .then_some(cards)
+}
+
+fn card_date(text: &str, today: NaiveDate) -> Option<(String, bool)> {
+    let start = text.find(|c: char| c.is_ascii_digit())?;
+    let time = text.get(start..)?;
+    if let Some(date) = read_date(time) {
+        return Some(date);
+    }
+    let compact: String = time.split_whitespace().collect();
+    let day_end = compact.find(':')?.checked_sub(2)?;
+    let (day, clock) = compact.split_at_checked(day_end)?;
+    let (month, day) = day.split_once('/')?;
+    if month.len() > 2 || day.len() > 2 {
+        return None;
+    }
+    let month = month.parse().ok()?;
+    let day = day.parse().ok()?;
+    [today.year(), today.year() - 1]
+        .into_iter()
+        .find_map(|year| {
+            let date = NaiveDate::from_ymd_opt(year, month, day)?;
+            (date <= today)
+                .then(|| read_date(&format!("{date} {clock}")))
+                .flatten()
+        })
 }
 
 fn extract_table(text: &str) -> Option<Result<Import, &'static str>> {
@@ -405,6 +638,7 @@ fn extract_table(text: &str) -> Option<Result<Import, &'static str>> {
             receipts,
             skipped,
             is_list: true,
+            card_layout: false,
         })
     })
 }
@@ -745,6 +979,27 @@ fn unique(values: impl Iterator<Item = String>) -> Result<Option<String>, &'stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_mobile_order_cards_with_partial_visibility_and_both_directions() {
+        let history = "历史委托\n委托数量 (BTC)\t已成交量 (BTC)\t成交均价\n0.03\t0.03\t57000\nBTC/USDT\t完全成交\n限价买入 11 / 21 03：17：06\n委托数量 (BTC)\t已成交量 (BTC)\t成交均价\n0.3\t0.2\t58，000\nBTC/USDT\t完全成交\n限价卖出 11 / 22 04：30：09\n委托数量 (BTC)\t已成交量 (BTC)\t成交均价\n0.1\t0.1\t59，000\nETH/USDT 永续\t完全成交\n限价买入 11 / 23 04：30：09\n委托数量 (ETH)\t已成交量 (ETH)\t成交均价\n1\t1\t3000\nBTC/USDT\t未完全成交\n限价买入 11 / 24 04：30：09\n委托数量 (BTC)\t已成交量 (BTC)\t成交均价\n0.2\t0.1\t60000";
+        let today = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let cards = extract_cards(&normalize(history), today).unwrap();
+        assert_eq!(cards.len(), 5);
+        assert!(cards[0].is_none() && cards[3].is_none() && cards[4].is_none());
+        let first = cards[1].as_ref().unwrap();
+        assert_eq!(first.side, Side::Buy);
+        assert_eq!(first.quantity.as_deref(), Some("0.2"));
+        assert_eq!(first.date.as_deref(), Some("2026-11-21 03:17:06"));
+        let sell = cards[2].as_ref().unwrap();
+        assert_eq!(sell.side, Side::Sell);
+        assert_eq!(sell.price.as_deref(), Some("59000"));
+        let january = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        assert_eq!(
+            card_date("卖出 12/31 23:59:59", january).unwrap().0,
+            "2025-12-31 23:59:59"
+        );
+    }
 
     const SPOT: &str = "币 安 现 货 订 单\n交 对 ： BTC/USDT\n方 向 ： 买 入\n状 态 ： 已 成 交\n成 交 数 量 ： 0 · 0125 BTC\n成 交 均 价 ： 59 ， 220 · 50 USDT\n手 续 费 ： 0 · 73 USDT\n实 际 支 付 ： 740 · 99 USDT\n成 交 时 间 ： 2026 一 1 2 一 03 10 ： 15 ： 30 UTC+8";
 

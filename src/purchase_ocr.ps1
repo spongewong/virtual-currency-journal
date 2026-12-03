@@ -1,8 +1,34 @@
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$captureFile = $null
 
 try {
     $path = $env:DIARY_OCR_IMAGE
+    if ($env:DIARY_OCR_SCREEN -eq '1') {
+        try {
+            Add-Type -AssemblyName System.Windows.Forms
+            Add-Type -Namespace VirtualDiary -Name ClipboardSequence -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("user32.dll")]
+public static extern uint GetClipboardSequenceNumber();
+'@
+            $originalSequence = [VirtualDiary.ClipboardSequence]::GetClipboardSequenceNumber()
+            Start-Process 'ms-screenclip:'
+        } catch { exit 8 }
+        $waiting = [Diagnostics.Stopwatch]::StartNew()
+        while ($waiting.Elapsed.TotalSeconds -lt 45) {
+            Start-Sleep -Milliseconds 200
+            if ([VirtualDiary.ClipboardSequence]::GetClipboardSequenceNumber() -eq $originalSequence) { continue }
+            try { $shot = [Windows.Forms.Clipboard]::GetImage() }
+            catch [Runtime.InteropServices.ExternalException] { continue }
+            if (!$shot) { continue }
+            $captureFile = Join-Path ([IO.Path]::GetTempPath()) ("diary-snip-" + [guid]::NewGuid().ToString("N") + ".png")
+            try { $shot.Save($captureFile, [Drawing.Imaging.ImageFormat]::Png) }
+            finally { $shot.Dispose() }
+            $path = $captureFile
+            break
+        }
+        if (!$captureFile) { exit 7 }
+    }
     if (!$path) { exit 4 }
     if ((Get-Item -LiteralPath $path).Length -gt 30MB) { exit 5 }
     Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -37,18 +63,20 @@ try {
         $decoder = Await-OcrOperation ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
         $limit = [Windows.Media.Ocr.OcrEngine]::MaxImageDimension
         $scale = [Math]::Min(1.0, $limit / [Math]::Max($decoder.OrientedPixelWidth, $decoder.OrientedPixelHeight))
-        $transform = [Windows.Graphics.Imaging.BitmapTransform]::new()
-        $transform.ScaledWidth = [Math]::Max(1, [Math]::Floor($decoder.OrientedPixelWidth * $scale))
-        $transform.ScaledHeight = [Math]::Max(1, [Math]::Floor($decoder.OrientedPixelHeight * $scale))
-        $operation = $decoder.GetSoftwareBitmapAsync([Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8,
-            [Windows.Graphics.Imaging.BitmapAlphaMode]::Ignore, $transform,
-            [Windows.Graphics.Imaging.ExifOrientationMode]::RespectExifOrientation,
-            [Windows.Graphics.Imaging.ColorManagementMode]::DoNotColorManage)
-        $bitmap = Await-OcrOperation $operation ([Windows.Graphics.Imaging.SoftwareBitmap])
-        try {
-            $result = Await-OcrOperation ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
-            if (!$result.Lines.Count) { exit 6 }
-            [Console]::WriteLine(($result.Lines | ForEach-Object { $_.Text }) -join "`n")
+        function Read-OcrAtScale([double]$zoom) {
+            $transform = [Windows.Graphics.Imaging.BitmapTransform]::new()
+            $transform.ScaledWidth = [Math]::Max(1, [Math]::Round($decoder.OrientedPixelWidth * $zoom))
+            $transform.ScaledHeight = [Math]::Max(1, [Math]::Round($decoder.OrientedPixelHeight * $zoom))
+            $operation = $decoder.GetSoftwareBitmapAsync([Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8,
+                [Windows.Graphics.Imaging.BitmapAlphaMode]::Ignore, $transform,
+                [Windows.Graphics.Imaging.ExifOrientationMode]::RespectExifOrientation,
+                [Windows.Graphics.Imaging.ColorManagementMode]::DoNotColorManage)
+            $bitmap = Await-OcrOperation $operation ([Windows.Graphics.Imaging.SoftwareBitmap])
+            try {
+                Await-OcrOperation ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+            } finally { $bitmap.Dispose() }
+        }
+        function Format-OcrTable($result) {
             $lineNumber = 0
             $words = foreach ($line in $result.Lines) {
                 foreach ($word in $line.Words) {
@@ -81,10 +109,25 @@ try {
                 $row.Add($word)
             }
             if ($row.Count) { $table.Add((Format-OcrRow $row)) }
-            [Console]::WriteLine('===OCR TABLE===')
-            [Console]::Write($table -join "`n")
-        } finally { $bitmap.Dispose() }
+            $table -join "`n"
+        }
+        $result = Read-OcrAtScale $scale
+        if (!$result.Lines.Count) { exit 6 }
+        $detail = ($result.Lines | ForEach-Object { $_.Text }) -join "`n"
+        $table = Format-OcrTable $result
+        [Console]::Write($detail + "`n===OCR TABLE===`n" + $table)
+        $frequency = [regex]::Matches(($table -replace '\s'), '\u6210\u4ea4\u5747\u4ef7|\u6210\u4ea4\u5747\u50f9').Count
+        if ($frequency -gt 1) {
+            $fallback = Read-OcrAtScale ($scale * 0.80)
+            if ($fallback.Lines.Count) {
+                [Console]::Write("`n===OCR CARD ALT===`n" + (Format-OcrTable $fallback))
+            }
+        }
     } finally { $stream.Dispose() }
 } catch {
     exit 4
+} finally {
+    if ($captureFile -and (Test-Path -LiteralPath $captureFile)) {
+        Remove-Item -LiteralPath $captureFile -ErrorAction SilentlyContinue
+    }
 }
