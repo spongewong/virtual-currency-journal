@@ -124,9 +124,7 @@ fn popup_frame() -> Frame {
     Frame::new().fill(BG).corner_radius(16).inner_margin(10)
 }
 
-fn popup_header(ui: &mut egui::Ui, title: &str) -> bool {
-    let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), egui::Sense::hover());
+fn popup_header(ui: &mut egui::Ui, rect: egui::Rect, title: &str) -> bool {
     ui.painter().text(
         rect.left_center() + Vec2::new(4.0, 0.0),
         egui::Align2::LEFT_CENTER,
@@ -141,6 +139,13 @@ fn popup_header(ui: &mut egui::Ui, title: &str) -> bool {
             rect.max,
         ),
     )
+}
+
+#[derive(PartialEq, Eq)]
+enum PopupAction {
+    None,
+    Dismiss,
+    Primary,
 }
 
 struct Board {
@@ -1915,12 +1920,79 @@ impl Diary {
         }
     }
 
-    fn modal(&self, ctx: &egui::Context, name: &str) -> egui::Modal {
+    fn popup(
+        glass: &Arc<Mutex<glass::Glass>>,
+        ctx: &egui::Context,
+        name: &str,
+        title: &str,
+        dismiss: &str,
+        primary: &str,
+        body: impl FnOnce(&mut egui::Ui) -> bool,
+    ) -> PopupAction {
         let id = egui::Id::new(name);
-        glass::Glass::backdrop(ctx, id, &self.glass);
-        egui::Modal::new(id)
+        glass::Glass::backdrop(ctx, id, glass);
+        let viewport = ctx.screen_rect();
+        let max_width = (viewport.width() - 44.0).clamp(1.0, 680.0);
+        let max_body = (viewport.height() - 112.0).max(1.0);
+        let response = egui::Modal::new(id)
+            .area(egui::Modal::default_area(id).default_width(max_width + 20.0))
             .frame(popup_frame())
             .backdrop_color(Color32::from_black_alpha(126))
+            .show(ctx, |ui| {
+                ui.set_max_width(max_width);
+                let width_of = |label: &str, font: egui::FontId| {
+                    ui.fonts(|fonts| fonts.layout_no_wrap(label.into(), font, INK).size().x)
+                };
+                let button_font = egui::TextStyle::Button.resolve(ui.style());
+                let button_width = (width_of(primary, button_font.clone())
+                    .max(width_of(dismiss, button_font))
+                    + 20.0)
+                    .max(58.0);
+                let gap = ui.spacing().item_spacing.x;
+                let chrome_width = (2.0 * button_width + gap).max(
+                    width_of(title, egui::FontId::proportional(13.0)) + WINDOW_BUTTON_WIDTH + 12.0,
+                );
+                let (mut header, _) =
+                    ui.allocate_exact_size(Vec2::new(chrome_width, 34.0), egui::Sense::hover());
+                let enabled = egui::ScrollArea::vertical()
+                    .max_height(max_body)
+                    .min_scrolled_height(0.0)
+                    .show(ui, body)
+                    .inner;
+                let right = ui.min_rect().right();
+                header.max.x = right;
+                ui.add_space(8.0);
+                let (footer, _) =
+                    ui.allocate_exact_size(Vec2::new(header.width(), 26.0), egui::Sense::hover());
+                let button_rect = |right| {
+                    egui::Rect::from_min_size(
+                        egui::pos2(right - button_width, footer.top()),
+                        Vec2::new(button_width, footer.height()),
+                    )
+                };
+                let dismissed = ui
+                    .put(button_rect(right - button_width - gap), action(dismiss))
+                    .clicked();
+                let applied = ui
+                    .add_enabled_ui(enabled, |ui| ui.put(button_rect(right), action(primary)))
+                    .inner
+                    .clicked();
+                if popup_header(ui, header, title) || dismissed {
+                    PopupAction::Dismiss
+                } else if applied {
+                    PopupAction::Primary
+                } else {
+                    PopupAction::None
+                }
+            });
+        if response.is_top_modal
+            && !response.any_popup_open
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            PopupAction::Dismiss
+        } else {
+            response.inner
+        }
     }
 
     fn analysis_dialog(&mut self, ctx: &egui::Context) {
@@ -1953,112 +2025,100 @@ impl Diary {
             currency(&self.chart_asset),
             self.chart.source()
         );
-        let modal = self.modal(ctx, "market analysis modal");
-        modal.show(ctx, |ui| {
-            ui.set_min_width(555.0);
-            ui.set_max_width(610.0);
-            if popup_header(ui, "行情分析") {
-                self.analysis.open = false;
-            }
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                for method in analysis::Method::ALL {
-                    ui.selectable_value(&mut self.analysis.method, method, method.label());
+        let env_key = std::env::var("OPENAI_API_KEY")
+            .ok()
+            .filter(|key| !key.trim().is_empty());
+        let action = Self::popup(
+            &self.glass,
+            ctx,
+            "market analysis modal",
+            "行情分析",
+            "关闭",
+            "请 AI 解读",
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for method in analysis::Method::ALL {
+                        ui.selectable_value(&mut self.analysis.method, method, method.label());
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(RichText::new("本机分析").strong());
+                if ready {
+                    ui.label(RichText::new(&label).small().color(DIM));
+                    for fact in self.chart.analysis_facts(self.analysis.method) {
+                        ui.label(fact);
+                    }
+                } else {
+                    ui.label("等待可用的已结束 K 线。");
                 }
-            });
-            let facts = if ready {
-                self.chart.analysis_facts(self.analysis.method)
-            } else {
-                Vec::new()
-            };
-            ui.add_space(6.0);
-            egui::ScrollArea::vertical()
-                .max_height(305.0)
-                .show(ui, |ui| {
-                    ui.label(RichText::new("本机分析").strong());
-                    if ready {
-                        ui.label(RichText::new(&label).small().color(DIM));
-                        for fact in &facts {
-                            ui.label(fact);
-                        }
-                    } else {
-                        ui.label("等待可用的已结束 K 线。");
-                    }
-                    if let Some(result) = &self.analysis.result {
-                        ui.add_space(10.0);
-                        ui.label(RichText::new("AI 解读").strong());
-                        ui.label(
-                            RichText::new(&self.analysis.request_label)
-                                .small()
-                                .color(DIM),
-                        );
-                        match result {
-                            Ok(text) => {
-                                ui.label(text);
-                            }
-                            Err(error) => {
-                                ui.colored_label(ALERT, *error);
-                            }
-                        }
-                    }
-                });
-            ui.add_space(9.0);
-            let env_key = std::env::var("OPENAI_API_KEY")
-                .ok()
-                .filter(|key| !key.trim().is_empty());
-            if env_key.is_none() {
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.analysis.key)
-                            .password(true)
-                            .desired_width(250.0)
-                            .hint_text("OpenAI API 密钥（仅本次运行）"),
+                if let Some(result) = &self.analysis.result {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("AI 解读").strong());
+                    ui.label(
+                        RichText::new(&self.analysis.request_label)
+                            .small()
+                            .color(DIM),
                     );
-                    ui.hyperlink_to("获取密钥", "https://platform.openai.com/api-keys");
-                });
-            }
-            ui.label(
-                RichText::new("AI 解读可选。点击后发送公开 K 线和指标，可能产生 API 费用。")
-                    .small()
-                    .color(DIM),
-            );
-            if self.analysis.pending.is_some() {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("正在生成解读…");
-                });
-            } else {
-                let has_key = env_key.is_some() || !self.analysis.key.trim().is_empty();
-                if ui
-                    .add_enabled(ready && has_key, action("请 AI 解读"))
-                    .clicked()
-                {
-                    let key = env_key.unwrap_or_else(|| self.analysis.key.trim().into());
-                    let method = self.analysis.method;
-                    let market_label = label.clone();
-                    let data = closed[closed.len().saturating_sub(48)..].to_vec();
-                    let (send, receive) = mpsc::channel();
-                    let ctx = ctx.clone();
-                    self.analysis.request_label = format!("{} · {}", method.label(), label);
-                    self.analysis.result = None;
-                    self.analysis.pending = Some(receive);
-                    std::thread::spawn(move || {
-                        let _ = send.send(analysis::analyze(
-                            key.trim(),
-                            &market_label,
-                            method,
-                            &facts,
-                            &data,
-                        ));
-                        ctx.request_repaint();
+                    match result {
+                        Ok(text) => ui.label(text),
+                        Err(error) => ui.colored_label(ALERT, *error),
+                    };
+                }
+                ui.add_space(9.0);
+                if env_key.is_none() {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.analysis.key)
+                                .password(true)
+                                .desired_width(250.0)
+                                .hint_text("OpenAI API 密钥（仅本次运行）"),
+                        );
+                        ui.hyperlink_to("获取密钥", "https://platform.openai.com/api-keys");
                     });
                 }
-            }
-        });
+                ui.label(
+                    RichText::new("AI 解读可选。点击后发送公开 K 线和指标，可能产生 API 费用。")
+                        .small()
+                        .color(DIM),
+                );
+                if self.analysis.pending.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("正在生成解读…");
+                    });
+                }
+                self.analysis.pending.is_none()
+                    && ready
+                    && (env_key.is_some() || !self.analysis.key.trim().is_empty())
+            },
+        );
+        if action == PopupAction::Dismiss {
+            self.analysis.open = false;
+        } else if action == PopupAction::Primary {
+            let key = env_key.unwrap_or_else(|| self.analysis.key.trim().into());
+            let method = self.analysis.method;
+            let facts = self.chart.analysis_facts(method);
+            let market_label = label.clone();
+            let data = closed[closed.len().saturating_sub(48)..].to_vec();
+            let (send, receive) = mpsc::channel();
+            let ctx = ctx.clone();
+            self.analysis.request_label = format!("{} · {}", method.label(), label);
+            self.analysis.result = None;
+            self.analysis.pending = Some(receive);
+            std::thread::spawn(move || {
+                let _ = send.send(analysis::analyze(
+                    key.trim(),
+                    &market_label,
+                    method,
+                    &facts,
+                    &data,
+                ));
+                ctx.request_repaint();
+            });
+        }
     }
 
     fn rebuy_settings(&self, ui: &mut egui::Ui, draft: &mut Draft) {
-        ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.label("测算币种");
             egui::ComboBox::from_id_salt("rebuy coin")
@@ -2181,139 +2241,131 @@ impl Diary {
         let Some(mut draft) = self.editor.take() else {
             return;
         };
-        let mut open = true;
-        let mut commit = false;
-        let mut cancel = false;
         let card = || Frame::new().fill(CARD).corner_radius(16).inner_margin(12);
-        self.modal(ctx, "settings modal").show(ctx, |ui| {
-            ui.set_min_width(650.0);
-            open = !popup_header(ui, "自选币种与持仓");
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .selectable_value(&mut draft.rebuy_tab, false, "持仓")
-                    .changed()
-                {
-                    draft.error.clear();
-                }
-                if ui
-                    .selectable_value(&mut draft.rebuy_tab, true, "回买测算")
-                    .changed()
-                {
-                    draft.error.clear();
-                }
-            });
-            ui.add_space(6.0);
-            if draft.rebuy_tab {
-                card().show(ui, |ui| self.rebuy_settings(ui, &mut draft));
-            } else {
-                card().show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("持仓账户").color(INK));
-                        egui::ComboBox::from_id_salt("settings profiles")
-                            .selected_text(if draft.profile.is_empty() {
-                                "未分账户"
-                            } else {
-                                account_label(&draft.profile)
-                            })
-                            .show_ui(ui, |ui| {
-                                for account in ACCOUNTS {
-                                    ui.selectable_value(
-                                        &mut draft.profile,
-                                        account.into(),
-                                        account_label(account),
-                                    );
-                                }
-                                ui.selectable_value(&mut draft.profile, String::new(), "未分账户");
-                            });
-                        ui.label(
-                            RichText::new("切换账户可分别录入，保存时一并生效。")
-                                .small()
-                                .color(DIM),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut draft.new_asset)
-                                .hint_text("例如 SOL")
-                                .desired_width(110.0),
-                        );
-                        if ui.add(action("添加币种")).clicked() {
-                            draft.add();
-                        }
-                    });
-                    if !draft.error.is_empty() {
-                        ui.label(RichText::new(&draft.error).color(DIM));
+        let action = Self::popup(
+            &self.glass,
+            ctx,
+            "settings modal",
+            "自选币种与持仓",
+            "取消",
+            "保存",
+            |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_value(&mut draft.rebuy_tab, false, "持仓")
+                        .changed()
+                    {
+                        draft.error.clear();
+                    }
+                    if ui
+                        .selectable_value(&mut draft.rebuy_tab, true, "回买测算")
+                        .changed()
+                    {
+                        draft.error.clear();
                     }
                 });
-                ui.add_space(8.0);
-                let mut removal = None;
-                card().show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    let font = egui::TextStyle::Monospace.resolve(ui.style());
-                    let field_width = ui.fonts(|fonts| {
-                        fonts
-                            .layout_no_wrap("000000000000".into(), font, BUTTON_TEXT)
-                            .size()
-                            .x
-                    }) + 12.0;
-                    egui::ScrollArea::vertical()
-                        .max_height(286.0)
-                        .show(ui, |ui| {
-                            egui::Grid::new("holdings")
-                                .spacing([9.0, 7.0])
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new("交易对").color(DIM));
-                                    for (_, label) in FIELDS {
-                                        ui.label(RichText::new(label).color(DIM));
+                ui.add_space(6.0);
+                if draft.rebuy_tab {
+                    card().show(ui, |ui| self.rebuy_settings(ui, &mut draft));
+                } else {
+                    card().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("持仓账户").color(INK));
+                            egui::ComboBox::from_id_salt("settings profiles")
+                                .selected_text(if draft.profile.is_empty() {
+                                    "未分账户"
+                                } else {
+                                    account_label(&draft.profile)
+                                })
+                                .show_ui(ui, |ui| {
+                                    for account in ACCOUNTS {
+                                        ui.selectable_value(
+                                            &mut draft.profile,
+                                            account.into(),
+                                            account_label(account),
+                                        );
+                                    }
+                                    ui.selectable_value(
+                                        &mut draft.profile,
+                                        String::new(),
+                                        "未分账户",
+                                    );
+                                });
+                            ui.label(
+                                RichText::new("切换账户可分别录入，保存时一并生效。")
+                                    .small()
+                                    .color(DIM),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.new_asset)
+                                    .hint_text("例如 SOL")
+                                    .desired_width(110.0),
+                            );
+                            if ui.add(action("添加币种")).clicked() {
+                                draft.add();
+                            }
+                        });
+                        if !draft.error.is_empty() {
+                            ui.label(RichText::new(&draft.error).color(DIM));
+                        }
+                    });
+                    ui.add_space(8.0);
+                    let mut removal = None;
+                    card().show(ui, |ui| {
+                        let font = egui::TextStyle::Monospace.resolve(ui.style());
+                        let field_width = ui.fonts(|fonts| {
+                            fonts
+                                .layout_no_wrap("000000000000".into(), font, BUTTON_TEXT)
+                                .size()
+                                .x
+                        }) + 12.0;
+                        egui::Grid::new("holdings")
+                            .spacing([9.0, 7.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("交易对").color(DIM));
+                                for (_, label) in FIELDS {
+                                    ui.label(RichText::new(label).color(DIM));
+                                }
+                                ui.end_row();
+                                for asset in model::assets(&draft.data) {
+                                    ui.label(
+                                        RichText::new(format!("{asset}/{}", currency(&asset)))
+                                            .color(INK),
+                                    );
+                                    for (field, _) in FIELDS {
+                                        let value = draft
+                                            .fields
+                                            .entry((asset.clone(), draft.profile.clone(), field))
+                                            .or_default();
+                                        ui.add_sized(
+                                            [field_width, 22.0],
+                                            egui::TextEdit::singleline(value)
+                                                .font(egui::TextStyle::Monospace)
+                                                .desired_width(field_width),
+                                        );
+                                    }
+                                    let label = if draft.profile.is_empty() {
+                                        "删除币种"
+                                    } else {
+                                        "清空"
+                                    };
+                                    if ui.add(action(label).small()).clicked() {
+                                        removal = Some(asset);
                                     }
                                     ui.end_row();
-                                    for asset in model::assets(&draft.data) {
-                                        ui.label(
-                                            RichText::new(format!("{asset}/{}", currency(&asset)))
-                                                .color(INK),
-                                        );
-                                        for (field, _) in FIELDS {
-                                            let value = draft
-                                                .fields
-                                                .entry((
-                                                    asset.clone(),
-                                                    draft.profile.clone(),
-                                                    field,
-                                                ))
-                                                .or_default();
-                                            ui.add_sized(
-                                                [field_width, 22.0],
-                                                egui::TextEdit::singleline(value)
-                                                    .font(egui::TextStyle::Monospace)
-                                                    .desired_width(field_width),
-                                            );
-                                        }
-                                        let label = if draft.profile.is_empty() {
-                                            "删除币种"
-                                        } else {
-                                            "清空"
-                                        };
-                                        if ui.add(action(label).small()).clicked() {
-                                            removal = Some(asset);
-                                        }
-                                        ui.end_row();
-                                    }
-                                });
-                        });
-                });
-                if let Some(asset) = removal {
-                    draft.clear(&asset);
+                                }
+                            });
+                    });
+                    if let Some(asset) = removal {
+                        draft.clear(&asset);
+                    }
                 }
-            }
-            ui.add_space(8.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                commit = ui.add_sized([58.0, 24.0], action("保存")).clicked();
-                cancel = ui.add_sized([58.0, 24.0], action("取消")).clicked();
-            });
-        });
-        if commit {
+                true
+            },
+        );
+        if action == PopupAction::Primary {
             match draft
                 .finish(
                     &self.preferred,
@@ -2337,7 +2389,7 @@ impl Diary {
                 Err(e) => draft.error = format!("保存失败：{e}"),
             }
         }
-        if open && !cancel {
+        if action != PopupAction::Dismiss {
             self.editor = Some(draft);
         }
     }
@@ -2346,33 +2398,38 @@ impl Diary {
         let Some(mut password) = self.password.take() else {
             return;
         };
-        let mut open = true;
-        let mut submit = false;
-        let mut cancel = false;
+        let mut enter = false;
         let needs_focus = std::mem::take(&mut self.password_needs_focus);
-        self.modal(ctx, "password modal").show(ctx, |ui| {
-            ui.set_min_width(230.0);
-            open = !popup_header(ui, "查看总市值");
-            ui.label("请输入密码");
-            let input = ui.add(
-                egui::TextEdit::singleline(&mut password)
-                    .id(egui::Id::new("total password input"))
-                    .password(true)
-                    .desired_width(155.0),
-            );
-            if needs_focus {
-                input.request_focus();
-            }
-            if self.bad_password {
-                ui.colored_label(ALERT, "密码错误");
-            }
-            submit = ui.add(action("确认")).clicked()
-                || ui.input(|input| input.key_pressed(egui::Key::Enter));
-            cancel = ui.add(action("取消")).clicked();
-        });
-        if cancel || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+        let action = Self::popup(
+            &self.glass,
+            ctx,
+            "password modal",
+            "查看总市值",
+            "取消",
+            "确认",
+            |ui| {
+                ui.label("请输入密码");
+                let input = ui.add(
+                    egui::TextEdit::singleline(&mut password)
+                        .id(egui::Id::new("total password input"))
+                        .password(true)
+                        .desired_width(155.0),
+                );
+                if needs_focus {
+                    input.request_focus();
+                }
+                if self.bad_password {
+                    ui.colored_label(ALERT, "密码错误");
+                }
+                enter = (input.has_focus() || input.lost_focus())
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                true
+            },
+        );
+        if action == PopupAction::Dismiss {
             return;
         }
+        let submit = action == PopupAction::Primary || enter;
         if submit && password == "123" {
             self.unlocked = true;
             return;
@@ -2382,9 +2439,7 @@ impl Diary {
             self.password_needs_focus = true;
             password.clear();
         }
-        if open {
-            self.password = Some(password);
-        }
+        self.password = Some(password);
     }
 }
 
@@ -2402,14 +2457,11 @@ impl eframe::App for Diary {
         while let Ok(event) = self.rx.try_recv() {
             self.event(event);
         }
-        if (self.analysis.open || self.chart_fullscreen)
+        if self.chart_fullscreen
+            && !self.analysis.open
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            if self.analysis.open {
-                self.analysis.open = false;
-            } else {
-                self.toggle_chart_fullscreen(ctx);
-            }
+            self.toggle_chart_fullscreen(ctx);
         }
         egui::CentralPanel::default()
             .frame(
@@ -2446,5 +2498,57 @@ impl eframe::App for Diary {
             self.password_dialog(ctx);
         }
         ctx.request_repaint_after(Duration::from_secs(1));
+    }
+}
+
+#[cfg(test)]
+mod popup_tests {
+    use super::*;
+
+    #[test]
+    fn popup_resizes_with_content_and_caps_long_bodies() {
+        let ctx = egui::Context::default();
+        let glass = Arc::new(Mutex::new(glass::Glass::default()));
+        let frame = |width, rows| {
+            for _ in 0..3 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(720.0, 420.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        Diary::popup(
+                            &glass,
+                            ctx,
+                            "popup test",
+                            "Title",
+                            "Cancel",
+                            "Confirm",
+                            |ui| {
+                                for _ in 0..rows {
+                                    ui.allocate_space(Vec2::new(width, 20.0));
+                                }
+                                true
+                            },
+                        );
+                    },
+                );
+            }
+            ctx.memory(|memory| memory.area_rect(egui::Id::new("popup test")).unwrap())
+        };
+        let short = frame(155.0, 1);
+        let bigger = frame(365.0, 6);
+        let long = frame(365.0, 40);
+        let small_again = frame(155.0, 1);
+        assert!(
+            bigger.width() > short.width() + 190.0,
+            "{short:?} {bigger:?}"
+        );
+        assert!(bigger.height() > short.height() + 90.0);
+        assert!(long.height() > bigger.height() && long.height() < 420.0);
+        assert_eq!(short.size(), small_again.size());
     }
 }
