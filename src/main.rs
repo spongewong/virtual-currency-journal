@@ -30,6 +30,11 @@ const DIALOG_HEADER_HEIGHT: f32 = 38.0;
 const DIALOG_TITLE_SIZE: f32 = 16.0;
 const SECTION_GAP: f32 = 12.0;
 const DASHBOARD_SIZE: [f32; 2] = [856.0, 680.0];
+const DASHBOARD_GUTTER: f32 = 130.0;
+const DASHBOARD_BODY_TOP: f32 = 47.0;
+const DASHBOARD_BODY_HEIGHT: f32 = 745.0;
+const TITLE_HEIGHT: f32 = 34.0;
+const DASHBOARD_SCALE_HEIGHT: f32 = 730.0;
 const BG: Color32 = Color32::from_rgb(40, 41, 45);
 const CARD: Color32 = Color32::from_rgb(34, 34, 34);
 const DIM: Color32 = Color32::from_rgb(181, 181, 181);
@@ -109,6 +114,19 @@ fn money_color(value: f64) -> Color32 {
 
 fn action(label: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(RichText::new(label.into()).color(BUTTON_TEXT)).fill(Color32::from_gray(21))
+}
+
+fn fit_zoom(window: Vec2, chart_fullscreen: bool) -> f32 {
+    let by_width = window.x / DASHBOARD_SIZE[0];
+    let base_height = if chart_fullscreen {
+        DASHBOARD_SIZE[1]
+    } else {
+        DASHBOARD_SCALE_HEIGHT
+    };
+    let by_height = (window.y / base_height).max(1.0);
+    let factor = by_width.min(by_height).clamp(0.7, 2.0);
+    // Quantize subpixel changes so resizing doesn't repeatedly rebuild fonts.
+    ((factor * 100.0 + 0.001).floor() / 100.0).max(0.7)
 }
 
 fn close_control(ui: &mut egui::Ui, rect: egui::Rect) -> bool {
@@ -268,15 +286,17 @@ fn show_trend_summary(ui: &mut egui::Ui, summary: analysis::Synthesis) {
 struct Board {
     painter: egui::Painter,
     origin: egui::Pos2,
+    content_scale_x: f32,
 }
 
 impl Board {
     fn pos(&self, x: f32, y: f32) -> egui::Pos2 {
-        self.origin + Vec2::new(x, y)
+        let content_x = (x - DASHBOARD_GUTTER).max(0.0);
+        self.origin + Vec2::new(x + content_x * (self.content_scale_x - 1.0), y)
     }
 
     fn rect(&self, x: f32, y: f32, width: f32, height: f32) -> egui::Rect {
-        egui::Rect::from_min_size(self.pos(x, y), Vec2::new(width, height))
+        egui::Rect::from_min_max(self.pos(x, y), self.pos(x + width, y + height))
     }
 
     fn panel(&self, x: f32, y: f32, width: f32, height: f32) {
@@ -921,14 +941,15 @@ impl Diary {
 
     fn mini_geometry(&mut self, ctx: &egui::Context, place: bool) {
         let (assets, _) = self.page_assets();
+        let scale = ctx.zoom_factor();
         let monitor = ctx
             .input(|input| input.viewport().monitor_size)
+            .map(|size| size * scale)
             .unwrap_or(Vec2::new(1280.0, 800.0));
         let layout = self.mini_layout(&assets, monitor.x);
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-            layout.width,
-            layout.height,
-        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+            Vec2::new(layout.width, layout.height) / scale,
+        ));
         if place {
             let position = self.compact_position.unwrap_or_else(|| {
                 egui::pos2(
@@ -936,36 +957,60 @@ impl Diary {
                     (monitor.y - layout.height - 54.0).max(0.0),
                 )
             });
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                (position.to_vec2() / scale).to_pos2(),
+            ));
         }
     }
 
-    fn minimize(&mut self, ctx: &egui::Context) {
+    fn remember_window(&mut self, ctx: &egui::Context) {
+        let scale = ctx.zoom_factor();
         self.normal = ctx.input(|input| {
             let viewport = input.viewport();
-            Some((viewport.outer_rect?.min, viewport.inner_rect?.size()))
+            Some((
+                (viewport.outer_rect?.min.to_vec2() * scale).to_pos2(),
+                viewport.inner_rect?.size() * scale,
+            ))
         });
+    }
+
+    fn minimize(&mut self, ctx: &egui::Context) {
+        if !self.zoomed {
+            self.remember_window(ctx);
+        }
         self.zoom_before_compact = self.zoomed;
         self.compact = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(90.0, 60.0)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+            Vec2::new(90.0, 60.0) / ctx.zoom_factor(),
+        ));
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
             egui::WindowLevel::AlwaysOnTop,
         ));
         self.mini_geometry(ctx, true);
+        ctx.set_zoom_factor(1.0);
     }
 
     fn restore(&mut self, ctx: &egui::Context) {
-        self.compact_position = ctx.input(|input| input.viewport().outer_rect.map(|rect| rect.min));
+        let scale = ctx.zoom_factor();
+        self.compact_position = ctx.input(|input| {
+            input
+                .viewport()
+                .outer_rect
+                .map(|rect| (rect.min.to_vec2() * scale).to_pos2())
+        });
         self.compact = false;
-        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::from(
-            DASHBOARD_SIZE,
-        )));
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+            Vec2::from(DASHBOARD_SIZE) / scale,
+        ));
         if let Some((position, size)) = self.normal {
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(position));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                (position.to_vec2() / scale).to_pos2(),
+            ));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size / scale));
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.zoom_before_compact));
+        self.zoomed = self.zoom_before_compact;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.zoomed));
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.topmost {
             egui::WindowLevel::AlwaysOnTop
         } else {
@@ -974,6 +1019,9 @@ impl Diary {
     }
 
     fn zoom(&mut self, ctx: &egui::Context) {
+        if !self.zoomed {
+            self.remember_window(ctx);
+        }
         self.zoomed = !self.zoomed;
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.zoomed));
     }
@@ -993,7 +1041,7 @@ impl Diary {
             window.min,
             egui::pos2(
                 window.right() - 3.0 * WINDOW_BUTTON_WIDTH,
-                window.top() + 34.0,
+                window.top() + TITLE_HEIGHT,
             ),
         );
         ui.painter().text(
@@ -1023,7 +1071,7 @@ impl Diary {
                     window.right() - 3.0 * WINDOW_BUTTON_WIDTH + WINDOW_BUTTON_WIDTH * index as f32,
                     window.top(),
                 ),
-                Vec2::new(WINDOW_BUTTON_WIDTH, 34.0),
+                Vec2::new(WINDOW_BUTTON_WIDTH, TITLE_HEIGHT),
             );
             let control = ui.interact(
                 rect,
@@ -1050,7 +1098,7 @@ impl Diary {
         }
         let close = egui::Rect::from_min_max(
             egui::pos2(window.right() - WINDOW_BUTTON_WIDTH, window.top()),
-            egui::pos2(window.right(), window.top() + 34.0),
+            egui::pos2(window.right(), window.top() + TITLE_HEIGHT),
         );
         if close_control(ui, close) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1122,6 +1170,7 @@ impl Diary {
         let canvas = Board {
             origin: bounds.min,
             painter: ui.painter().clone(),
+            content_scale_x: 1.0,
         };
         canvas.panel(0.0, 0.0, bounds.width(), bounds.height());
         let mut selected = None;
@@ -1709,16 +1758,21 @@ impl Diary {
     fn dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let window = ui.max_rect();
         self.titlebar(ui, ctx, window);
+        let base_content = DASHBOARD_SIZE[0] - DASHBOARD_GUTTER;
+        let content_scale_x = ((window.width() - DASHBOARD_GUTTER) / base_content).clamp(1.0, 2.0);
+        let layout_width = DASHBOARD_GUTTER + base_content * content_scale_x;
         let origin = window.min
             + Vec2::new(
-                ((window.width() - DASHBOARD_SIZE[0]) / 2.0).max(0.0),
-                34.0 + ((window.height() - DASHBOARD_SIZE[1]) / 2.0).max(0.0),
+                ((window.width() - layout_width) / 2.0).max(0.0),
+                TITLE_HEIGHT,
             );
         let canvas = Board {
             painter: ui.painter().clone(),
             origin,
+            content_scale_x,
         };
-        canvas.panel(10.0, 10.0, 110.0, 550.0);
+        let sidebar_height = (window.bottom() - origin.y - 20.0).max(205.0);
+        canvas.panel(10.0, 10.0, 110.0, sidebar_height);
         canvas.text(22.0, 27.0, "虚拟日记", 17.0, INK);
         for (index, (tab, label)) in [
             (DashboardTab::Holdings, "持仓"),
@@ -1745,7 +1799,10 @@ impl Diary {
             }
         }
         if ui
-            .put(canvas.rect(18.0, 518.0, 94.0, ROW_HEIGHT), action("设置"))
+            .put(
+                canvas.rect(18.0, sidebar_height - ROW_HEIGHT, 94.0, ROW_HEIGHT),
+                action("设置"),
+            )
             .clicked()
             || ctx.input(|input| input.key_pressed(egui::Key::F2))
         {
@@ -1753,36 +1810,49 @@ impl Diary {
         }
         self.account_toolbar(ui, &canvas, ctx);
         let area = canvas.rect(
-            130.0,
-            47.0,
-            726.0,
-            (window.bottom() - origin.y - 53.0).max(0.0),
+            DASHBOARD_GUTTER,
+            DASHBOARD_BODY_TOP,
+            base_content,
+            (window.bottom() - origin.y - DASHBOARD_BODY_TOP - 6.0).max(0.0),
         );
+        let sections_y = 197.0;
+        let chart_start = sections_y + 268.0 - DASHBOARD_BODY_TOP;
+        let chart_height = (area.height() - chart_start - 10.0).max(291.0);
         ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("dashboard content")
                 .max_height(area.height())
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let (content, _) =
-                        ui.allocate_exact_size(Vec2::new(710.0, 745.0), egui::Sense::hover());
+                    let content_height = if self.dashboard_tab == DashboardTab::Chart {
+                        chart_start + chart_height + 10.0
+                    } else {
+                        DASHBOARD_BODY_HEIGHT
+                    };
+                    let (content, _) = ui.allocate_exact_size(
+                        Vec2::new(710.0 * content_scale_x, content_height),
+                        egui::Sense::hover(),
+                    );
                     let canvas = Board {
                         painter: ui.painter().clone(),
-                        origin: content.min - Vec2::new(130.0, 47.0),
+                        origin: content.min - Vec2::new(DASHBOARD_GUTTER, DASHBOARD_BODY_TOP),
+                        content_scale_x,
                     };
                     self.wyckoff_panel(ui, &canvas);
                     self.dashboard_sections(
                         ui,
                         &Board {
                             painter: canvas.painter.clone(),
-                            origin: canvas.pos(0.0, 197.0),
+                            origin: canvas.pos(0.0, sections_y),
+                            content_scale_x,
                         },
+                        chart_height,
                     );
                 });
         });
     }
 
-    fn dashboard_sections(&mut self, ui: &mut egui::Ui, canvas: &Board) {
+    fn dashboard_sections(&mut self, ui: &mut egui::Ui, canvas: &Board, chart_height: f32) {
         self.overview(ui, canvas);
         canvas.detail(134.0, 207.0, self.status.clone(), DIM);
         for (index, tab) in DashboardTab::ALL.into_iter().enumerate() {
@@ -1807,7 +1877,9 @@ impl Diary {
                 canvas.panel(132.0, 268.0, 708.0, 101.0);
                 self.rebuy_summary(ui, canvas);
             }
-            DashboardTab::Chart => self.chart_panel(ui, canvas.rect(132.0, 268.0, 708.0, 291.0)),
+            DashboardTab::Chart => {
+                self.chart_panel(ui, canvas.rect(132.0, 268.0, 708.0, chart_height))
+            }
         }
     }
 
@@ -1966,6 +2038,7 @@ impl Diary {
         let canvas = Board {
             painter: ui.painter().clone(),
             origin: ui.max_rect().min,
+            content_scale_x: 1.0,
         };
         let drag_width = (size.width - 94.0).max(1.0);
         let drag = if assets.is_empty() {
@@ -2710,6 +2783,17 @@ impl eframe::App for Diary {
         }
     }
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if self.compact {
+            ctx.set_zoom_factor(1.0);
+        } else {
+            let native_size = ctx.screen_rect().size() * ctx.zoom_factor();
+            ctx.set_zoom_factor(fit_zoom(native_size, self.chart_fullscreen));
+            if !self.chart_fullscreen {
+                if let Some(maximized) = ctx.input(|input| input.viewport().maximized) {
+                    self.zoomed = maximized;
+                }
+            }
+        }
         while let Ok(event) = self.rx.try_recv() {
             self.event(event);
         }
@@ -2761,6 +2845,29 @@ impl eframe::App for Diary {
 #[cfg(test)]
 mod popup_tests {
     use super::*;
+
+    #[test]
+    fn responsive_zoom_preserves_workspace_and_native_geometry() {
+        assert_eq!(fit_zoom(Vec2::from(DASHBOARD_SIZE), false), 1.0);
+        let wide = Vec2::new(1920.0, 1080.0);
+        let dashboard = fit_zoom(wide, false);
+        let chart = fit_zoom(wide, true);
+        assert!(chart > dashboard && dashboard > 1.0);
+        assert!(fit_zoom(Vec2::new(800.0, 1000.0), true) < 1.0);
+        assert!(wide.x / chart >= DASHBOARD_SIZE[0]);
+        assert_eq!(fit_zoom((wide / dashboard) * dashboard, false), dashboard);
+
+        let ctx = egui::Context::default();
+        let board = Board {
+            painter: ctx.layer_painter(egui::LayerId::background()),
+            origin: egui::Pos2::ZERO,
+            content_scale_x: 1.5,
+        };
+        assert_eq!(board.rect(10.0, 10.0, 110.0, 55.0).width(), 110.0);
+        let card = board.rect(132.0, 268.0, 232.0, 130.0);
+        assert_eq!(card.left_top(), board.pos(132.0, 268.0));
+        assert_eq!(card.width(), 348.0);
+    }
 
     #[test]
     fn popup_resizes_with_content_and_caps_long_bodies() {
