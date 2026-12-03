@@ -48,7 +48,41 @@ try {
         try {
             $result = Await-OcrOperation ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
             if (!$result.Lines.Count) { exit 6 }
-            [Console]::Write(($result.Lines | ForEach-Object { $_.Text }) -join "`n")
+            [Console]::WriteLine(($result.Lines | ForEach-Object { $_.Text }) -join "`n")
+            $lineNumber = 0
+            $words = foreach ($line in $result.Lines) {
+                foreach ($word in $line.Words) {
+                    $rect = $word.BoundingRect
+                    [pscustomobject]@{ Text = $word.Text; X = $rect.X; Right = $rect.X + $rect.Width;
+                        Y = $rect.Y + $rect.Height / 2; Height = $rect.Height; Line = $lineNumber }
+                }
+                $lineNumber++
+            }
+            $table = [System.Collections.Generic.List[string]]::new()
+            $row = [System.Collections.Generic.List[object]]::new()
+            function Format-OcrRow($items) {
+                $previous = $null
+                $pieces = foreach ($item in ($items | Sort-Object X)) {
+                    if ($null -ne $previous) {
+                        $margin = if ($item.Line -eq $previous.Line) { 1.5 } else { 0.38 }
+                        if ($item.X - $previous.Right -gt [Math]::Max($item.Height, $previous.Height) * $margin) { "`t" }
+                        else { ' ' }
+                    }
+                    $item.Text
+                    $previous = $item
+                }
+                $pieces -join ''
+            }
+            foreach ($word in ($words | Sort-Object Y)) {
+                if ($row.Count -and $word.Y - $row[0].Y -gt [Math]::Max($word.Height, $row[0].Height) * 0.50) {
+                    $table.Add((Format-OcrRow $row))
+                    $row.Clear()
+                }
+                $row.Add($word)
+            }
+            if ($row.Count) { $table.Add((Format-OcrRow $row)) }
+            [Console]::WriteLine('===OCR TABLE===')
+            [Console]::Write($table -join "`n")
         } finally { $bitmap.Dispose() }
     } finally { $stream.Dispose() }
 } catch {

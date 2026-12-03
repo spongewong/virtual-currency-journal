@@ -543,6 +543,9 @@ impl Draft {
                 data[asset]["accounts"][account][*field] = json!(amount);
             }
         }
+        for asset in model::assets(&data) {
+            model::ensure_inventory(&data[&asset]).map_err(|error| format!("{asset}：{error}"))?;
+        }
         self.rebuy.save(&mut data, rebuy_reference)?;
         Ok(data)
     }
@@ -1367,7 +1370,7 @@ impl Diary {
         {
             self.open_editor();
         }
-        for (x, label, details) in [(364.0, "追加买入", false), (456.0, "买入明细", true)] {
+        for (x, label, details) in [(364.0, "录入成交", false), (456.0, "成交明细", true)] {
             if ui
                 .put(canvas.rect(x, 12.0, 80.0, ROW_HEIGHT), action(label))
                 .clicked()
@@ -2524,10 +2527,10 @@ impl Diary {
             return;
         };
         let (id, title, dismiss, primary) = match draft.mode {
-            Mode::History => ("purchase history", "买入明细", "关闭", "追加买入"),
-            Mode::Add => ("purchase add", "追加买入", "取消", "保存"),
-            Mode::Edit(_) => ("purchase edit", "修改买入", "取消", "保存"),
-            Mode::Delete(_) => ("purchase delete", "删除买入记录", "取消", "确认删除"),
+            Mode::History => ("purchase history", "现货成交明细", "关闭", "录入成交"),
+            Mode::Add => ("purchase add", "录入现货成交", "取消", "保存"),
+            Mode::Edit(_) => ("purchase edit", "修改成交", "取消", "保存"),
+            Mode::Delete(_) => ("purchase delete", "删除成交记录", "取消", "确认删除"),
         };
         let mut requested = None;
         let action = Self::popup(&self.glass, ctx, id, title, dismiss, primary, |ui| {
@@ -2550,7 +2553,7 @@ impl Diary {
                     ));
                     return;
                 }
-                draft.error = "这笔买入记录不存在。".into();
+                draft.error = "这笔成交记录不存在。".into();
             } else if action == PopupAction::Primary {
                 let account = if draft.account == "*" {
                     self.view.clone()
@@ -2565,20 +2568,23 @@ impl Diary {
         } else if action == PopupAction::Primary {
             let mut next = self.config.clone();
             let result = match draft.mode {
-                Mode::Add => draft
+                Mode::Add => draft.apply_add(&mut next),
+                Mode::Edit(index) => draft
                     .entry()
-                    .and_then(|entry| model::add_purchase(&mut next, &draft.asset, entry)),
-                Mode::Edit(index) => draft.entry().and_then(|entry| {
-                    model::update_purchase(&mut next, &draft.asset, index, entry)
-                }),
-                Mode::Delete(index) => model::remove_purchase(&mut next, &draft.asset, index),
+                    .and_then(|entry| model::update_purchase(&mut next, &draft.asset, index, entry))
+                    .map(|()| (draft.asset.clone(), String::new()))
+                    .map_err(str::to_owned),
+                Mode::Delete(index) => model::remove_purchase(&mut next, &draft.asset, index)
+                    .map(|()| (draft.asset.clone(), String::new()))
+                    .map_err(str::to_owned),
                 Mode::History => unreachable!("history does not change records"),
             }
-            .map_err(str::to_owned)
-            .and_then(|()| model::save(&next));
+            .and_then(|output| model::save(&next).map(|()| output));
             match result {
-                Ok(()) => {
+                Ok((asset, notice)) => {
                     self.config = next;
+                    self.selection.lock().unwrap().assets = model::assets(&self.config);
+                    self.page = 0;
                     let account = match draft.history_account {
                         Some(account)
                             if account == "*" || matches!(draft.mode, Mode::Delete(_)) =>
@@ -2587,8 +2593,7 @@ impl Diary {
                         }
                         _ => draft.account,
                     };
-                    self.purchase =
-                        Some(purchase::Dialog::new(draft.asset, account, Mode::History));
+                    self.purchase = Some(purchase::Dialog::history(asset, account, notice));
                     return;
                 }
                 Err(error) => draft.error = error,
@@ -2652,7 +2657,7 @@ impl Diary {
                                     );
                                 });
                             ui.label(
-                                RichText::new("这里填写原始持仓，追加买入另行累计。")
+                                RichText::new("这里填写原始持仓，现货买入与卖出会自动合并计算。")
                                     .small()
                                     .color(DIM),
                             );

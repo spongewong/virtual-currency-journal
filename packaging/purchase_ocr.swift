@@ -14,16 +14,31 @@ func recognize(_ image: URL) throws -> [String] {
         request.recognitionLanguages = languages
     }
     try VNImageRequestHandler(url: image, options: [:]).perform([request])
-    return (request.results ?? [])
+    let observations = (request.results ?? [])
         .sorted { lhs, rhs in lhs.boundingBox.midY > rhs.boundingBox.midY }
-        .compactMap { $0.topCandidates(1).first?.string }
+    var rows: [[VNRecognizedTextObservation]] = []
+    for observation in observations {
+        if let first = rows.last?.first,
+           first.boundingBox.midY - observation.boundingBox.midY <=
+               max(first.boundingBox.height, observation.boundingBox.height) * 0.50 {
+            rows[rows.count - 1].append(observation)
+        } else {
+            rows.append([observation])
+        }
+    }
+    let table = rows.map { row in
+        row.sorted { $0.boundingBox.minX < $1.boundingBox.minX }
+            .compactMap { $0.topCandidates(1).first?.string }
+            .joined(separator: "\t")
+    }
+    return observations.compactMap { $0.topCandidates(1).first?.string } + ["===OCR TABLE==="] + table
 }
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 app.activate(ignoringOtherApps: true)
 let picker = NSOpenPanel()
-picker.title = "选择现货买入截图"
+picker.title = "选择现货成交截图"
 picker.allowedFileTypes = ["png", "jpg", "jpeg", "bmp", "tif", "tiff", "heic"]
 picker.canChooseDirectories = false
 picker.allowsMultipleSelection = false

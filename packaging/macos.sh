@@ -28,11 +28,11 @@ cat > "$app/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>虚拟日记</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleIconFile</key><string>app-icon.icns</string>
-  <key>CFBundleShortVersionString</key><string>2.9.0</string>
-  <key>CFBundleVersion</key><string>2.9.0</string>
+  <key>CFBundleShortVersionString</key><string>2.10.0</string>
+  <key>CFBundleVersion</key><string>2.10.0</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
 </dict></plist>
 PLIST
 codesign --force --sign - "$stage/虚拟日记.app"
-pkgbuild --root "$stage" --identifier local.btc.desktop.quote --version 2.9.0 \
+pkgbuild --root "$stage" --identifier local.btc.desktop.quote --version 2.10.0 \
     --install-location /Applications "dist/虚拟日记-macOS-安装包.pkg"
