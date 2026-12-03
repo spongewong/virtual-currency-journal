@@ -2527,7 +2527,8 @@ impl Diary {
             }
         });
         ui.add_space(6.0);
-        let fee = rebuy::default_fee(&draft.rebuy.exchange);
+        let sell_fee = rebuy::default_fee(&draft.rebuy.exchange, model::Side::Sell);
+        let buy_fee = rebuy::default_fee(&draft.rebuy.exchange, model::Side::Buy);
         let reference = self.rebuy_quote(&draft.rebuy.asset);
         let price_hint = reference
             .map(|(quote, _)| chart::price(quote.price))
@@ -2548,7 +2549,8 @@ impl Diary {
                 for &i in fields {
                     let hint = match i {
                         1 => price_hint.clone(),
-                        2 | 3 => fee.to_string(),
+                        2 => sell_fee.to_string(),
+                        3 => buy_fee.to_string(),
                         _ => rebuy::FIELDS[i].2.into(),
                     };
                     ui.add_sized(
@@ -2562,10 +2564,19 @@ impl Diary {
                 ui.end_row();
             });
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(format!("标准吃单估算：卖出和买回各 {fee:.2}%"));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "默认估算 · 卖出 {sell_fee:.2}% · 买回 {buy_fee:.2}%"
+            ));
             ui.checkbox(&mut draft.rebuy.custom_fees, "自定义费率");
         });
+        if draft.rebuy.exchange == "OKX" && !draft.rebuy.custom_fees {
+            ui.label(
+                RichText::new("OKX 买回费率参考现货买入样本，手续费从到账币中扣除。")
+                    .small()
+                    .color(DIM),
+            );
+        }
         if draft.rebuy.custom_fees {
             ui.checkbox(&mut draft.rebuy.fee_in_coin, "买回手续费从到账币中扣除");
         }

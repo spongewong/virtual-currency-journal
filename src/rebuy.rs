@@ -1,9 +1,10 @@
 use serde_json::{json, Value};
 
-pub fn default_fee(exchange: &str) -> f64 {
+pub fn default_fee(exchange: &str, side: crate::model::Side) -> f64 {
     // Gate's later fee guide quotes 0.20% for VIP 0. Use that estimate when account fees are unknown.
     match exchange {
         "Gate" => 0.20,
+        "OKX" if side == crate::model::Side::Buy => 0.08,
         _ => 0.10,
     }
 }
@@ -29,10 +30,16 @@ pub struct Draft {
 
 impl Draft {
     pub fn new(value: &Value) -> Self {
+        let custom_fees = value["custom_fees"]
+            .as_bool()
+            .unwrap_or(value["sell_fee"].is_number());
         Self {
             asset: value["asset"].as_str().unwrap_or_default().into(),
             exchange: value["exchange"].as_str().unwrap_or_default().into(),
             inputs: FIELDS.map(|(key, _, _)| {
+                if !custom_fees && matches!(key, "sell_fee" | "buy_fee") {
+                    return String::new();
+                }
                 value[key]
                     .as_f64()
                     .filter(|number| key != "target" || *number > 0.0)
@@ -40,9 +47,7 @@ impl Draft {
                     .unwrap_or_default()
             }),
             fee_in_coin: value["fee_in_coin"].as_bool().unwrap_or(true),
-            custom_fees: value["custom_fees"]
-                .as_bool()
-                .unwrap_or(value["sell_fee"].is_number()),
+            custom_fees,
             fixed_budget: value["fixed_budget"].as_bool().unwrap_or(false),
             buy_budget: value["buy_budget"]
                 .as_f64()
@@ -81,7 +86,14 @@ impl Draft {
             let input = input.trim();
             let parsed = match key {
                 "sell_fee" | "buy_fee" if !self.custom_fees || input.is_empty() => {
-                    Some(default_fee(exchange))
+                    Some(default_fee(
+                        exchange,
+                        if key == "buy_fee" {
+                            crate::model::Side::Buy
+                        } else {
+                            crate::model::Side::Sell
+                        },
+                    ))
                 }
                 "target" if input.is_empty() => Some(0.0),
                 "sell_price" if input.is_empty() => {
@@ -149,14 +161,18 @@ impl Estimate {
         let sell_price = value["sell_price"]
             .as_f64()
             .filter(|n| (1e-12..=1e15).contains(n))?;
-        let fee = |key: &str| {
-            value[key]
-                .as_f64()
+        let fee = |key: &str, side| {
+            let default = value["exchange"]
+                .as_str()
+                .filter(|_| value["custom_fees"].as_bool() == Some(false));
+            default
+                .map(|exchange| default_fee(exchange, side))
+                .or_else(|| value[key].as_f64())
                 .filter(|n| (0.0..100.0).contains(n))
                 .map(|n| n / 100.0)
         };
-        let buy_fee = fee("buy_fee")?;
-        let received = proceeds * (1.0 - fee("sell_fee")?);
+        let buy_fee = fee("buy_fee", crate::model::Side::Buy)?;
+        let received = proceeds * (1.0 - fee("sell_fee", crate::model::Side::Sell)?);
         let quantity = proceeds / sell_price;
         let cost_per_price = if value["fee_in_coin"].as_bool().unwrap_or(true) {
             quantity / (1.0 - buy_fee)
@@ -217,6 +233,18 @@ pub struct BudgetComparison {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn okx_saved_default_plans_use_observed_buy_fee_and_keep_manual_fees() {
+        let mut plan = json!({"exchange":"OKX","proceeds":1000,"sell_price":56000,
+            "sell_fee":0.10,"buy_fee":0.10,"custom_fees":false,"fee_in_coin":true,"target":0});
+        let estimate = Estimate::new(&plan).unwrap();
+        assert_eq!(estimate.received, 999.0);
+        assert!((estimate.break_even() - 56000.0 * 0.999 * 0.9992).abs() < 1e-8);
+        plan["custom_fees"] = json!(true);
+        let custom = Estimate::new(&plan).unwrap();
+        assert!((custom.break_even() - 56000.0 * 0.999 * 0.999).abs() < 1e-8);
+    }
 
     #[test]
     fn fixed_budget_counts_coin_and_cash_differences_after_fees() {

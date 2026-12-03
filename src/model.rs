@@ -151,6 +151,8 @@ pub struct Purchase {
     pub quantity: f64,
     pub price: f64,
     pub fee: f64,
+    pub fee_in_base: bool,
+    pub fee_estimated: bool,
     pub cost_override: Option<f64>,
 }
 
@@ -170,10 +172,20 @@ impl Purchase {
     }
 
     pub fn total(&self) -> f64 {
+        let quote_fee = if self.fee_in_base { 0.0 } else { self.fee };
         self.cost_override.unwrap_or_else(|| match self.side {
-            Side::Buy => self.amount() + self.fee,
-            Side::Sell => self.amount() - self.fee,
+            Side::Buy => self.amount() + quote_fee,
+            Side::Sell => self.amount() - quote_fee,
         })
+    }
+
+    pub fn position_delta(&self) -> f64 {
+        let traded = if self.side == Side::Buy {
+            self.quantity
+        } else {
+            -self.quantity
+        };
+        traded - if self.fee_in_base { self.fee } else { 0.0 }
     }
 }
 
@@ -206,6 +218,8 @@ fn decode_purchase(entry: &Value) -> Option<Purchase> {
         quantity: number(entry, "quantity")?,
         price: number(entry, "price")?,
         fee: number(entry, "fee")?,
+        fee_in_base: entry["fee_in_base"].as_bool().unwrap_or(false),
+        fee_estimated: entry["fee_estimated"].as_bool().unwrap_or(false),
         cost_override: number(entry, "cost_override").filter(|value| *value > 0.0),
     };
     (valid_account(&purchase) && valid_purchase_values(&purchase)).then_some(purchase)
@@ -220,6 +234,8 @@ fn valid_purchase_values(purchase: &Purchase) -> bool {
         && purchase.price > 0.0
         && purchase.fee.is_finite()
         && purchase.fee >= 0.0
+        && purchase.position_delta().is_finite()
+        && (purchase.side == Side::Sell || purchase.position_delta() > 0.0)
         && purchase.amount().is_finite()
         && purchase.total().is_finite()
         && purchase.total() >= 0.0
@@ -234,6 +250,8 @@ fn purchase_value(purchase: Purchase) -> Value {
         "quantity": purchase.quantity,
         "price": purchase.price,
         "fee": purchase.fee,
+        "fee_in_base": purchase.fee_in_base,
+        "fee_estimated": purchase.fee_estimated,
         "cost_override": purchase.cost_override,
     })
 }
@@ -347,15 +365,16 @@ fn inventory(mut snapshot: Value, mut entries: Vec<Purchase>) -> Result<Value, &
     };
     let mut realized = Some(0.0);
     for trade in entries {
+        let change = trade.position_delta();
         if trade.side == Side::Buy {
-            qty += trade.quantity;
+            qty += change;
             basis = basis.map(|cost| cost + trade.total());
         } else {
-            let tolerance = qty.max(trade.quantity) * 4.0 * f64::EPSILON;
-            if qty <= 0.0 || trade.quantity - qty > tolerance {
+            let tolerance = qty.max(-change) * 4.0 * f64::EPSILON;
+            if qty <= 0.0 || -change - qty > tolerance {
                 return Err("卖出时的账户持币数量不足，请核对原始持仓、账户或成交时间");
             }
-            let remaining = (qty - trade.quantity).max(0.0);
+            let remaining = (qty + change).max(0.0);
             let consumed = basis.map(|total| total * (1.0 - remaining / qty));
             realized = realized
                 .zip(consumed)
@@ -595,6 +614,8 @@ mod tests {
             stamp,
             price,
             fee,
+            fee_in_base: false,
+            fee_estimated: false,
             account: account.into(),
             quantity: 1.0,
             cost_override: None,
@@ -642,6 +663,8 @@ mod tests {
             quantity: 1.0,
             price: 60.0,
             fee: 0.0,
+            fee_in_base: false,
+            fee_estimated: false,
             cost_override: None,
         };
         let sell = Purchase {
@@ -651,6 +674,8 @@ mod tests {
             quantity: 0.5,
             price: 70.0,
             fee: 1.0,
+            fee_in_base: false,
+            fee_estimated: false,
             cost_override: None,
         };
         add_purchase(&mut config, "BTC", buy).unwrap();

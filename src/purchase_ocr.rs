@@ -10,6 +10,7 @@ pub struct Receipt {
     pub quantity: Option<String>,
     pub price: Option<String>,
     pub fee: Option<String>,
+    pub fee_in_base: bool,
     pub total: Option<String>,
     pub date: Option<String>,
     pub assumed_beijing: bool,
@@ -86,6 +87,14 @@ fn extract_image_text(text: &str) -> Result<Import, &'static str> {
             })
         };
     }
+    if let Some(result) = extract_order_detail(&table) {
+        return result.map(|receipt| Import {
+            receipts: vec![receipt],
+            skipped: 0,
+            is_list: true,
+            card_layout: true,
+        });
+    }
     match extract_table(&table) {
         Some(result) => result,
         None => extract(detail).map(|receipt| Import {
@@ -95,6 +104,49 @@ fn extract_image_text(text: &str) -> Result<Import, &'static str> {
             card_layout: false,
         }),
     }
+}
+
+fn extract_order_detail(text: &str) -> Option<Result<Receipt, &'static str>> {
+    let compact: String = text.split_whitespace().collect();
+    if !compact.contains("订单详情")
+        || !compact.contains("订单状态")
+        || !compact.contains("已成交量")
+    {
+        return None;
+    }
+    let (head, fills) = text
+        .lines()
+        .position(|line| line.split_whitespace().collect::<String>() == "成交明细")
+        .map_or_else(
+            || (text.lines().collect::<Vec<_>>(), Vec::new()),
+            |index| {
+                (
+                    text.lines().take(index).collect(),
+                    text.lines().skip(index + 1).collect(),
+                )
+            },
+        );
+    let mut order = head
+        .iter()
+        .map(|line| {
+            line.split_once('\t').map_or_else(
+                || (*line).to_owned(),
+                |(label, value)| format!("{label}: {value}"),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some((date, assumed)) = fills
+        .iter()
+        .filter_map(|line| read_date(line))
+        .max_by(|a, b| a.0.cmp(&b.0))
+    {
+        order.push_str(&format!(
+            "\n成交时间: {date}{}",
+            if assumed { "" } else { " 北京时间" }
+        ));
+    }
+    Some(extract_detail(&order, true))
 }
 
 #[cfg(windows)]
@@ -407,7 +459,9 @@ fn extract_cards(text: &str, today: NaiveDate) -> Option<Vec<Option<Receipt>>> {
             let fee_col = headers
                 .iter()
                 .position(|label| metric_label(label, FEE).is_some());
-            let fee = fee_col.and_then(|col| numeric(values[col], Some(&quote), false));
+            let parsed_fee = fee_col.and_then(|col| read_fee(values[col], &asset, &quote));
+            let fee_in_base = parsed_fee.as_ref().is_some_and(|(_, base)| *base);
+            let fee = parsed_fee.map(|(value, _)| value);
             let other_fee_currency =
                 fee_col.is_some_and(|col| !values[col].trim().is_empty() && fee.is_none());
             let total = headers
@@ -431,6 +485,7 @@ fn extract_cards(text: &str, today: NaiveDate) -> Option<Vec<Option<Receipt>>> {
                 quantity: Some(quantity),
                 price: Some(price),
                 fee,
+                fee_in_base,
                 total,
                 date: Some(date),
                 assumed_beijing,
@@ -605,8 +660,10 @@ fn extract_table(text: &str) -> Option<Result<Import, &'static str>> {
                 numeric(cell(quantity_index), Some(&asset), true).filter(|n| n != "0")?;
             let price = numeric(cell(price_index), Some(&quote), true).filter(|n| n != "0")?;
             let raw_fee = fee_index.map(cell).unwrap_or("");
-            let fee = numeric(raw_fee, Some(&quote), false);
-            let other_fee_currency = !raw_fee.is_empty() && fee.is_none();
+            let parsed_fee = read_fee(raw_fee, &asset, &quote);
+            let fee_in_base = parsed_fee.as_ref().is_some_and(|(_, base)| *base);
+            let fee = parsed_fee.map(|(value, _)| value);
+            let other_fee_currency = !raw_fee.trim().is_empty() && fee.is_none();
             let total = match side {
                 Side::Buy => buy_total,
                 Side::Sell => sell_total,
@@ -619,6 +676,7 @@ fn extract_table(text: &str) -> Option<Result<Import, &'static str>> {
                 quantity: Some(quantity),
                 price: Some(price),
                 fee,
+                fee_in_base,
                 total,
                 date: Some(date),
                 assumed_beijing,
@@ -644,6 +702,10 @@ fn extract_table(text: &str) -> Option<Result<Import, &'static str>> {
 }
 
 fn extract(text: &str) -> Result<Receipt, &'static str> {
+    extract_detail(text, false)
+}
+
+fn extract_detail(text: &str, confirm_spot: bool) -> Result<Receipt, &'static str> {
     let normalized = normalize(text);
     let lines: Vec<_> = normalized
         .lines()
@@ -662,7 +724,7 @@ fn extract(text: &str) -> Result<Receipt, &'static str> {
     let contains = |terms: &[&str]| terms.iter().any(|term| compact.contains(term));
     let spot = word("SPOT") || contains(&["现货", "現貨"]);
     let side = side(&normalized).ok_or("截图的现货买卖方向不明确。")?;
-    if !spot
+    if (!spot && !confirm_spot)
         || word("FUTURES")
         || word("PERPETUAL")
         || word("MARGIN")
@@ -695,7 +757,14 @@ fn extract(text: &str) -> Result<Receipt, &'static str> {
         || word("PENDING")
         || word("CANCELED")
         || word("CANCELLED")
-        || contains(&["部分成交", "未成交", "已撤销", "已撤單", "PARTIALLYFILLED"])
+        || contains(&[
+            "部分成交",
+            "未成交",
+            "未完全成交",
+            "已撤销",
+            "已撤單",
+            "PARTIALLYFILLED",
+        ])
     {
         return Err("请使用已成交的现货详情，保留成交状态和实际成交数据。");
     }
@@ -721,11 +790,17 @@ fn extract(text: &str) -> Result<Receipt, &'static str> {
     if quantity.is_none() && price.is_none() {
         return Err("没有读到实际成交数量或单价，请换一张清晰的成交详情截图。");
     }
-    let fee = unique(
-        labeled_values(&lines, FEE).filter_map(|value| numeric(value, Some(&quote), false)),
-    )?;
+    let parsed: Vec<_> = labeled_values(&lines, FEE)
+        .filter_map(|value| read_fee(value, &asset, &quote))
+        .collect();
+    let fee_in_base = parsed.first().is_some_and(|(_, base)| *base);
+    if parsed.iter().any(|(_, base)| *base != fee_in_base) {
+        return Err("识别到多种手续费币种，请核对订单详情。");
+    }
+    let fee = unique(parsed.into_iter().map(|(value, _)| value))?;
     let other_fee_currency = fee.is_none()
-        && labeled_values(&lines, FEE).any(|value| numeric(value, None, true).is_some());
+        && labeled_values(&lines, FEE)
+            .any(|value| value.chars().any(|character| character.is_ascii_digit()));
     let total_labels = if side == Side::Buy {
         BUY_TOTAL
     } else {
@@ -746,11 +821,22 @@ fn extract(text: &str) -> Result<Receipt, &'static str> {
         quantity,
         price,
         fee,
+        fee_in_base,
         total,
         assumed_beijing: dates.iter().any(|(_, assumed)| *assumed),
         date,
         other_fee_currency,
     })
+}
+
+fn read_fee(value: &str, asset: &str, quote: &str) -> Option<(String, bool)> {
+    let value = value
+        .trim()
+        .trim_start_matches(['-', '−', '–', '一', '—'])
+        .trim_start();
+    numeric(value, Some(quote), false)
+        .map(|amount| (amount, false))
+        .or_else(|| numeric(value, Some(asset), false).map(|amount| (amount, true)))
 }
 
 fn identify_account(text: &str) -> Option<&'static str> {
@@ -979,6 +1065,18 @@ fn unique(values: impl Iterator<Item = String>) -> Result<Option<String>, &'stat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_negative_base_fee_and_fill_time_from_mobile_order_detail() {
+        let sample = "订单详情\nBTC/USDT\t去交易\n买入\n订单状态\t@ 完全成交\n已成交量\t0.01724137 BTC\n成交均价\t58，000 USDT\n委托金额\t999.99 USDT\n手续费\t一 0．00001379 BTC\n委托时间\t11/20 09:54:41\n成交明细\n数量 (BTC)\t成交价 (USDT)\t手续费 (BTC)\n0.01724137\t58000\t−0.00001379\n2026/11/21 03:17:06";
+        let imported = extract_image_text(sample).unwrap();
+        let receipt = &imported.receipts[0];
+        assert!(imported.card_layout && receipt.fee_in_base && !receipt.other_fee_currency);
+        assert_eq!(receipt.fee.as_deref(), Some("0.00001379"));
+        assert_eq!(receipt.date.as_deref(), Some("2026-11-21 03:17:06"));
+        assert_eq!(receipt.total, None);
+        assert!(extract_image_text(&sample.replace("完全成交", "未完全成交")).is_err());
+    }
 
     #[test]
     fn reads_mobile_order_cards_with_partial_visibility_and_both_directions() {
