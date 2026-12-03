@@ -24,9 +24,7 @@ use std::{
 
 const NAME: &str = "虚拟日记";
 const PAGE: usize = 6;
-const DASHBOARD_SIZE: [f32; 2] = [784.0, 687.0];
-const SIGNAL_ROW: f32 = 84.0;
-const HOLDINGS_HEADING: f32 = 18.0;
+const DASHBOARD_SIZE: [f32; 2] = [850.0, 610.0];
 const BG: Color32 = Color32::from_rgb(40, 41, 45);
 const CARD: Color32 = Color32::from_rgb(34, 34, 34);
 const DIM: Color32 = Color32::from_rgb(181, 181, 181);
@@ -413,7 +411,27 @@ struct MiniLayout {
     height: f32,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum DashboardTab {
+    Holdings,
+    Rebuy,
+    Chart,
+}
+
+impl DashboardTab {
+    const ALL: [Self; 3] = [Self::Holdings, Self::Rebuy, Self::Chart];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Holdings => "多账户持仓",
+            Self::Rebuy => "卖出回买测算",
+            Self::Chart => "K 线与技术分析",
+        }
+    }
+}
+
 struct Diary {
+    dashboard_tab: DashboardTab,
     config: Value,
     config_error: Option<String>,
     notice: Option<String>,
@@ -529,6 +547,7 @@ impl Diary {
         }));
         let rx = market::start(selection.clone(), ctx.clone());
         Self {
+            dashboard_tab: DashboardTab::Holdings,
             config,
             config_error,
             notice: None,
@@ -1114,29 +1133,13 @@ impl Diary {
         );
     }
 
-    fn overview(&mut self, ui: &mut egui::Ui, canvas: &Board) {
-        canvas.panel(563.0, 10.0, 211.0, 228.0);
-        canvas.line(
-            &[
-                (585.0, 28.0),
-                (592.0, 35.0),
-                (585.0, 42.0),
-                (578.0, 35.0),
-                (585.0, 28.0),
-            ],
-            INK,
-            1.4,
-        );
-        canvas
-            .painter
-            .circle_filled(canvas.pos(585.0, 35.0), 1.2, INK);
-        canvas.text(600.0, 26.0, "市场概览", 16.0, INK);
+    fn account_toolbar(&mut self, ui: &mut egui::Ui, canvas: &Board, ctx: &egui::Context) {
         let mut view = self.view.clone();
         ui.scope_builder(
-            egui::UiBuilder::new().max_rect(canvas.rect(672.0, 24.0, 86.0, 23.0)),
+            egui::UiBuilder::new().max_rect(canvas.rect(132.0, 12.0, 100.0, 24.0)),
             |ui| {
                 egui::ComboBox::from_id_salt("accounts")
-                    .width(86.0)
+                    .width(100.0)
                     .selected_text(account_label(&view))
                     .show_ui(ui, |ui| {
                         for account in std::iter::once("").chain(ACCOUNTS) {
@@ -1152,34 +1155,44 @@ impl Diary {
         if view != self.view {
             self.choose(view);
         }
-        canvas.text(581.0, 52.0, "恐惧与贪婪指数", 12.0, DIM);
-        if let Some((score, caption, stamp)) = &self.fear {
-            let label = match caption.as_str() {
-                "Extreme Fear" => "极度恐慌",
-                "Fear" => "恐慌",
-                "Neutral" => "中性",
-                "Greed" => "贪婪",
-                "Extreme Greed" => "极度贪婪",
-                _ => "未知",
-            };
-            canvas.text(581.0, 72.0, format!("{score}/100  {label}"), 17.0, INK);
-            canvas.text(
-                581.0,
-                99.0,
-                format!("Alternative.me · {}", beijing(*stamp * 1000, "%m-%d")),
-                11.0,
-                DIM,
-            );
-        } else {
-            canvas.text(581.0, 72.0, "读取中…", 17.0, INK);
-            canvas.text(581.0, 99.0, "Alternative.me · 每日", 11.0, DIM);
+        if ui
+            .put(
+                canvas.rect(247.0, 12.0, 108.0, 24.0),
+                action("编辑 / 添加持仓"),
+            )
+            .clicked()
+        {
+            self.open_editor();
         }
-        canvas.line(
-            &[(581.0, 121.0), (756.0, 121.0)],
-            Color32::from_gray(81),
-            1.0,
-        );
-        canvas.text(581.0, 129.0, "全部币种总市值", 12.0, DIM);
+        if ui
+            .put(canvas.rect(650.0, 12.0, 104.0, 24.0), action("迷你行情条"))
+            .clicked()
+        {
+            self.minimize(ctx);
+        }
+        let pin = if self.topmost {
+            "取消置顶"
+        } else {
+            "置顶"
+        };
+        if ui
+            .put(canvas.rect(762.0, 12.0, 78.0, 24.0), action(pin))
+            .clicked()
+        {
+            self.topmost = !self.topmost;
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.topmost {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            }));
+        }
+    }
+
+    fn overview(&mut self, ui: &mut egui::Ui, canvas: &Board) {
+        for x in [132.0, 370.0, 608.0] {
+            canvas.panel(x, 129.0, 232.0, 72.0);
+        }
+        canvas.text(146.0, 138.0, "人民币估值 · 四账户合计", 12.0, DIM);
         if self.unlocked {
             let now = chrono::Utc::now().timestamp_millis();
             let mut prices: HashMap<_, _> = self
@@ -1200,10 +1213,10 @@ impl Diary {
                 Some(value) => format!("≈ ¥ {:.2} 万", value / 10_000.0),
                 None => "≈ ¥ — 万".into(),
             };
-            canvas.text(581.0, 151.0, amount, 19.0, INK);
+            canvas.text(146.0, 156.0, amount, 19.0, INK);
             canvas.text(
-                581.0,
-                181.0,
+                146.0,
+                183.0,
                 if missing > 0 && count == 0 {
                     if self.rate.is_none() && !prices.contains_key("USDT") {
                         "等待人民币折算汇率".into()
@@ -1221,13 +1234,44 @@ impl Diary {
                 DIM,
             );
         } else {
-            canvas.text(581.0, 151.0, "****", 19.0, INK);
-            canvas.text(581.0, 181.0, "输入密码后查看", 11.0, DIM);
+            canvas.text(146.0, 156.0, "****", 19.0, INK);
+            canvas.text(146.0, 183.0, "输入密码后查看", 11.0, DIM);
         }
-        canvas.text(581.0, 205.0, "四账户合计 · 人民币", 11.0, DIM);
+        let now = chrono::Utc::now().timestamp_millis();
+        let usdt = self
+            .quotes
+            .get("USDT")
+            .into_iter()
+            .chain(self.supplemental.get("USDT"))
+            .find(|quote| now - quote.stamp <= 60_000)
+            .map(|quote| quote.price)
+            .or(self.rate);
+        canvas.text(384.0, 138.0, "USDT/CNY", 12.0, DIM);
+        canvas.text(384.0, 156.0, price_text("USDT", usdt), 19.0, INK);
+        canvas.text(384.0, 183.0, "人民币参考折算", 11.0, DIM);
+
+        let (fear, date) = if let Some((score, caption, stamp)) = &self.fear {
+            let label = match caption.as_str() {
+                "Extreme Fear" => "极度恐慌",
+                "Fear" => "恐慌",
+                "Neutral" => "中性",
+                "Greed" => "贪婪",
+                "Extreme Greed" => "极度贪婪",
+                _ => "未知",
+            };
+            (
+                format!("{score}/100  {label}"),
+                format!("Alternative.me · {}", beijing(*stamp * 1000, "%m-%d")),
+            )
+        } else {
+            ("读取中…".into(), "Alternative.me · 每日".into())
+        };
+        canvas.text(622.0, 138.0, "恐慌贪婪指数", 12.0, DIM);
+        canvas.text(622.0, 156.0, fear, 19.0, INK);
+        canvas.text(622.0, 183.0, date, 11.0, DIM);
         let label = if self.unlocked { "隐藏" } else { "查看" };
         if ui
-            .put(canvas.rect(703.0, 200.0, 55.0, 22.0), action(label))
+            .put(canvas.rect(298.0, 154.0, 55.0, 22.0), action(label))
             .clicked()
         {
             if self.unlocked {
@@ -1396,116 +1440,117 @@ impl Diary {
             painter: ui.painter().clone(),
             origin,
         };
-        canvas.panel(10.0, 10.0, 48.0, 504.0 + SIGNAL_ROW + HOLDINGS_HEADING);
-        canvas
-            .painter
-            .circle_filled(canvas.pos(34.0, 35.0), 14.0, INK);
-        for (y, x) in [(29.0, 31.0), (35.0, 38.0), (41.0, 33.0)] {
-            canvas.line(&[(26.0, y), (42.0, y)], CARD, 1.2);
-            canvas.painter.circle_filled(canvas.pos(x, y), 2.2, CARD);
+        canvas.panel(10.0, 10.0, 110.0, 550.0);
+        canvas.text(22.0, 27.0, "虚拟日记", 17.0, INK);
+        for (index, (tab, label)) in [
+            (DashboardTab::Holdings, "持仓"),
+            (DashboardTab::Chart, "K 线行情"),
+            (DashboardTab::Rebuy, "回买测算"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let button = action(label).selected(self.dashboard_tab == tab);
+            if ui
+                .put(
+                    canvas.rect(18.0, 65.0 + index as f32 * 35.0, 94.0, 28.0),
+                    button,
+                )
+                .clicked()
+            {
+                self.dashboard_tab = tab;
+            }
         }
         if ui
-            .interact(
-                canvas.rect(20.0, 21.0, 28.0, 28.0),
-                ui.id().with("settings icon"),
-                egui::Sense::click(),
-            )
-            .on_hover_text("设置")
+            .put(canvas.rect(18.0, 518.0, 94.0, 28.0), action("设置"))
             .clicked()
+            || ctx.input(|input| input.key_pressed(egui::Key::F2))
         {
             self.open_editor();
         }
-        canvas.line(&[(20.0, 65.0), (48.0, 65.0)], Color32::from_gray(76), 1.0);
-        canvas.line(
-            &[
-                (29.0, 73.0),
-                (39.0, 73.0),
-                (37.0, 79.0),
-                (40.0, 83.0),
-                (28.0, 83.0),
-                (31.0, 79.0),
-                (29.0, 73.0),
-            ],
-            INK,
-            1.5,
-        );
-        canvas.line(&[(34.0, 83.0), (34.0, 89.0)], INK, 1.5);
-        let pin = if self.topmost { "置顶" } else { "未置顶" };
-        canvas.painter.text(
-            canvas.pos(34.0, 101.0),
-            egui::Align2::CENTER_CENTER,
-            pin,
-            egui::FontId::proportional(11.0),
-            INK,
-        );
-        if ui
-            .interact(
-                canvas.rect(17.0, 69.0, 34.0, 42.0),
-                ui.id().with("pin icon"),
-                egui::Sense::click(),
-            )
-            .clicked()
-        {
-            self.topmost = !self.topmost;
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.topmost {
-                egui::WindowLevel::AlwaysOnTop
-            } else {
-                egui::WindowLevel::Normal
-            }));
+        self.account_toolbar(ui, &canvas, ctx);
+        self.wyckoff_panel(&Board {
+            painter: canvas.painter.clone(),
+            origin: canvas.pos(66.0, 35.0),
+        });
+        self.overview(ui, &canvas);
+        canvas.detail(134.0, 207.0, self.status.clone(), DIM);
+        for (index, tab) in DashboardTab::ALL.into_iter().enumerate() {
+            let x = 132.0 + index as f32 * 238.0;
+            let selected = self.dashboard_tab == tab;
+            if ui
+                .put(
+                    canvas.rect(x, 228.0, 232.0, 28.0),
+                    action(tab.label()).selected(selected),
+                )
+                .clicked()
+            {
+                self.dashboard_tab = tab;
+            }
+            if self.dashboard_tab == tab {
+                canvas.line(&[(x, 257.0), (x + 232.0, 257.0)], DIM, 1.0);
+            }
         }
-        self.wyckoff_panel(&canvas);
-        let chart_row = Board {
-            painter: canvas.painter.clone(),
-            origin: canvas.pos(0.0, SIGNAL_ROW),
-        };
-        self.chart_panel(ui, chart_row.rect(66.0, 10.0, 489.0, 228.0));
-        self.overview(ui, &chart_row);
-        canvas.text(68.0, 244.0 + SIGNAL_ROW, "持仓", 13.0, DIM);
-        let canvas = Board {
-            painter: canvas.painter.clone(),
-            origin: canvas.pos(0.0, SIGNAL_ROW + HOLDINGS_HEADING),
-        };
+        match self.dashboard_tab {
+            DashboardTab::Holdings => self.holdings(ui, &canvas),
+            DashboardTab::Rebuy => {
+                canvas.panel(132.0, 268.0, 708.0, 101.0);
+                self.rebuy_summary(ui, &canvas);
+            }
+            DashboardTab::Chart => self.chart_panel(ui, canvas.rect(132.0, 268.0, 708.0, 291.0)),
+        }
+    }
+
+    fn holdings(&mut self, ui: &mut egui::Ui, canvas: &Board) {
         let (assets, pages) = self.page_assets();
         if assets.is_empty() {
-            canvas.text(79.0, 271.0, "当前账户暂无持仓", 20.0, INK);
+            canvas.text(145.0, 281.0, "当前账户暂无持仓", 20.0, INK);
             canvas.text(
-                79.0,
-                306.0,
+                145.0,
+                312.0,
                 "打开设置添加币种，或切换到其他账户。",
                 13.0,
-                INK,
+                DIM,
             );
         }
         for (index, asset) in assets.iter().enumerate() {
-            self.card(
-                &canvas,
-                asset,
-                66.0 + (index % 3) as f32 * 238.0,
-                246.0 + (index / 3) as f32 * 138.0,
+            let x = 132.0 + (index % 3) as f32 * 238.0;
+            let y = 268.0 + (index / 3) as f32 * 138.0;
+            self.card(canvas, asset, x, y);
+            if ui
+                .interact(
+                    canvas.rect(x, y, 232.0, 130.0),
+                    ui.id().with(("holding chart", asset)),
+                    egui::Sense::click(),
+                )
+                .on_hover_text("查看 K 线与威科夫走势")
+                .clicked()
+            {
+                self.chart_input.clone_from(asset);
+                self.select_chart_asset(asset);
+                self.dashboard_tab = DashboardTab::Chart;
+            }
+        }
+        if pages > 1 {
+            if ui
+                .put(canvas.rect(715.0, 543.0, 32.0, 23.0), action("◀"))
+                .clicked()
+            {
+                self.page = (self.page + pages - 1) % pages;
+            }
+            canvas.painter.text(
+                canvas.pos(776.0, 555.0),
+                egui::Align2::CENTER_CENTER,
+                format!("{} / {pages}", self.page + 1),
+                egui::FontId::proportional(13.0),
+                INK,
             );
-        }
-        self.rebuy_summary(ui, &canvas);
-        if ui
-            .put(canvas.rect(649.0, 520.0, 32.0, 23.0), action("◀"))
-            .clicked()
-        {
-            self.page = (self.page + pages - 1) % pages;
-        }
-        canvas.painter.text(
-            canvas.pos(710.0, 532.0),
-            egui::Align2::CENTER_CENTER,
-            format!("{} / {pages}", self.page + 1),
-            egui::FontId::proportional(13.0),
-            INK,
-        );
-        if ui
-            .put(canvas.rect(742.0, 520.0, 32.0, 23.0), action("▶"))
-            .clicked()
-        {
-            self.page = (self.page + 1) % pages;
-        }
-        if ctx.input(|input| input.key_pressed(egui::Key::F2)) {
-            self.open_editor();
+            if ui
+                .put(canvas.rect(808.0, 543.0, 32.0, 23.0), action("▶"))
+                .clicked()
+            {
+                self.page = (self.page + 1) % pages;
+            }
         }
     }
 
@@ -1540,8 +1585,8 @@ impl Diary {
                 String::new()
             };
             canvas.text(
-                68.0,
-                516.0,
+                146.0,
+                285.0,
                 format!(
                     "{asset} {kind}  ·  保本价 ≈ {} {unit}{target}",
                     chart::price(estimate.break_even())
@@ -1589,10 +1634,10 @@ impl Diary {
                     DIM,
                 )
             };
-            canvas.text(68.0, 534.0, line, 11.0, color);
+            canvas.text(146.0, 305.0, line, 11.0, color);
         }
         if ui
-            .put(canvas.rect(515.0, 520.0, 104.0, 23.0), action("回买测算"))
+            .put(canvas.rect(719.0, 285.0, 104.0, 23.0), action("回买测算"))
             .clicked()
         {
             self.open_editor();
