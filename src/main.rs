@@ -1876,6 +1876,7 @@ impl Diary {
                         pages,
                     );
                     if self.dashboard_tab == DashboardTab::Holdings {
+                        ui.advance_cursor_after_rect(content);
                         self.holding_details(ui);
                     }
                 });
