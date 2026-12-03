@@ -135,13 +135,27 @@ pub fn report(
 pub struct Synthesis {
     pub facts: Vec<String>,
     pub signals: [(&'static str, Option<Bias>); 7],
-    pub heat: Vec<VolumeBand>,
+    pub heat: Option<VolumeHeat>,
+}
+
+pub struct VolumeHeat {
+    pub bands: Vec<VolumeBand>,
+    pub exact_side: bool,
+    pub total: f64,
 }
 
 pub struct VolumeBand {
     pub low: f64,
     pub high: f64,
-    pub share: f64,
+    pub buy: f64,
+    pub sell: f64,
+    pub flat: f64,
+}
+
+impl VolumeBand {
+    pub fn volume(&self) -> f64 {
+        self.buy + self.sell + self.flat
+    }
 }
 
 pub fn synthesis(
@@ -238,7 +252,11 @@ pub fn synthesis(
         }
     });
     let heat = volume_bands(&bars[bars.len().saturating_sub(40)..]);
-    let peak = heat.iter().max_by(|a, b| a.share.total_cmp(&b.share));
+    let peak = heat.as_ref().and_then(|heat| {
+        heat.bands
+            .iter()
+            .max_by(|a, b| a.volume().total_cmp(&b.volume()))
+    });
     let heat_bias = peak.map(|band| {
         if last.close > band.high {
             Up
@@ -312,12 +330,39 @@ pub fn synthesis(
         ),
         format!("RSI(14) {rsi_value:.1} · {divergence_text}"),
     ];
-    if let Some(peak) = peak {
+    if let (Some(peak), Some(heat)) = (peak, &heat) {
         facts.push(format!(
             "成交密集区 {}–{}，约占 {:.0}% 成交量",
             chart::price(peak.low),
             chart::price(peak.high),
-            100.0 * peak.share
+            100.0 * peak.volume() / heat.total
+        ));
+        let totals = heat
+            .bands
+            .iter()
+            .fold((0.0, 0.0, 0.0), |(buy, sell, flat), band| {
+                (buy + band.buy, sell + band.sell, flat + band.flat)
+            });
+        facts.push(format!(
+            "{} · {} {:.1}% / {} {:.1}% / 平盘 {:.1}%",
+            if heat.exact_side {
+                "主动成交量"
+            } else {
+                "按 K 线涨跌归类"
+            },
+            if heat.exact_side {
+                "主动买入"
+            } else {
+                "上涨 K 线"
+            },
+            100.0 * totals.0 / heat.total,
+            if heat.exact_side {
+                "主动卖出"
+            } else {
+                "下跌 K 线"
+            },
+            100.0 * totals.1 / heat.total,
+            100.0 * totals.2 / heat.total,
         ));
     }
     Some(Synthesis {
@@ -327,16 +372,13 @@ pub fn synthesis(
     })
 }
 
-fn volume_bands(bars: &[Candle]) -> Vec<VolumeBand> {
+fn volume_bands(bars: &[Candle]) -> Option<VolumeHeat> {
     const BINS: usize = 8;
-    let Some(total) = bars
+    let total = bars
         .iter()
         .map(|bar| bar.volume)
         .sum::<Option<f64>>()
-        .filter(|v| *v > 0.0)
-    else {
-        return Vec::new();
-    };
+        .filter(|v| v.is_finite() && *v > 0.0)?;
     let min = bars.iter().map(|bar| bar.low).fold(f64::INFINITY, f64::min);
     let max = bars
         .iter()
@@ -344,23 +386,45 @@ fn volume_bands(bars: &[Candle]) -> Vec<VolumeBand> {
         .fold(f64::NEG_INFINITY, f64::max);
     let width = (max - min) / BINS as f64;
     if width <= 0.0 {
-        return Vec::new();
+        return None;
     }
-    let mut volume = [0.0; BINS];
+    // Keep the methodology consistent across every price band in one chart.
+    let exact_side = bars
+        .iter()
+        .all(|bar| bar.volume == Some(0.0) || bar.taker_buy_volume.is_some());
+    let mut volume = [[0.0; 3]; BINS];
     for bar in bars {
         let index = (((bar.close - min) / width) as usize).min(BINS - 1);
-        volume[index] += bar.volume.unwrap_or_default();
+        let total = bar.volume.unwrap_or_default();
+        if exact_side {
+            let buy = bar.taker_buy_volume.unwrap_or_default();
+            volume[index][0] += buy;
+            volume[index][1] += total - buy;
+        } else if bar.close > bar.open {
+            volume[index][0] += total;
+        } else if bar.close < bar.open {
+            volume[index][1] += total;
+        } else {
+            volume[index][2] += total;
+        }
     }
-    volume
+    let bands = volume
         .into_iter()
         .enumerate()
         .rev()
-        .map(|(i, volume)| VolumeBand {
+        .map(|(i, [buy, sell, flat])| VolumeBand {
             low: min + i as f64 * width,
             high: min + (i + 1) as f64 * width,
-            share: volume / total,
+            buy,
+            sell,
+            flat,
         })
-        .collect()
+        .collect();
+    Some(VolumeHeat {
+        bands,
+        exact_side,
+        total,
+    })
 }
 
 fn rsi(candles: &[Candle]) -> Option<f64> {
@@ -564,6 +628,7 @@ mod tests {
                 low: 99.0 + i as f64,
                 close: 101.0 + i as f64,
                 volume: Some(10.0),
+                taker_buy_volume: None,
             })
             .collect();
         let summary = synthesis(&bars, [None; 4], (Some(105.0), None)).unwrap();
@@ -571,11 +636,33 @@ mod tests {
             .facts
             .iter()
             .any(|line| line.contains("支撑 105.00")));
-        assert_eq!(summary.heat.len(), 8);
-        assert!((summary.heat.iter().map(|band| band.share).sum::<f64>() - 1.0).abs() < 1e-12);
+        let heat = summary.heat.unwrap();
+        assert_eq!(heat.bands.len(), 8);
+        assert!(!heat.exact_side);
+        assert_eq!(heat.bands.iter().map(|band| band.buy).sum::<f64>(), 300.0);
+        for bar in &mut bars {
+            bar.taker_buy_volume = Some(4.0);
+        }
+        let heat = synthesis(&bars, [None; 4], (None, None))
+            .unwrap()
+            .heat
+            .unwrap();
+        assert!(heat.exact_side);
+        assert_eq!(heat.bands.iter().map(|band| band.buy).sum::<f64>(), 120.0);
+        assert_eq!(heat.bands.iter().map(|band| band.sell).sum::<f64>(), 180.0);
+        bars[0].taker_buy_volume = None;
+        bars[0].open = bars[0].close;
+        bars[1].open = bars[1].high;
+        let heat = synthesis(&bars, [None; 4], (None, None))
+            .unwrap()
+            .heat
+            .unwrap();
+        assert!(!heat.exact_side);
+        assert_eq!(heat.bands.iter().map(|band| band.flat).sum::<f64>(), 10.0);
+        assert_eq!(heat.bands.iter().map(|band| band.sell).sum::<f64>(), 10.0);
         bars.last_mut().unwrap().volume = None;
         let summary = synthesis(&bars, [None; 4], (None, None)).unwrap();
-        assert!(summary.heat.is_empty());
+        assert!(summary.heat.is_none());
         assert_eq!(summary.signals[1].1, None);
         assert_eq!(summary.signals[2].1, None);
     }
@@ -599,6 +686,7 @@ mod tests {
             low: 9.0,
             close: 10.0,
             volume: None,
+            taker_buy_volume: None,
         };
         assert_eq!(rsi(&[bar; 15]), Some(50.0));
         assert!((atr(&[bar; 15]).unwrap() - 2.0).abs() < 1e-10);

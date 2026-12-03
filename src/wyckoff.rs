@@ -188,6 +188,7 @@ mod tests {
             low,
             close,
             volume: Some(volume),
+            taker_buy_volume: None,
         }
     }
 

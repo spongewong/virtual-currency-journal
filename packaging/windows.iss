@@ -8,7 +8,7 @@
 [Setup]
 AppId=BTCDesktopQuote
 AppName=虚拟日记
-AppVersion=2.8.0
+AppVersion=2.8.1
 DefaultDirName={localappdata}\Programs\Virtual Diary
 OutputDir={#ReleaseDirectory}
 OutputBaseFilename=虚拟日记-Windows-x64-安装包

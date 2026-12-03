@@ -382,6 +382,7 @@ mod tests {
                     low: close - 0.6,
                     close,
                     volume: None,
+                    taker_buy_volume: None,
                 }
             })
             .collect()

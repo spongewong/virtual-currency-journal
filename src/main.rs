@@ -25,13 +25,17 @@ use std::{
 
 const NAME: &str = "虚拟日记";
 const PAGE: usize = 6;
-const ROW_HEIGHT: f32 = 30.0;
+const ROW_HEIGHT: f32 = 32.0;
+const DIALOG_HEADER_HEIGHT: f32 = 38.0;
+const DIALOG_TITLE_SIZE: f32 = 16.0;
 const SECTION_GAP: f32 = 12.0;
 const DASHBOARD_SIZE: [f32; 2] = [856.0, 680.0];
 const BG: Color32 = Color32::from_rgb(40, 41, 45);
 const CARD: Color32 = Color32::from_rgb(34, 34, 34);
 const DIM: Color32 = Color32::from_rgb(181, 181, 181);
 const INK: Color32 = Color32::from_gray(247);
+const PANEL_BORDER: Color32 = Color32::from_rgb(73, 76, 83);
+const PRIMARY_FILL: Color32 = Color32::from_rgb(51, 72, 68);
 const BUTTON_TEXT: Color32 = Color32::from_gray(219);
 const WINDOW_BUTTON_WIDTH: f32 = 46.0;
 const GAIN: Color32 = Color32::from_rgb(100, 220, 155);
@@ -124,15 +128,19 @@ fn close_control(ui: &mut egui::Ui, rect: egui::Rect) -> bool {
 }
 
 fn popup_frame() -> Frame {
-    Frame::new().fill(BG).corner_radius(16).inner_margin(10)
+    Frame::new()
+        .fill(BG)
+        .corner_radius(10)
+        .inner_margin(16)
+        .stroke(Stroke::new(1.0_f32, PANEL_BORDER))
 }
 
 fn popup_header(ui: &mut egui::Ui, rect: egui::Rect, title: &str) -> bool {
     ui.painter().text(
-        rect.left_center() + Vec2::new(4.0, 0.0),
+        rect.left_center() + Vec2::ZERO,
         egui::Align2::LEFT_CENTER,
         title,
-        egui::FontId::proportional(13.0),
+        egui::FontId::proportional(DIALOG_TITLE_SIZE),
         INK,
     );
     close_control(
@@ -179,45 +187,82 @@ fn show_trend_summary(ui: &mut egui::Ui, summary: analysis::Synthesis) {
         });
     ui.add_space(SECTION_GAP);
     ui.strong("成交量热力图");
-    if summary.heat.is_empty() {
+    let Some(heat) = summary.heat else {
         ui.label("成交量历史不足或价格区间过窄。");
         return;
-    }
+    };
+    let (buy_label, sell_label, source) = if heat.exact_side {
+        (
+            "主动买入",
+            "主动卖出",
+            "按交易所主动成交量拆分，再按 K 线收盘价分区。",
+        )
+    } else {
+        (
+            "多方参考 · 上涨 K",
+            "空方参考 · 下跌 K",
+            "交易所未提供主动买卖拆分。按每根 K 线涨跌归类，开收相同归入平盘。",
+        )
+    };
     ui.label(
-        RichText::new("近期最多 40 根已收盘 K 线，成交量按各根收盘价分区归类。")
+        RichText::new(format!("最近最多 40 根已收盘 K 线。{source}"))
             .small()
             .color(DIM),
     );
-    let peak = summary
-        .heat
+    let peak = heat
+        .bands
         .iter()
-        .map(|band| band.share)
+        .map(|band| band.buy.max(band.sell))
         .fold(0.0_f64, f64::max);
     egui::Grid::new("volume heat by price")
-        .spacing([14.0, 6.0])
+        .striped(true)
+        .spacing([14.0, 9.0])
         .show(ui, |ui| {
-            for band in summary.heat {
+            ui.strong("收盘价区间");
+            ui.colored_label(GAIN, buy_label);
+            ui.colored_label(LOSS, sell_label);
+            if !heat.exact_side {
+                ui.label("平盘量");
+            }
+            ui.end_row();
+            for band in heat.bands {
                 ui.label(format!(
                     "{}–{}",
                     chart::price(band.low),
                     chart::price(band.high)
                 ));
-                let intensity = (band.share / peak) as f32;
-                let shade = Color32::from_rgb(
-                    (42.0 + 59.0 * intensity) as u8,
-                    (43.0 + 86.0 * intensity) as u8,
-                    (46.0 + 163.0 * intensity) as u8,
-                );
-                ui.add(
-                    egui::ProgressBar::new(intensity)
-                        .desired_width(150.0)
-                        .desired_height(14.0)
-                        .fill(shade),
-                );
-                ui.label(format!("{:.1}%", band.share * 100.0));
+                for (value, color) in [(band.buy, GAIN), (band.sell, LOSS)] {
+                    ui.horizontal(|ui| {
+                        let intensity = if peak > 0.0 {
+                            (value / peak) as f32
+                        } else {
+                            0.0
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(intensity)
+                                .desired_width(82.0)
+                                .desired_height(10.0)
+                                .fill(color),
+                        );
+                        ui.label(
+                            RichText::new(format!("{:.1}%", 100.0 * value / heat.total))
+                                .color(color),
+                        );
+                    })
+                    .response
+                    .on_hover_text(format!("币种成交量 {}", chart::price(value)));
+                }
+                if !heat.exact_side {
+                    ui.label(format!("{:.1}%", 100.0 * band.flat / heat.total));
+                }
                 ui.end_row();
             }
         });
+    ui.label(
+        RichText::new("百分比以整个窗口的成交量为基数。")
+            .small()
+            .color(DIM),
+    );
 }
 
 struct Board {
@@ -235,8 +280,13 @@ impl Board {
     }
 
     fn panel(&self, x: f32, y: f32, width: f32, height: f32) {
-        self.painter
-            .rect_filled(self.rect(x, y, width, height), 16, CARD);
+        self.painter.rect(
+            self.rect(x, y, width, height),
+            10,
+            CARD,
+            Stroke::new(1.0_f32, Color32::from_gray(55)),
+            egui::StrokeKind::Inside,
+        );
     }
 
     fn text(&self, x: f32, y: f32, text: impl ToString, size: f32, color: Color32) {
@@ -1241,8 +1291,9 @@ impl Diary {
     fn account_toolbar(&mut self, ui: &mut egui::Ui, canvas: &Board, ctx: &egui::Context) {
         let mut view = self.view.clone();
         ui.scope_builder(
-            egui::UiBuilder::new().max_rect(canvas.rect(132.0, 12.0, 100.0, 24.0)),
+            egui::UiBuilder::new().max_rect(canvas.rect(132.0, 12.0, 100.0, ROW_HEIGHT)),
             |ui| {
+                ui.spacing_mut().interact_size.y = ROW_HEIGHT;
                 egui::ComboBox::from_id_salt("accounts")
                     .width(100.0)
                     .selected_text(account_label(&view))
@@ -1680,7 +1731,12 @@ impl Diary {
             let button = action(label).selected(self.dashboard_tab == tab);
             if ui
                 .put(
-                    canvas.rect(18.0, 65.0 + index as f32 * 35.0, 94.0, 28.0),
+                    canvas.rect(
+                        18.0,
+                        64.0 + index as f32 * (ROW_HEIGHT + 8.0),
+                        94.0,
+                        ROW_HEIGHT,
+                    ),
                     button,
                 )
                 .clicked()
@@ -1689,7 +1745,7 @@ impl Diary {
             }
         }
         if ui
-            .put(canvas.rect(18.0, 518.0, 94.0, 28.0), action("设置"))
+            .put(canvas.rect(18.0, 518.0, 94.0, ROW_HEIGHT), action("设置"))
             .clicked()
             || ctx.input(|input| input.key_pressed(egui::Key::F2))
         {
@@ -1734,7 +1790,7 @@ impl Diary {
             let selected = self.dashboard_tab == tab;
             if ui
                 .put(
-                    canvas.rect(x, 228.0, 232.0, 28.0),
+                    canvas.rect(x, 228.0, 232.0, ROW_HEIGHT),
                     action(tab.label()).selected(selected),
                 )
                 .clicked()
@@ -1742,7 +1798,7 @@ impl Diary {
                 self.dashboard_tab = tab;
             }
             if self.dashboard_tab == tab {
-                canvas.line(&[(x, 257.0), (x + 232.0, 257.0)], DIM, 1.0);
+                canvas.line(&[(x, 260.0), (x + 232.0, 260.0)], DIM, 1.0);
             }
         }
         match self.dashboard_tab {
@@ -2030,14 +2086,17 @@ impl Diary {
         let viewport = ctx.screen_rect();
         let max_width = (viewport.width() - 44.0).clamp(1.0, 680.0);
         let response = egui::Modal::new(id)
-            .area(egui::Modal::default_area(id).default_width(max_width + 20.0))
+            .area(egui::Modal::default_area(id).default_width(max_width + 34.0))
             .frame(popup_frame())
             .backdrop_color(Color32::from_black_alpha(126))
             .show(ctx, |ui| {
                 ui.set_max_width(max_width);
-                ui.spacing_mut().item_spacing = Vec2::new(9.0, 8.0);
-                let chrome_height =
-                    34.0 + ROW_HEIGHT + SECTION_GAP + 4.0 * ui.spacing().item_spacing.y + 44.0;
+                ui.spacing_mut().item_spacing = Vec2::new(12.0, 10.0);
+                let chrome_height = DIALOG_HEADER_HEIGHT
+                    + ROW_HEIGHT
+                    + SECTION_GAP
+                    + 4.0 * ui.spacing().item_spacing.y
+                    + 52.0;
                 let max_body = (viewport.height() - chrome_height).max(1.0);
                 let width_of = |label: &str, font: egui::FontId| {
                     ui.fonts(|fonts| fonts.layout_no_wrap(label.into(), font, INK).size().x)
@@ -2046,13 +2105,17 @@ impl Diary {
                 let button_width = (width_of(primary, button_font.clone())
                     .max(width_of(dismiss, button_font))
                     + 20.0)
-                    .max(58.0);
+                    .max(74.0);
                 let gap = ui.spacing().item_spacing.x;
                 let chrome_width = (2.0 * button_width + gap).max(
-                    width_of(title, egui::FontId::proportional(13.0)) + WINDOW_BUTTON_WIDTH + 12.0,
+                    width_of(title, egui::FontId::proportional(DIALOG_TITLE_SIZE))
+                        + WINDOW_BUTTON_WIDTH
+                        + 12.0,
                 );
-                let (mut header, _) =
-                    ui.allocate_exact_size(Vec2::new(chrome_width, 34.0), egui::Sense::hover());
+                let (mut header, _) = ui.allocate_exact_size(
+                    Vec2::new(chrome_width, DIALOG_HEADER_HEIGHT),
+                    egui::Sense::hover(),
+                );
                 let enabled = egui::ScrollArea::vertical()
                     .max_height(max_body)
                     .min_scrolled_height(0.0)
@@ -2060,7 +2123,13 @@ impl Diary {
                     .inner;
                 let right = ui.min_rect().right();
                 header.max.x = right;
-                ui.add_space(SECTION_GAP);
+                ui.add_space(4.0);
+                let (_, divider) = ui.allocate_space(Vec2::new(header.width(), 1.0));
+                ui.painter().hline(
+                    divider.x_range(),
+                    divider.center().y,
+                    Stroke::new(1.0_f32, PANEL_BORDER),
+                );
                 let (footer, _) = ui.allocate_exact_size(
                     Vec2::new(header.width(), ROW_HEIGHT),
                     egui::Sense::hover(),
@@ -2072,10 +2141,15 @@ impl Diary {
                     )
                 };
                 let dismissed = ui
-                    .put(button_rect(right - button_width - gap), action(dismiss))
+                    .put(
+                        button_rect(right - button_width - gap),
+                        action(dismiss).stroke(Stroke::new(1.0_f32, PANEL_BORDER)),
+                    )
                     .clicked();
                 let applied = ui
-                    .add_enabled_ui(enabled, |ui| ui.put(button_rect(right), action(primary)))
+                    .add_enabled_ui(enabled, |ui| {
+                        ui.put(button_rect(right), action(primary).fill(PRIMARY_FILL))
+                    })
                     .inner
                     .clicked();
                 if popup_header(ui, header, title) || dismissed {
@@ -2423,7 +2497,7 @@ impl Diary {
         let Some(mut draft) = self.editor.take() else {
             return;
         };
-        let card = || Frame::new().fill(CARD).corner_radius(16).inner_margin(12);
+        let card = || Frame::new().fill(CARD).corner_radius(10).inner_margin(12);
         let action = Self::popup(
             &self.glass,
             ctx,

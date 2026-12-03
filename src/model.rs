@@ -134,6 +134,7 @@ pub struct Purchase {
     pub quantity: f64,
     pub price: f64,
     pub fee: f64,
+    pub cost_override: Option<f64>,
 }
 
 impl Purchase {
@@ -142,7 +143,8 @@ impl Purchase {
     }
 
     pub fn total(&self) -> f64 {
-        self.amount() + self.fee
+        self.cost_override
+            .unwrap_or_else(|| self.amount() + self.fee)
     }
 }
 
@@ -158,6 +160,7 @@ pub fn purchases(row: &Value) -> impl Iterator<Item = Purchase> + '_ {
                 quantity: number(entry, "quantity")?,
                 price: number(entry, "price")?,
                 fee: number(entry, "fee")?,
+                cost_override: number(entry, "cost_override").filter(|value| *value > 0.0),
             })
         })
         .filter(|entry| {
@@ -180,6 +183,7 @@ pub fn add_purchase(
     if !(purchase.quantity > 0.0
         && purchase.price > 0.0
         && purchase.fee >= 0.0
+        && purchase.amount().is_finite()
         && purchase.total().is_finite())
     {
         return Err("买入数值无效");
@@ -204,6 +208,7 @@ pub fn add_purchase(
             "quantity": purchase.quantity,
             "price": purchase.price,
             "fee": purchase.fee,
+            "cost_override": purchase.cost_override,
         }));
     Ok(())
 }
@@ -392,6 +397,7 @@ mod tests {
             fee,
             account: account.into(),
             quantity: 1.0,
+            cost_override: None,
         };
         add_purchase(&mut config, "BTC", trade("Gate", 1, 62000.0, 100.0)).unwrap();
         assert_eq!(quantity(&config["BTC"]), Some(2.0));
@@ -416,6 +422,15 @@ mod tests {
         assert_eq!(number(&position, "average"), None);
         let saved: Value = serde_json::from_str(&config.to_string()).unwrap();
         assert_eq!(quantity(&saved["BTC"]), Some(3.0));
+        let mut next = trade("Gate", 4, 61000.0, 40.0);
+        next.cost_override = Some(61200.0);
+        add_purchase(&mut config, "BTC", next).unwrap();
+        let rollup = shown_position(&config["BTC"], "");
+        assert_eq!(number(&rollup, "cost"), Some(241300.0));
+        assert_eq!(number(&rollup, "average"), Some(60325.0));
+        let last = purchases(&config["BTC"]).last().unwrap();
+        assert_eq!(last.amount(), 61000.0);
+        assert_eq!(last.total(), 61200.0);
     }
     #[test]
     fn accounts_and_legacy_balance_are_counted_once() {

@@ -402,6 +402,7 @@ mod tests {
             low: close,
             close,
             volume: None,
+            taker_buy_volume: None,
         }
     }
 
