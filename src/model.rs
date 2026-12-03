@@ -149,27 +149,72 @@ impl Purchase {
 }
 
 pub fn purchases(row: &Value) -> impl Iterator<Item = Purchase> + '_ {
+    purchase_rows(row).map(|(_, purchase)| purchase)
+}
+
+pub fn purchase_rows(row: &Value) -> impl Iterator<Item = (usize, Purchase)> + '_ {
     row["purchases"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|entry| {
-            Some(Purchase {
-                account: entry["account"].as_str()?.into(),
-                stamp: entry["stamp"].as_i64()?,
-                quantity: number(entry, "quantity")?,
-                price: number(entry, "price")?,
-                fee: number(entry, "fee")?,
-                cost_override: number(entry, "cost_override").filter(|value| *value > 0.0),
-            })
-        })
-        .filter(|entry| {
-            (entry.account.is_empty() || ACCOUNTS.contains(&entry.account.as_str()))
-                && entry.quantity > 0.0
-                && entry.price > 0.0
-                && entry.fee >= 0.0
-                && entry.total().is_finite()
-        })
+        .enumerate()
+        .filter_map(|(index, entry)| Some((index, decode_purchase(entry)?)))
+}
+
+pub fn purchase_at(row: &Value, index: usize) -> Option<Purchase> {
+    decode_purchase(row["purchases"].as_array()?.get(index)?)
+}
+
+fn decode_purchase(entry: &Value) -> Option<Purchase> {
+    let purchase = Purchase {
+        account: entry["account"].as_str()?.into(),
+        stamp: entry["stamp"].as_i64()?,
+        quantity: number(entry, "quantity")?,
+        price: number(entry, "price")?,
+        fee: number(entry, "fee")?,
+        cost_override: number(entry, "cost_override").filter(|value| *value > 0.0),
+    };
+    (valid_account(&purchase) && valid_purchase_values(&purchase)).then_some(purchase)
+}
+
+fn valid_account(purchase: &Purchase) -> bool {
+    purchase.account.is_empty() || ACCOUNTS.contains(&purchase.account.as_str())
+}
+
+fn valid_purchase_values(purchase: &Purchase) -> bool {
+    purchase.quantity > 0.0
+        && purchase.price > 0.0
+        && purchase.fee.is_finite()
+        && purchase.fee >= 0.0
+        && purchase.amount().is_finite()
+        && purchase.total().is_finite()
+        && purchase.cost_override.is_none_or(|value| value > 0.0)
+}
+
+fn purchase_value(purchase: Purchase) -> Value {
+    json!({
+        "account": purchase.account,
+        "stamp": purchase.stamp,
+        "quantity": purchase.quantity,
+        "price": purchase.price,
+        "fee": purchase.fee,
+        "cost_override": purchase.cost_override,
+    })
+}
+
+fn validate_purchase(row: &Value, purchase: &Purchase) -> Result<(), &'static str> {
+    if !valid_account(purchase) {
+        return Err("请选择实际买入账户");
+    }
+    if !valid_purchase_values(purchase) {
+        return Err("买入数值无效");
+    }
+    let current = tracked_position(row, &purchase.account);
+    if number(&current, "cost").is_some_and(|cost| cost > 0.0) && base_quantity(&current).is_none()
+    {
+        return Err("请先在持仓设置补齐原始数量或均价，以便累计买入");
+    }
+    Ok(())
 }
 
 pub fn add_purchase(
@@ -177,23 +222,7 @@ pub fn add_purchase(
     asset: &str,
     purchase: Purchase,
 ) -> Result<(), &'static str> {
-    if !purchase.account.is_empty() && !ACCOUNTS.contains(&purchase.account.as_str()) {
-        return Err("请选择实际买入账户");
-    }
-    if !(purchase.quantity > 0.0
-        && purchase.price > 0.0
-        && purchase.fee >= 0.0
-        && purchase.amount().is_finite()
-        && purchase.total().is_finite())
-    {
-        return Err("买入数值无效");
-    }
-    let row = &config[asset];
-    let current = tracked_position(row, &purchase.account);
-    if number(&current, "cost").is_some_and(|cost| cost > 0.0) && base_quantity(&current).is_none()
-    {
-        return Err("请先在持仓设置补齐原始数量或均价，以便累计买入");
-    }
+    validate_purchase(&config[asset], &purchase)?;
     let row = config
         .get_mut(asset)
         .and_then(Value::as_object_mut)
@@ -202,17 +231,49 @@ pub fn add_purchase(
     purchases
         .as_array_mut()
         .ok_or("买入记录格式异常")?
-        .push(json!({
-            "account": purchase.account,
-            "stamp": purchase.stamp,
-            "quantity": purchase.quantity,
-            "price": purchase.price,
-            "fee": purchase.fee,
-            "cost_override": purchase.cost_override,
-        }));
+        .push(purchase_value(purchase));
     Ok(())
 }
 
+fn purchase_list_mut<'a>(
+    config: &'a mut Value,
+    asset: &str,
+    index: usize,
+) -> Result<&'a mut Vec<Value>, &'static str> {
+    let entries = config
+        .get_mut(asset)
+        .and_then(|row| row.get_mut("purchases"))
+        .and_then(Value::as_array_mut)
+        .ok_or("这笔买入记录不存在")?;
+    if entries.get(index).and_then(decode_purchase).is_none() {
+        return Err("这笔买入记录不存在");
+    }
+    Ok(entries)
+}
+
+pub fn update_purchase(
+    config: &mut Value,
+    asset: &str,
+    index: usize,
+    purchase: Purchase,
+) -> Result<(), &'static str> {
+    validate_purchase(&config[asset], &purchase)?;
+    let fields = purchase_value(purchase);
+    let entry = &mut purchase_list_mut(config, asset, index)?[index];
+    if let (Some(record), Some(changes)) = (entry.as_object_mut(), fields.as_object()) {
+        record.extend(
+            changes
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
+    Ok(())
+}
+
+pub fn remove_purchase(config: &mut Value, asset: &str, index: usize) -> Result<(), &'static str> {
+    purchase_list_mut(config, asset, index)?.remove(index);
+    Ok(())
+}
 fn position_with_purchases(mut snapshot: Value, entries: impl Iterator<Item = Purchase>) -> Value {
     let (count, added_qty, added_cost) = entries.fold((0, 0.0, 0.0), |(n, q, c), trade| {
         (n + 1, q + trade.quantity, c + trade.total())
@@ -388,6 +449,54 @@ pub fn portfolio(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn edits_and_deletes_only_the_selected_purchase() {
+        let mut config = json!({
+            "BTC": {
+                "quantity": 1, "average": 58000,
+                "purchases": [
+                    {"account":"Gate","stamp":200,"quantity":1,"price":62000,"fee":0},
+                    {"import_note":"keep"},
+                    {"account":"OKX","stamp":100,"quantity":1,"price":60000,"fee":0,"note":"keep"},
+                ],
+            },
+        });
+        let rows: Vec<_> = purchase_rows(&config["BTC"])
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(rows, [0, 2]);
+        let mut trade = purchase_at(&config["BTC"], 2).unwrap();
+        trade.price = 64000.0;
+        trade.quantity = 2.0;
+        trade.cost_override = Some(130000.0);
+        update_purchase(&mut config, "BTC", 2, trade).unwrap();
+        assert_eq!(config["BTC"]["purchases"][2]["note"], "keep");
+        assert_eq!(quantity(&config["BTC"]), Some(4.0));
+        assert_eq!(
+            number(&shown_position(&config["BTC"], "OKX"), "average"),
+            Some(65000.0)
+        );
+        assert_eq!(
+            number(&shown_position(&config["BTC"], ""), "cost"),
+            Some(250000.0)
+        );
+        let before = config.clone();
+        assert!(remove_purchase(&mut config, "BTC", 1).is_err());
+        assert_eq!(config, before);
+        remove_purchase(&mut config, "BTC", 0).unwrap();
+        assert_eq!(quantity(&config["BTC"]), Some(3.0));
+        assert_eq!(
+            number(&shown_position(&config["BTC"], ""), "cost"),
+            Some(188000.0)
+        );
+        assert_eq!(config["BTC"]["purchases"][0]["import_note"], "keep");
+        remove_purchase(&mut config, "BTC", 1).unwrap();
+        assert_eq!(quantity(&config["BTC"]), Some(1.0));
+        assert_eq!(
+            number(&shown_position(&config["BTC"], ""), "average"),
+            Some(58000.0)
+        );
+    }
     #[test]
     fn purchases_add_to_existing_positions_once_without_faking_history() {
         let mut config = json!({"BTC":{"quantity":1,"average":58000},"ETH":{"accounts":{"Gate":{"quantity":2}}}});

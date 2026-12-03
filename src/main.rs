@@ -2509,52 +2509,85 @@ impl Diary {
         } else {
             self.view.clone()
         };
-        self.purchase = Some(purchase::Dialog::new(asset, account, details));
+        let mode = if details {
+            purchase::Mode::History
+        } else {
+            purchase::Mode::Add
+        };
+        self.purchase = Some(purchase::Dialog::new(asset, account, mode));
     }
 
     fn purchase_dialog(&mut self, ctx: &egui::Context) {
+        use purchase::Mode;
         let Some(mut draft) = self.purchase.take() else {
             return;
         };
-        let (title, dismiss, primary) = if draft.details {
-            ("买入明细", "关闭", "追加买入")
-        } else {
-            ("追加买入", "取消", "保存")
+        let (id, title, dismiss, primary) = match draft.mode {
+            Mode::History => ("purchase history", "买入明细", "关闭", "追加买入"),
+            Mode::Add => ("purchase add", "追加买入", "取消", "保存"),
+            Mode::Edit(_) => ("purchase edit", "修改买入", "取消", "保存"),
+            Mode::Delete(_) => ("purchase delete", "删除买入记录", "取消", "确认删除"),
         };
-        let action = Self::popup(
-            &self.glass,
-            ctx,
-            "purchase modal",
-            title,
-            dismiss,
-            primary,
-            |ui| draft.show(ui, &self.config),
-        );
+        let mut requested = None;
+        let action = Self::popup(&self.glass, ctx, id, title, dismiss, primary, |ui| {
+            draft.show(ui, &self.config, &mut requested)
+        });
         if action == PopupAction::Dismiss {
+            self.purchase = draft
+                .history_account
+                .map(|account| purchase::Dialog::new(draft.asset, account, Mode::History));
             return;
         }
-        if action == PopupAction::Primary {
-            if draft.details {
+        if draft.mode == Mode::History {
+            if let Some(mode @ (Mode::Edit(index) | Mode::Delete(index))) = requested {
+                if let Some(trade) = model::purchase_at(&self.config[&draft.asset], index) {
+                    self.purchase = Some(purchase::Dialog::from_record(
+                        draft.asset,
+                        draft.account,
+                        mode,
+                        trade,
+                    ));
+                    return;
+                }
+                draft.error = "这笔买入记录不存在。".into();
+            } else if action == PopupAction::Primary {
                 let account = if draft.account == "*" {
                     self.view.clone()
                 } else {
-                    draft.account
+                    draft.account.clone()
                 };
-                self.purchase = Some(purchase::Dialog::new(draft.asset, account, false));
+                let mut entry = purchase::Dialog::new(draft.asset, account, Mode::Add);
+                entry.history_account = Some(draft.account);
+                self.purchase = Some(entry);
                 return;
             }
+        } else if action == PopupAction::Primary {
             let mut next = self.config.clone();
-            let result = draft
-                .entry()
-                .map_err(str::to_owned)
-                .and_then(|entry| {
-                    model::add_purchase(&mut next, &draft.asset, entry).map_err(str::to_owned)
-                })
-                .and_then(|()| model::save(&next));
+            let result = match draft.mode {
+                Mode::Add => draft
+                    .entry()
+                    .and_then(|entry| model::add_purchase(&mut next, &draft.asset, entry)),
+                Mode::Edit(index) => draft.entry().and_then(|entry| {
+                    model::update_purchase(&mut next, &draft.asset, index, entry)
+                }),
+                Mode::Delete(index) => model::remove_purchase(&mut next, &draft.asset, index),
+                Mode::History => unreachable!("history does not change records"),
+            }
+            .map_err(str::to_owned)
+            .and_then(|()| model::save(&next));
             match result {
                 Ok(()) => {
                     self.config = next;
-                    self.purchase = Some(purchase::Dialog::new(draft.asset, draft.account, true));
+                    let account = match draft.history_account {
+                        Some(account)
+                            if account == "*" || matches!(draft.mode, Mode::Delete(_)) =>
+                        {
+                            account
+                        }
+                        _ => draft.account,
+                    };
+                    self.purchase =
+                        Some(purchase::Dialog::new(draft.asset, account, Mode::History));
                     return;
                 }
                 Err(error) => draft.error = error,

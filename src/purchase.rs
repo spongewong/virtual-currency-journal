@@ -1,14 +1,26 @@
-use crate::{account_label, beijing, chart, currency, model, ALERT, DIM, ROW_HEIGHT, SECTION_GAP};
+use crate::{
+    account_label, action, beijing, chart, currency, model, ALERT, DIM, ROW_HEIGHT, SECTION_GAP,
+};
 use chrono::{NaiveDateTime, Utc};
 use eframe::egui::{self, RichText};
 use serde_json::Value;
 
 const FIELD_WIDTH: f32 = 224.0;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Add,
+    History,
+    Edit(usize),
+    Delete(usize),
+}
+
 pub struct Dialog {
     pub asset: String,
     pub account: String,
-    pub details: bool,
+    pub mode: Mode,
+    pub history_account: Option<String>,
+    original_stamp: Option<i64>,
     date: String,
     quantity: String,
     price: String,
@@ -19,11 +31,13 @@ pub struct Dialog {
 }
 
 impl Dialog {
-    pub fn new(asset: String, account: String, details: bool) -> Self {
+    pub fn new(asset: String, account: String, mode: Mode) -> Self {
         Self {
             asset,
             account,
-            details,
+            mode,
+            history_account: None,
+            original_stamp: None,
             date: beijing(Utc::now().timestamp_millis(), "%Y-%m-%d %H:%M"),
             quantity: String::new(),
             price: String::new(),
@@ -34,10 +48,33 @@ impl Dialog {
         }
     }
 
+    pub fn from_record(
+        asset: String,
+        history_account: String,
+        mode: Mode,
+        trade: model::Purchase,
+    ) -> Self {
+        let mut dialog = Self::new(asset, trade.account, mode);
+        dialog.history_account = Some(history_account);
+        dialog.original_stamp = Some(trade.stamp);
+        dialog.date = beijing(trade.stamp, "%Y-%m-%d %H:%M");
+        dialog.quantity = trade.quantity.to_string();
+        dialog.price = trade.price.to_string();
+        dialog.fee = trade.fee.to_string();
+        dialog.cost = trade
+            .cost_override
+            .map(|cost| cost.to_string())
+            .unwrap_or_default();
+        dialog
+    }
+
     pub fn entry(&self) -> Result<model::Purchase, &'static str> {
         let date = NaiveDateTime::parse_from_str(self.date.trim(), "%Y-%m-%d %H:%M")
             .map_err(|_| "日期格式为 YYYY-MM-DD HH:MM（北京时间）")?;
-        let stamp = date.and_utc().timestamp_millis() - 28_800_000;
+        let stamp = self
+            .original_stamp
+            .filter(|stamp| beijing(*stamp, "%Y-%m-%d %H:%M") == self.date.trim())
+            .unwrap_or_else(|| date.and_utc().timestamp_millis() - 28_800_000);
         let quantity = amount(&self.quantity)
             .filter(|v| *v > 0.0)
             .ok_or("请输入有效的买入数量")?;
@@ -75,7 +112,43 @@ impl Dialog {
         Ok(entry)
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, config: &Value) -> bool {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        config: &Value,
+        requested: &mut Option<Mode>,
+    ) -> bool {
+        if let Mode::Delete(index) = self.mode {
+            let Some(trade) = model::purchase_at(&config[&self.asset], index) else {
+                ui.label("这笔买入记录不存在。");
+                return false;
+            };
+            ui.label(format!(
+                "{}  ·  {}",
+                self.asset,
+                ledger_account(&trade.account)
+            ));
+            ui.label(format!(
+                "{} · 北京时间",
+                beijing(trade.stamp, "%Y-%m-%d %H:%M")
+            ));
+            ui.label(format!(
+                "数量 {}  ·  成交单价 {} {}",
+                trade.quantity,
+                trade.price,
+                currency(&self.asset)
+            ));
+            ui.label(format!(
+                "计入成本 {} {}",
+                display_amount(trade.total()),
+                currency(&self.asset)
+            ));
+            ui.label(RichText::new("删除后将按剩余记录重算持仓。").color(DIM));
+            if !self.error.is_empty() {
+                ui.colored_label(ALERT, &self.error);
+            }
+            return true;
+        }
         let assets = model::assets(config);
         if assets.is_empty() {
             ui.label("请先在持仓设置添加币种。");
@@ -87,23 +160,24 @@ impl Dialog {
                 ui.label("币种");
                 ui.label("账户");
                 ui.end_row();
-                egui::ComboBox::from_id_salt("purchase asset")
-                    .width(FIELD_WIDTH)
-                    .selected_text(&self.asset)
-                    .show_ui(ui, |ui| {
-                        for asset in assets {
-                            ui.selectable_value(
-                                &mut self.asset,
-                                asset.clone(),
-                                format!("{asset}/{}", currency(&asset)),
-                            );
-                        }
-                    });
+                if matches!(self.mode, Mode::Edit(_)) {
+                    ui.label(format!("{}/{}", self.asset, currency(&self.asset)));
+                } else {
+                    egui::ComboBox::from_id_salt("purchase asset")
+                        .width(FIELD_WIDTH)
+                        .selected_text(&self.asset)
+                        .show_ui(ui, |ui| {
+                            for asset in assets {
+                                let label = format!("{asset}/{}", currency(&asset));
+                                ui.selectable_value(&mut self.asset, asset, label);
+                            }
+                        });
+                }
                 egui::ComboBox::from_id_salt("purchase account")
                     .width(FIELD_WIDTH)
                     .selected_text(ledger_account(&self.account))
                     .show_ui(ui, |ui| {
-                        if self.details {
+                        if self.mode == Mode::History {
                             ui.selectable_value(&mut self.account, "*".into(), "全部账户");
                         }
                         ui.selectable_value(&mut self.account, String::new(), "未分账户");
@@ -138,8 +212,8 @@ impl Dialog {
             .color(DIM),
         );
         ui.add_space(SECTION_GAP);
-        if self.details {
-            self.show_entries(ui, row, unit);
+        if self.mode == Mode::History {
+            *requested = self.show_entries(ui, row, unit);
         } else {
             egui::Grid::new("purchase fields")
                 .spacing([16.0, 12.0])
@@ -204,11 +278,12 @@ impl Dialog {
         true
     }
 
-    fn show_entries(&self, ui: &mut egui::Ui, row: &Value, unit: &str) {
-        let mut trades: Vec<_> = model::purchases(row)
-            .filter(|trade| self.account == "*" || trade.account == self.account)
+    fn show_entries(&self, ui: &mut egui::Ui, row: &Value, unit: &str) -> Option<Mode> {
+        let mut requested = None;
+        let mut trades: Vec<_> = model::purchase_rows(row)
+            .filter(|(_, trade)| self.account == "*" || trade.account == self.account)
             .collect();
-        trades.sort_by_key(|trade| std::cmp::Reverse(trade.stamp));
+        trades.sort_by_key(|(index, trade)| std::cmp::Reverse((trade.stamp, *index)));
         ui.label(
             RichText::new(format!(
                 "{} 笔追加买入 · 北京时间 · 金额单位 {unit}",
@@ -230,11 +305,12 @@ impl Dialog {
                             "成交金额",
                             "手续费",
                             "计入成本",
+                            "操作",
                         ] {
                             ui.strong(heading);
                         }
                         ui.end_row();
-                        for trade in trades {
+                        for (index, trade) in trades {
                             ui.label(beijing(trade.stamp, "%Y-%m-%d %H:%M"));
                             ui.label(ledger_account(&trade.account));
                             for value in [trade.quantity, trade.price] {
@@ -250,12 +326,23 @@ impl Dialog {
                                     "成交金额加手续费"
                                 },
                             );
+                            ui.push_id(index, |ui| {
+                                ui.horizontal(|ui| {
+                                    if ui.add(action("修改").small()).clicked() {
+                                        requested = Some(Mode::Edit(index));
+                                    }
+                                    if ui.add(action("删除").small()).clicked() {
+                                        requested = Some(Mode::Delete(index));
+                                    }
+                                });
+                            });
                             ui.end_row();
                         }
                     });
             });
         }
         ui.label(RichText::new("原始持仓参与汇总。明细从录入的追加买入开始。").color(DIM));
+        requested
     }
 }
 
@@ -303,8 +390,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn edits_prefill_original_values_without_rounding() {
+        let trade = model::Purchase {
+            account: "Gate".into(),
+            stamp: 1_700_000_001_000,
+            quantity: 0.123456789,
+            price: 58000.123456,
+            fee: 0.25,
+            cost_override: Some(7200.12),
+        };
+        let mut draft = Dialog::from_record("BTC".into(), "*".into(), Mode::Edit(2), trade.clone());
+        assert_eq!(draft.history_account.as_deref(), Some("*"));
+        let parsed = draft.entry().unwrap();
+        assert_eq!(parsed.stamp, trade.stamp);
+        assert_eq!(parsed.quantity, trade.quantity);
+        assert_eq!(parsed.price, trade.price);
+        assert_eq!(parsed.cost_override, trade.cost_override);
+        draft.date = "2026-12-03 05:14".into();
+        draft.cost.clear();
+        assert_ne!(draft.entry().unwrap().stamp, trade.stamp);
+        assert_eq!(draft.entry().unwrap().cost_override, None);
+    }
+
+    #[test]
     fn accepts_total_or_per_coin_cost_without_adding_fee_twice() {
-        let mut dialog = Dialog::new("BTC".into(), "Gate".into(), false);
+        let mut dialog = Dialog::new("BTC".into(), "Gate".into(), Mode::Add);
         dialog.quantity = "2".into();
         dialog.price = "60,000".into();
         dialog.fee = "100".into();
