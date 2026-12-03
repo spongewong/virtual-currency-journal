@@ -39,6 +39,13 @@ pub enum Event {
     Supplement(Quotes),
     Rate(Option<f64>),
     Fear(Option<(u8, String, i64)>),
+    Wyckoff {
+        asset: String,
+        requested: String,
+        index: usize,
+        source: String,
+        reading: crate::wyckoff::Reading,
+    },
     Chart {
         revision: u64,
         requested: String,
@@ -588,31 +595,45 @@ fn fetch_candles(
     period: Period,
     full_history: bool,
 ) -> Vec<Candle> {
-    let Some(interval) = period.interval(market) else {
-        return Vec::new();
-    };
     let limit = if full_history {
         HISTORY_LIMIT
     } else {
         RECENT_LIMIT
     };
     let extended = full_history && period == Period::FourDays;
+    candle_window(
+        agent,
+        market,
+        asset,
+        period,
+        limit,
+        if extended {
+            9
+        } else if full_history {
+            3
+        } else {
+            1
+        },
+        if extended { 3 } else { 1 },
+    )
+}
+
+fn candle_window(
+    agent: &ureq::Agent,
+    market: &str,
+    asset: &str,
+    period: Period,
+    limit: usize,
+    okx_pages: usize,
+    other_pages: usize,
+) -> Vec<Candle> {
+    let Some(interval) = period.interval(market) else {
+        return Vec::new();
+    };
     let rows = match market {
-        "OKX" => okx_candles(
-            agent,
-            asset,
-            interval,
-            limit.min(300),
-            if extended {
-                9
-            } else if full_history {
-                3
-            } else {
-                1
-            },
-        ),
-        "Gate" => gate_candles(agent, asset, interval, limit, if extended { 3 } else { 1 }),
-        _ => binance_candles(agent, asset, interval, limit, if extended { 3 } else { 1 }),
+        "OKX" => okx_candles(agent, asset, interval, limit.min(300), okx_pages),
+        "Gate" => gate_candles(agent, asset, interval, limit, other_pages),
+        _ => binance_candles(agent, asset, interval, limit, other_pages),
     };
     let mut candles: Vec<_> = rows
         .iter()
@@ -710,6 +731,63 @@ pub fn start(
 ) -> mpsc::Receiver<Event> {
     let (tx, rx) = mpsc::channel();
     let fx = Arc::new(Mutex::new(None));
+    for (index, period) in [Period::Hour, Period::FourHours, Period::Day]
+        .into_iter()
+        .enumerate()
+    {
+        let (tx, ctx, selection) = (tx.clone(), ctx.clone(), selection.clone());
+        thread::spawn(move || {
+            let agent = agent();
+            let mut previous = (String::new(), String::new());
+            let mut next = Instant::now();
+            loop {
+                let choice = selection.lock().unwrap();
+                let requested = if choice.actual.is_empty() {
+                    &choice.preferred
+                } else {
+                    &choice.actual
+                };
+                let key = (requested.clone(), choice.chart_asset.clone());
+                drop(choice);
+                if key != previous || Instant::now() >= next {
+                    if !key.1.is_empty() && key.1 != "USDT" {
+                        let mut source = String::new();
+                        let mut reading = crate::wyckoff::read(&[]);
+                        for market in std::iter::once(key.0.as_str())
+                            .chain(EXCHANGES.into_iter().filter(|market| *market != key.0))
+                        {
+                            let bars = candle_window(&agent, market, &key.1, period, 45, 1, 1);
+                            let closed = &bars[..bars.len().saturating_sub(1)];
+                            if !closed.is_empty() {
+                                reading = crate::wyckoff::read(closed);
+                                source = market.into();
+                                break;
+                            }
+                        }
+                        next = Instant::now()
+                            + Duration::from_secs(if source.is_empty() { 10 } else { 45 });
+                        if !emit(
+                            &tx,
+                            &ctx,
+                            Event::Wyckoff {
+                                asset: key.1.clone(),
+                                requested: key.0.clone(),
+                                index,
+                                source,
+                                reading,
+                            },
+                        ) {
+                            break;
+                        }
+                    } else {
+                        next = Instant::now() + Duration::from_secs(30);
+                    }
+                    previous = key;
+                }
+                thread::sleep(Duration::from_millis(500));
+            }
+        });
+    }
     {
         let (tx, ctx, selection, fx) = (tx.clone(), ctx.clone(), selection.clone(), fx.clone());
         thread::spawn(move || {

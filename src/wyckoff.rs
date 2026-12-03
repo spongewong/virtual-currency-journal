@@ -24,6 +24,20 @@ pub struct Reading {
     pub evidence: &'static str,
     pub range: Option<(f64, f64)>,
     pub volume_ratio: Option<f64>,
+    pub last_close: Option<f64>,
+    pub breakout: bool,
+}
+
+impl Reading {
+    pub fn targets(&self) -> Option<(f64, f64, f64)> {
+        let (low, high) = self.range?;
+        self.volume_ratio?;
+        let width = high - low;
+        if width <= 0.0 {
+            return None;
+        }
+        Some((high + 0.5 * width, high + width, high + 1.5 * width))
+    }
 }
 
 pub fn read(bars: &[Candle]) -> Reading {
@@ -33,6 +47,8 @@ pub fn read(bars: &[Candle]) -> Reading {
         evidence: "至少需要 9 根已收盘 K 线",
         range: None,
         volume_ratio: None,
+        last_close: None,
+        breakout: false,
     };
     if bars.len() < 9 {
         return result;
@@ -45,6 +61,7 @@ pub fn read(bars: &[Candle]) -> Reading {
     let context = &bars[range_start.saturating_sub(12)..range_start];
     let events = &bars[range_end..];
     let latest = &events[events.len() - 1];
+    result.last_close = Some(latest.close);
     let (low, high) = bounds(zone);
     let width = high - low;
     result.range = Some((low, high));
@@ -102,6 +119,7 @@ pub fn read(bars: &[Candle]) -> Reading {
         result.bias = bias;
         result.phase = phase;
         result.evidence = evidence;
+        result.breakout = true;
         return result;
     }
     if latest.close > high + threshold || latest.close < low - threshold {
@@ -188,10 +206,13 @@ mod tests {
         assert_eq!(reading.bias, Bias::Neutral);
         assert!(reading.evidence.contains("Spring"));
         assert_eq!(reading.range, Some((102.0, 110.0)));
+        assert_eq!(reading.targets(), Some((114.0, 118.0, 122.0)));
+        assert!(!reading.breakout);
         *bars.last_mut().unwrap() = bar(107.0, 115.0, 107.0, 114.0, 90.0);
         assert_eq!(read(&bars).bias, Bias::Neutral);
         bars.last_mut().unwrap().volume = Some(150.0);
         assert_eq!(read(&bars).bias, Bias::Up);
+        assert!(read(&bars).breakout);
         let mut reflected: Vec<_> = bars
             .iter()
             .map(|bar| Candle {
@@ -206,6 +227,7 @@ mod tests {
         reflected.last_mut().unwrap().volume = None;
         assert_eq!(read(&reflected).bias, Bias::Neutral);
         assert_eq!(read(&reflected).volume_ratio, None);
+        assert_eq!(read(&reflected).targets(), None);
         assert_eq!(read(&bars[..8]).range, None);
     }
 }

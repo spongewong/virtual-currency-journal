@@ -19,12 +19,12 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     sync::{mpsc, Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const NAME: &str = "虚拟日记";
 const PAGE: usize = 6;
-const DASHBOARD_SIZE: [f32; 2] = [850.0, 610.0];
+const DASHBOARD_SIZE: [f32; 2] = [856.0, 680.0];
 const BG: Color32 = Color32::from_rgb(40, 41, 45);
 const CARD: Color32 = Color32::from_rgb(34, 34, 34);
 const DIM: Color32 = Color32::from_rgb(181, 181, 181);
@@ -430,7 +430,16 @@ impl DashboardTab {
     }
 }
 
+struct WyckoffSnapshot {
+    asset: String,
+    requested: String,
+    source: String,
+    reading: wyckoff::Reading,
+    received: Instant,
+}
+
 struct Diary {
+    wyckoff: [Option<WyckoffSnapshot>; 3],
     dashboard_tab: DashboardTab,
     config: Value,
     config_error: Option<String>,
@@ -547,6 +556,7 @@ impl Diary {
         }));
         let rx = market::start(selection.clone(), ctx.clone());
         Self {
+            wyckoff: [None, None, None],
             dashboard_tab: DashboardTab::Holdings,
             config,
             config_error,
@@ -634,6 +644,21 @@ impl Diary {
                 if fear.is_some() {
                     self.fear = fear;
                 }
+            }
+            Event::Wyckoff {
+                asset,
+                requested,
+                index,
+                source,
+                reading,
+            } if asset == self.chart_asset && requested == self.wyckoff_market() => {
+                self.wyckoff[index] = Some(WyckoffSnapshot {
+                    asset,
+                    requested,
+                    source,
+                    reading,
+                    received: Instant::now(),
+                });
             }
             Event::Chart {
                 revision,
@@ -1353,79 +1378,180 @@ impl Diary {
         );
     }
 
+    fn wyckoff_market(&self) -> &str {
+        if self.actual.is_empty() {
+            &self.preferred
+        } else {
+            &self.actual
+        }
+    }
+
     fn wyckoff_panel(&self, canvas: &Board) {
-        let bars = self.chart.closed_candles();
-        let ready = self.chart.analysis_ready() && !bars.is_empty();
-        let (bias, phase, evidence, range, ratio) = if self.chart_asset.is_empty() {
-            (None, "待选币种", "从下方 K 线选择或输入币种", None, None)
-        } else if self.chart_asset == "USDT" {
-            (
-                None,
-                "参考折算",
-                "USDT/CNY 为折算行情，缺少对应现货成交量",
-                None,
-                None,
-            )
-        } else if ready {
-            let signal = wyckoff::read(bars);
-            (
-                Some(signal.bias),
-                signal.phase,
-                signal.evidence,
-                signal.range,
-                signal.volume_ratio,
-            )
-        } else {
-            let status = if self.chart.source().is_empty() {
-                "等待已收盘 K 线"
-            } else {
-                "行情更新中，等待可用 K 线"
-            };
-            (None, "待判断", status, None, None)
+        let snapshots = self.wyckoff.each_ref().map(|item| {
+            item.as_ref().filter(|item| {
+                item.asset == self.chart_asset
+                    && item.requested == self.wyckoff_market()
+                    && item.received.elapsed() <= Duration::from_secs(100)
+            })
+        });
+        let waiting = match self.chart_asset.as_str() {
+            "" => "请在 K 线中选择币种",
+            "USDT" => "折算行情缺少对应现货成交量",
+            _ => "等待已收盘量价数据",
         };
-        let color = match bias {
-            Some(wyckoff::Bias::Up) => GAIN,
-            Some(wyckoff::Bias::Down) => LOSS,
-            _ => INK,
-        };
-        canvas.panel(66.0, 10.0, 708.0, 76.0);
-        canvas.text(82.0, 20.0, "威科夫走势", 13.0, DIM);
-        canvas.text(
-            82.0,
-            39.0,
-            bias.map_or("—", wyckoff::Bias::label),
-            26.0,
-            color,
-        );
-        canvas.text(155.0, 49.0, phase, 13.0, INK);
-        canvas.line(&[(231.0, 24.0), (231.0, 72.0)], BG, 1.0);
-        canvas.text(247.0, 20.0, "量价依据", 13.0, DIM);
-        canvas.text(247.0, 38.0, evidence, 13.0, INK);
-        if let Some((low, high)) = range {
-            let range = format!("区间 {}–{}", chart::price(low), chart::price(high));
-            canvas.detail(247.0, 61.0, range, DIM);
-            if let Some(ratio) = ratio {
-                canvas.text(454.0, 61.0, format!("量比 {ratio:.2}×"), 11.0, DIM);
-            }
-        }
-        canvas.line(&[(556.0, 24.0), (556.0, 72.0)], BG, 1.0);
         let instrument = if self.chart_asset.is_empty() {
-            "—".into()
+            String::new()
         } else {
-            format!("{}/{}", self.chart_asset, currency(&self.chart_asset))
+            format!("{} / {}", self.chart_asset, currency(&self.chart_asset))
         };
-        canvas.detail(572.0, 21.0, instrument, DIM);
-        let period = self.chart_period.label();
-        let context = if ready {
-            format!("{period} · {}", self.chart.source())
-        } else {
-            period.into()
-        };
-        canvas.text(572.0, 38.0, context, 16.0, INK);
-        if let Some(bar) = bars.last().filter(|_| ready) {
-            let time = beijing(bar.stamp, self.chart_period.time_format());
-            canvas.text(572.0, 62.0, format!("K 线起始 {time}"), 11.0, DIM);
+        canvas.panel(132.0, 45.0, 708.0, 232.0);
+        canvas.text(146.0, 55.0, "威科夫走势", 16.0, INK);
+        canvas.text(411.0, 57.0, instrument, 13.0, DIM);
+        canvas.text(146.0, 82.0, "时间周期", 12.0, DIM);
+        canvas.text(333.0, 82.0, "方向判断", 12.0, DIM);
+
+        let rule = |y| canvas.line(&[(146.0, y), (826.0, y)], BG, 1.0);
+        for (i, (title, period)) in [
+            ("未来 24 小时", "1小时K"),
+            ("未来 3–7 天", "4小时K"),
+            ("未来 1–4 周", "日K"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = 105.0 + i as f32 * 22.0;
+            rule(y - 4.0);
+            canvas.text(146.0, y, title, 13.0, INK);
+            let (text, color) = if let Some(item) = snapshots[i] {
+                let reading = &item.reading;
+                let color = match reading.bias {
+                    wyckoff::Bias::Up => GAIN,
+                    wyckoff::Bias::Down => LOSS,
+                    wyckoff::Bias::Neutral => INK,
+                };
+                let range = if i == 1 && reading.volume_ratio.is_some() {
+                    reading
+                        .range
+                        .map(|(low, high)| {
+                            format!(" · {}–{}", chart::price(low), chart::price(high))
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let direction = if reading.volume_ratio.is_some() {
+                    let detail = if range.is_empty() {
+                        format!(" · {}", reading.evidence)
+                    } else {
+                        range
+                    };
+                    format!("{} · {}{detail}", reading.bias.label(), reading.phase)
+                } else if item.source.is_empty() {
+                    "行情暂不可用".into()
+                } else {
+                    reading.evidence.into()
+                };
+                if !item.source.is_empty() {
+                    canvas.text(
+                        694.0,
+                        y + 1.0,
+                        format!("{period} · {}", item.source),
+                        11.0,
+                        DIM,
+                    );
+                }
+                (direction, color)
+            } else {
+                (waiting.into(), DIM)
+            };
+            canvas.text(333.0, y, text, 13.0, color);
         }
+        let daily = snapshots[2].map(|item| &item.reading);
+        let targets = daily.and_then(wyckoff::Reading::targets);
+        let confirmed =
+            daily.is_some_and(|reading| reading.breakout && reading.bias == wyckoff::Bias::Up);
+        let upside = targets.map_or_else(
+            || "等待日线放量收于区间上沿之外".into(),
+            |(low, high, _)| {
+                format!(
+                    "{} {}–{}",
+                    if confirmed {
+                        "日线已放量上破，观察"
+                    } else {
+                        "日线放量上破后观察"
+                    },
+                    chart::price(low),
+                    chart::price(high)
+                )
+            },
+        );
+        let reversal = targets.map_or_else(
+            || "等待中期上涨区间".into(),
+            |(_, upper, extension)| {
+                if confirmed
+                    && daily
+                        .and_then(|reading| reading.last_close)
+                        .is_some_and(|close| close > upper)
+                {
+                    format!("已越过目标区上沿，观察 {} 附近", chart::price(extension))
+                } else {
+                    format!(
+                        "站上 {} 后观察 {} 附近",
+                        chart::price(upper),
+                        chart::price(extension)
+                    )
+                }
+            },
+        );
+        for (y, label, value) in [
+            (171.0, "中期上涨目标", upside),
+            (193.0, "中期强势反转目标", reversal),
+        ] {
+            rule(y - 4.0);
+            canvas.text(146.0, y, label, 13.0, INK);
+            canvas.text(
+                333.0,
+                y,
+                value,
+                13.0,
+                if targets.is_some() { INK } else { DIM },
+            );
+        }
+        rule(215.0);
+        canvas.text(146.0, 221.0, "关键观察位", 12.0, DIM);
+        let levels = [
+            (
+                "底部防守",
+                snapshots[1].and_then(|s| s.reading.range.map(|(low, _)| low)),
+            ),
+            (
+                "短线转强",
+                snapshots[0].and_then(|s| s.reading.range.map(|(_, high)| high)),
+            ),
+            (
+                "结构突破",
+                snapshots[2].and_then(|s| s.reading.range.map(|(_, high)| high)),
+            ),
+        ];
+        for (i, (label, level)) in levels.into_iter().enumerate() {
+            canvas.text(
+                146.0 + i as f32 * 225.0,
+                242.0,
+                format!(
+                    "{label}  {}",
+                    level.map_or_else(|| "—".into(), chart::price)
+                ),
+                13.0,
+                INK,
+            );
+        }
+        canvas.text(
+            146.0,
+            260.0,
+            "吸筹与底部有待量价确认 · 目标为满足条件后的量度参考",
+            10.0,
+            DIM,
+        );
     }
 
     fn dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1469,11 +1595,38 @@ impl Diary {
             self.open_editor();
         }
         self.account_toolbar(ui, &canvas, ctx);
-        self.wyckoff_panel(&Board {
-            painter: canvas.painter.clone(),
-            origin: canvas.pos(66.0, 35.0),
+        let area = canvas.rect(
+            130.0,
+            40.0,
+            726.0,
+            (window.bottom() - origin.y - 46.0).max(0.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("dashboard content")
+                .max_height(area.height())
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let (content, _) =
+                        ui.allocate_exact_size(Vec2::new(710.0, 690.0), egui::Sense::hover());
+                    let canvas = Board {
+                        painter: ui.painter().clone(),
+                        origin: content.min - Vec2::new(130.0, 40.0),
+                    };
+                    self.wyckoff_panel(&canvas);
+                    self.dashboard_sections(
+                        ui,
+                        &Board {
+                            painter: canvas.painter.clone(),
+                            origin: canvas.pos(0.0, 156.0),
+                        },
+                    );
+                });
         });
-        self.overview(ui, &canvas);
+    }
+
+    fn dashboard_sections(&mut self, ui: &mut egui::Ui, canvas: &Board) {
+        self.overview(ui, canvas);
         canvas.detail(134.0, 207.0, self.status.clone(), DIM);
         for (index, tab) in DashboardTab::ALL.into_iter().enumerate() {
             let x = 132.0 + index as f32 * 238.0;
@@ -1492,10 +1645,10 @@ impl Diary {
             }
         }
         match self.dashboard_tab {
-            DashboardTab::Holdings => self.holdings(ui, &canvas),
+            DashboardTab::Holdings => self.holdings(ui, canvas),
             DashboardTab::Rebuy => {
                 canvas.panel(132.0, 268.0, 708.0, 101.0);
-                self.rebuy_summary(ui, &canvas);
+                self.rebuy_summary(ui, canvas);
             }
             DashboardTab::Chart => self.chart_panel(ui, canvas.rect(132.0, 268.0, 708.0, 291.0)),
         }
