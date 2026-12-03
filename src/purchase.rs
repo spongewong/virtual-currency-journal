@@ -1,5 +1,6 @@
 use crate::{
-    account_label, action, beijing, chart, currency, model, ALERT, DIM, ROW_HEIGHT, SECTION_GAP,
+    account_label, action, beijing, chart, currency, model, ALERT, DIM, INK, ROW_HEIGHT,
+    SECTION_GAP,
 };
 use chrono::{NaiveDateTime, Utc};
 use eframe::egui::{self, RichText};
@@ -141,7 +142,38 @@ pub fn holding_trades(ui: &mut egui::Ui, asset: &str, row: &Value, account: Opti
         totals.include(trade);
     }
     let unit = currency(asset);
-    ui.horizontal_wrapped(|ui| totals.show(ui, asset, unit));
+    ui.add_space(SECTION_GAP / 2.0);
+    ui.columns(2, |columns| {
+        columns[0].label(format!(
+            "买入 {} {asset} · 支出 {} {unit}",
+            display_amount(totals.bought),
+            display_amount(totals.paid)
+        ));
+        columns[1].label(format!(
+            "卖出 {} {asset} · 净收入 {} {unit}",
+            display_amount(totals.sold),
+            display_amount(totals.received)
+        ));
+        let delta = totals.bought - totals.sold;
+        columns[0].label(
+            RichText::new(format!(
+                "持仓净变动 {}{} {asset}",
+                if delta > 0.0 { "+" } else { "" },
+                display_amount(delta)
+            ))
+            .color(DIM),
+        );
+        if totals.bought > 0.0 {
+            columns[1].label(
+                RichText::new(format!(
+                    "成交加权买价 {} {unit}",
+                    chart::price(totals.buy_amount / totals.bought)
+                ))
+                .color(DIM),
+            );
+        }
+    });
+    ui.add_space(SECTION_GAP / 2.0);
     if trades.len() > 8 {
         ui.label(
             RichText::new(format!("最近 8 笔 · 共 {} 笔 · 北京时间", trades.len())).color(DIM),
@@ -155,32 +187,62 @@ pub fn holding_trades(ui: &mut egui::Ui, asset: &str, row: &Value, account: Opti
         .show(ui, |ui| {
             egui::Grid::new("holding trade rows")
                 .striped(true)
-                .spacing([12.0, 8.0])
+                .spacing([SECTION_GAP, 6.0])
                 .show(ui, |ui| {
-                    for heading in [
-                        "成交时间",
-                        "账户",
-                        "方向",
-                        "成交数量",
-                        "成交单价",
-                        "买入成本 / 净收入",
-                    ] {
-                        ui.strong(heading);
-                    }
-                    ui.end_row();
+                    let cells = |ui: &mut egui::Ui, row: [String; 6], header: bool| {
+                        for (column, (value, width)) in row
+                            .into_iter()
+                            .zip([136.0, 66.0, 48.0, 90.0, 94.0, 130.0])
+                            .enumerate()
+                        {
+                            ui.add_sized(
+                                [width, ROW_HEIGHT - 6.0],
+                                egui::Label::new(RichText::new(value).color(if header {
+                                    DIM
+                                } else {
+                                    INK
+                                }))
+                                .extend()
+                                .halign(if column < 3 {
+                                    egui::Align::LEFT
+                                } else {
+                                    egui::Align::RIGHT
+                                }),
+                            );
+                        }
+                        ui.end_row();
+                    };
+                    cells(
+                        ui,
+                        [
+                            "成交时间",
+                            "账户",
+                            "方向",
+                            "持仓变动",
+                            "成交单价",
+                            "买入成本 / 净收入",
+                        ]
+                        .map(str::to_owned),
+                        true,
+                    );
                     for (_, trade) in trades.iter().take(8) {
-                        ui.label(beijing(trade.stamp, "%Y-%m-%d %H:%M:%S"));
-                        ui.label(ledger_account(&trade.account));
-                        ui.label(trade.side.label());
                         let quantity = if trade.side == model::Side::Buy {
                             "+"
                         } else {
                             "−"
                         };
-                        ui.label(format!("{quantity}{}", display_amount(trade.quantity)));
-                        ui.label(display_amount(trade.price));
-                        ui.label(format!("{} {unit}", display_amount(trade.total())));
-                        ui.end_row();
+                        cells(
+                            ui,
+                            [
+                                beijing(trade.stamp, "%Y-%m-%d %H:%M:%S"),
+                                ledger_account(&trade.account).to_owned(),
+                                trade.side.label().to_owned(),
+                                format!("{quantity}{}", display_amount(trade.quantity)),
+                                display_amount(trade.price),
+                                format!("{} {unit}", display_amount(trade.total())),
+                            ],
+                            false,
+                        );
                     }
                 });
         });

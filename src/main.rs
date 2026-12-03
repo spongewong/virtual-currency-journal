@@ -597,7 +597,7 @@ struct Diary {
     purchase: Option<purchase::Dialog>,
     wyckoff: [Option<WyckoffSnapshot>; 3],
     dashboard_tab: DashboardTab,
-    holding_asset: String,
+    holding_asset: Option<String>,
     holding_notice: String,
     scroll_to_holding: bool,
     config: Value,
@@ -718,7 +718,7 @@ impl Diary {
             purchase: None,
             wyckoff: [None, None, None],
             dashboard_tab: DashboardTab::Holdings,
-            holding_asset: String::new(),
+            holding_asset: None,
             holding_notice: String::new(),
             scroll_to_holding: false,
             config,
@@ -868,7 +868,7 @@ impl Diary {
         }
         self.view = view;
         self.page = 0;
-        self.holding_notice.clear();
+        self.collapse_holding();
     }
 
     fn scoped_assets(&self) -> Vec<String> {
@@ -1876,8 +1876,14 @@ impl Diary {
                         pages,
                     );
                     if self.dashboard_tab == DashboardTab::Holdings {
-                        ui.advance_cursor_after_rect(content);
-                        self.holding_details(ui);
+                        if let Some(asset) = self
+                            .holding_asset
+                            .clone()
+                            .filter(|asset| holding_page.contains(asset))
+                        {
+                            ui.advance_cursor_after_rect(content);
+                            self.holding_details(ui, &asset);
+                        }
                     }
                 });
         });
@@ -1949,19 +1955,28 @@ impl Diary {
                 self.select_chart_asset(asset);
                 self.dashboard_tab = DashboardTab::Chart;
             }
+            let expanded = self.holding_asset.as_ref() == Some(asset);
             if ui
                 .put(
                     canvas.rect(x + 178.0, y + 10.0, 45.0, 23.0),
-                    action("持仓").small(),
+                    action(if expanded { "收起" } else { "持仓" })
+                        .small()
+                        .selected(expanded),
                 )
-                .on_hover_text("查看当前持仓和已录入成交")
+                .on_hover_text(if expanded {
+                    "收起此币种的持仓明细"
+                } else {
+                    "展开此币种的持仓明细"
+                })
                 .clicked()
             {
-                if self.holding_asset != *asset {
+                if expanded {
+                    self.collapse_holding();
+                } else {
+                    self.holding_asset = Some(asset.clone());
                     self.holding_notice.clear();
+                    self.scroll_to_holding = true;
                 }
-                self.holding_asset.clone_from(asset);
-                self.scroll_to_holding = true;
             }
         }
         if pages > 1 {
@@ -1971,6 +1986,7 @@ impl Diary {
                 .clicked()
             {
                 self.page = (self.page + pages - 1) % pages;
+                self.collapse_holding();
             }
             canvas.painter.text(
                 canvas.pos(776.0, y + 12.0),
@@ -1984,56 +2000,45 @@ impl Diary {
                 .clicked()
             {
                 self.page = (self.page + 1) % pages;
+                self.collapse_holding();
             }
         }
     }
 
-    fn holding_details(&mut self, ui: &mut egui::Ui) {
-        let assets = self.scoped_assets();
-        if assets.is_empty() {
-            return;
-        }
-        let account = (!self.view.is_empty()).then_some(self.view.as_str());
-        if !assets.contains(&self.holding_asset) {
-            self.holding_asset = assets
-                .iter()
-                .find(|asset| {
-                    model::purchases(&self.config[*asset])
-                        .any(|trade| account.is_none_or(|account| trade.account == account))
-                })
-                .unwrap_or(&assets[0])
-                .clone();
-            self.holding_notice.clear();
-        }
+    fn collapse_holding(&mut self) {
+        self.holding_asset = None;
+        self.holding_notice.clear();
+        self.scroll_to_holding = false;
+    }
+
+    fn holding_details(&mut self, ui: &mut egui::Ui, asset: &str) {
         let mut open = false;
+        let mut collapse = false;
         Frame::new()
             .fill(CARD)
+            .stroke(Stroke::new(1.0_f32, PANEL_BORDER))
             .corner_radius(10)
             .inner_margin(12)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    let heading = ui.strong("持仓与成交");
+                ui.horizontal(|ui| {
+                    let heading = ui.label(
+                        RichText::new(format!("{asset}/{} 持仓与成交", currency(asset)))
+                            .size(15.0)
+                            .strong()
+                            .color(INK),
+                    );
                     if self.purchase.is_none() && std::mem::take(&mut self.scroll_to_holding) {
                         heading.scroll_to_me(Some(egui::Align::TOP));
                     }
-                    let previous = self.holding_asset.clone();
-                    egui::ComboBox::from_id_salt("holding asset")
-                        .selected_text(&self.holding_asset)
-                        .width(92.0)
-                        .show_ui(ui, |ui| {
-                            for asset in assets {
-                                ui.selectable_value(&mut self.holding_asset, asset.clone(), asset);
-                            }
-                        });
-                    if previous != self.holding_asset {
-                        self.holding_notice.clear();
-                    }
                     ui.label(RichText::new(account_label(&self.view)).color(DIM));
-                    open = ui.add(action("查看全部成交")).clicked();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        collapse = ui.add(action("收起")).clicked();
+                        open = ui.add(action("查看全部成交")).clicked();
+                    });
                 });
+                ui.separator();
                 ui.add_space(SECTION_GAP / 2.0);
-                let asset = &self.holding_asset;
                 ui.strong(purchase::holding_line(asset, &self.record(asset)));
                 if !self.holding_notice.is_empty() {
                     ui.label(RichText::new(&self.holding_notice).color(DIM));
@@ -2041,8 +2046,11 @@ impl Diary {
                 let account = (!self.view.is_empty()).then_some(self.view.as_str());
                 purchase::holding_trades(ui, asset, &self.config[asset], account);
             });
-        if open {
-            self.open_purchase_for(true, self.holding_asset.clone());
+        if collapse {
+            self.collapse_holding();
+            ui.ctx().request_repaint();
+        } else if open {
+            self.open_purchase_for(true, asset.to_owned());
         }
     }
 
@@ -2707,7 +2715,7 @@ impl Diary {
                         .position(|coin| *coin == asset)
                         .map_or(0, |index| index / PAGE);
                     self.dashboard_tab = DashboardTab::Holdings;
-                    self.holding_asset.clone_from(&asset);
+                    self.holding_asset = Some(asset.clone());
                     self.holding_notice = if notice.is_empty() {
                         "已保存，持仓已更新。".into()
                     } else {
