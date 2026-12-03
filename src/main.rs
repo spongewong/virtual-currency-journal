@@ -359,6 +359,12 @@ impl Board {
                 Stroke::NONE,
             ));
         };
+        let line = |coords: &[(f32, f32)], width| {
+            self.painter.add(egui::Shape::line(
+                coords.iter().map(|&(a, b)| point(a, b)).collect(),
+                Stroke::new(width, CARD),
+            ));
+        };
         match asset {
             "ETH" => {
                 polygon(&[(0.0, -9.0), (5.0, 0.0), (0.0, 3.0), (-5.0, 0.0)]);
@@ -368,39 +374,30 @@ impl Board {
                 for dx in [-6.0, 0.0, 6.0] {
                     polygon(&[(dx, -2.0), (dx + 2.0, 0.0), (dx, 2.0), (dx - 2.0, 0.0)]);
                 }
-                self.line(
-                    &[(x - 4.0, y - 2.0), (x, y - 6.0), (x + 4.0, y - 2.0)],
-                    CARD,
-                    2.0,
-                );
-                self.line(
-                    &[(x - 4.0, y + 2.0), (x, y + 6.0), (x + 4.0, y + 2.0)],
-                    CARD,
-                    2.0,
-                );
+                line(&[(-4.0, -2.0), (0.0, -6.0), (4.0, -2.0)], 2.0_f32);
+                line(&[(-4.0, 2.0), (0.0, 6.0), (4.0, 2.0)], 2.0_f32);
             }
-            "NEAR" => self.line(
+            "NEAR" => line(
                 &[
-                    (x - 6.0, y + 5.0),
-                    (x - 6.0, y - 6.0),
-                    (x + 6.0, y + 6.0),
-                    (x + 6.0, y - 6.0),
-                    (x + 2.0, y - 2.0),
+                    (-6.0, 5.0),
+                    (-6.0, -6.0),
+                    (6.0, 6.0),
+                    (6.0, -6.0),
+                    (2.0, -2.0),
                 ],
-                CARD,
-                2.0,
+                2.0_f32,
             ),
             "WLD" => {
                 self.painter
                     .circle_stroke(p, 7.0, Stroke::new(1.5_f32, CARD));
-                self.line(&[(x - 7.0, y), (x + 7.0, y)], CARD, 1.3);
-                self.line(&[(x - 3.0, y - 6.0), (x - 3.0, y + 6.0)], CARD, 1.2);
-                self.line(&[(x + 3.0, y - 6.0), (x + 3.0, y + 6.0)], CARD, 1.2);
+                line(&[(-7.0, 0.0), (7.0, 0.0)], 1.3_f32);
+                line(&[(-3.0, -6.0), (-3.0, 6.0)], 1.2_f32);
+                line(&[(3.0, -6.0), (3.0, 6.0)], 1.2_f32);
             }
             "USDT" => {
-                self.line(&[(x - 6.0, y - 5.0), (x + 6.0, y - 5.0)], CARD, 2.0);
-                self.line(&[(x, y - 5.0), (x, y + 7.0)], CARD, 2.0);
-                self.line(&[(x - 7.0, y), (x + 7.0, y)], CARD, 1.2);
+                line(&[(-6.0, -5.0), (6.0, -5.0)], 2.0_f32);
+                line(&[(0.0, -5.0), (0.0, 7.0)], 2.0_f32);
+                line(&[(-7.0, 0.0), (7.0, 0.0)], 1.2_f32);
             }
             _ => {
                 let symbol = if asset == "BTC" {
