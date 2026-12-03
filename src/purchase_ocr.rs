@@ -55,10 +55,10 @@ fn extract_image_text(text: &str) -> Result<Import, &'static str> {
         .split_once("\n===OCR CARD ALT===\n")
         .unwrap_or((table, ""));
     let table = normalize(table);
+    let alternate = normalize(alternate);
     let today = (Utc::now() + Duration::hours(8)).date_naive();
     if let Some(cards) = extract_cards(&table, today) {
-        let alternate =
-            extract_cards(&normalize(alternate), today).filter(|rows| rows.len() == cards.len());
+        let alternate = extract_cards(&alternate, today).filter(|rows| rows.len() == cards.len());
         let count = cards.len();
         let receipts: Vec<_> = match alternate {
             Some(alternate) => cards
@@ -87,7 +87,7 @@ fn extract_image_text(text: &str) -> Result<Import, &'static str> {
             })
         };
     }
-    if let Some(result) = extract_order_detail(&table) {
+    if let Some(result) = extract_order_detail(&table, &alternate) {
         return result.map(|receipt| Import {
             receipts: vec![receipt],
             skipped: 0,
@@ -106,7 +106,7 @@ fn extract_image_text(text: &str) -> Result<Import, &'static str> {
     }
 }
 
-fn extract_order_detail(text: &str) -> Option<Result<Receipt, &'static str>> {
+fn extract_order_detail(text: &str, alternate: &str) -> Option<Result<Receipt, &'static str>> {
     let compact: String = text.split_whitespace().collect();
     if !compact.contains("订单详情")
         || !compact.contains("订单状态")
@@ -136,6 +136,21 @@ fn extract_order_detail(text: &str) -> Option<Result<Receipt, &'static str>> {
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let direction = side(&order);
+    let alternate_direction = pair(&order)
+        .ok()
+        .filter(|pair_id| pair(alternate).ok().as_ref() == Some(pair_id))
+        .and_then(|_| side(alternate));
+    match (direction, alternate_direction) {
+        (Some(first), Some(second)) if first != second => {
+            return Some(Err("截图的买卖方向识别结果不一致，请核对订单。"));
+        }
+        (None, Some(value)) => {
+            order.push('\n');
+            order.push_str(value.label());
+        }
+        _ => {}
+    }
     if let Some((date, assumed)) = fills
         .iter()
         .filter_map(|line| read_date(line))
@@ -1076,6 +1091,13 @@ mod tests {
         assert_eq!(receipt.date.as_deref(), Some("2026-11-21 03:17:06"));
         assert_eq!(receipt.total, None);
         assert!(extract_image_text(&sample.replace("完全成交", "未完全成交")).is_err());
+        let missing_direction = sample.replace("买入\n", "");
+        let alternate = "BTC/USDT\n买入";
+        let joined = format!("{missing_direction}\n===OCR CARD ALT===\n{alternate}");
+        assert_eq!(
+            extract_image_text(&joined).unwrap().receipts[0].side,
+            Side::Buy
+        );
     }
 
     #[test]

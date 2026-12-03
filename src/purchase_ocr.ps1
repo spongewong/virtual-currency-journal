@@ -116,8 +116,10 @@ public static extern uint GetClipboardSequenceNumber();
         $detail = ($result.Lines | ForEach-Object { $_.Text }) -join "`n"
         $table = Format-OcrTable $result
         [Console]::Write($detail + "`n===OCR TABLE===`n" + $table)
-        $frequency = [regex]::Matches(($table -replace '\s'), '\u6210\u4ea4\u5747\u4ef7|\u6210\u4ea4\u5747\u50f9').Count
-        if ($frequency -gt 1) {
+        $compact = $table -replace '\s'
+        $frequency = [regex]::Matches($compact, '\u6210\u4ea4\u5747\u4ef7|\u6210\u4ea4\u5747\u50f9').Count
+        $orderDetail = $compact -match '\u8ba2\u5355\u8be6\u60c5'
+        if ($frequency -gt 1 -or $orderDetail) {
             $fallback = Read-OcrAtScale ($scale * 0.80)
             if ($fallback.Lines.Count) {
                 [Console]::Write("`n===OCR CARD ALT===`n" + (Format-OcrTable $fallback))
