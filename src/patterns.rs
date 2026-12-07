@@ -1,4 +1,4 @@
-use crate::{chart::price, market::Candle};
+use crate::{analysis::true_range, chart::price, market::Candle};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum State {
@@ -14,7 +14,7 @@ struct Direction(f64);
 const BULL: Direction = Direction(1.0);
 const BEAR: Direction = Direction(-1.0);
 
-// Reflect bearish prices so both variants use identical thresholds.
+// Reflect bearish prices so both variants share identical thresholds.
 impl Direction {
     fn close(self, bar: &Candle) -> f64 {
         self.0 * bar.close
@@ -39,6 +39,14 @@ impl Direction {
     fn price(self, level: f64) -> String {
         price(self.0 * level)
     }
+
+    fn cmp_word(self, above: bool) -> &'static str {
+        if (self.0 > 0.0) == above {
+            "高于"
+        } else {
+            "低于"
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -54,10 +62,9 @@ pub fn report(candles: &[Candle]) -> Vec<String> {
     }
     let candles = &candles[candles.len().saturating_sub(120)..];
     let mut results = Vec::with_capacity(5);
-    for (name, direction) in [("牛旗", BULL), ("熊旗", BEAR)] {
-        results.push(match flag(candles, direction) {
+    for (name, dir) in [("牛旗", BULL), ("熊旗", BEAR)] {
+        results.push(match flag(candles, dir) {
             Some(signal) => {
-                let rising = direction.0 > 0.0;
                 let status = match signal.state {
                     State::Confirmed => "收盘确认突破",
                     State::Failed => "形态失效",
@@ -65,18 +72,18 @@ pub fn report(candles: &[Candle]) -> Vec<String> {
                 };
                 format!(
                     "{name} · {status}｜收盘{} {} 确认 · 收盘{} {} 失效",
-                    if rising { "高于" } else { "低于" },
-                    direction.price(signal.breakout),
-                    if rising { "低于" } else { "高于" },
-                    direction.price(signal.failure),
+                    dir.cmp_word(true),
+                    dir.price(signal.breakout),
+                    dir.cmp_word(false),
+                    dir.price(signal.failure),
                 )
             }
             None => format!("{name} · 暂未识别"),
         });
     }
     let pivots = pivots(candles);
-    for (name, direction) in [("多头谐波鲨鱼", BULL), ("空头谐波鲨鱼", BEAR)] {
-        results.push(match shark(candles, &pivots, direction) {
+    for (name, dir) in [("多头谐波鲨鱼", BULL), ("空头谐波鲨鱼", BEAR)] {
+        results.push(match shark(candles, &pivots, dir) {
             Some(signal) => {
                 let status = match signal.state {
                     State::Waiting => "等待触及反转区",
@@ -84,32 +91,24 @@ pub fn report(candles: &[Candle]) -> Vec<String> {
                     State::Confirmed => "收盘确认反应",
                     State::Failed => "形态失效",
                 };
-                let (lower, upper) = if direction.0 > 0.0 {
+                let (lower, upper) = if dir.0 > 0.0 {
                     (signal.far, signal.near)
                 } else {
                     (signal.near, signal.far)
                 };
                 let confirmation = signal.confirmation.map_or_else(String::new, |level| {
-                    format!(
-                        " · 收盘{} {} 确认",
-                        if direction.0 > 0.0 {
-                            "高于"
-                        } else {
-                            "低于"
-                        },
-                        direction.price(level)
-                    )
+                    format!(" · 收盘{} {} 确认", dir.cmp_word(true), dir.price(level))
                 });
                 format!(
                     "{name} · {status}｜反转区 {}–{}{confirmation} · {} {} 失效",
-                    direction.price(lower),
-                    direction.price(upper),
-                    if direction.0 > 0.0 {
+                    dir.price(lower),
+                    dir.price(upper),
+                    if dir.0 > 0.0 {
                         "最低价低于"
                     } else {
                         "最高价高于"
                     },
-                    direction.price(signal.far)
+                    dir.price(signal.far)
                 )
             }
             None => format!("{name} · 暂未识别"),
@@ -119,28 +118,26 @@ pub fn report(candles: &[Candle]) -> Vec<String> {
     results
 }
 
-fn flag(candles: &[Candle], direction: Direction) -> Option<Flag> {
+fn flag(candles: &[Candle], dir: Direction) -> Option<Flag> {
     let mut waiting = None;
     let mut latest_event = None;
-    // Each candidate channel ends before any bar used to judge its breakout.
     for end in (candles.len().saturating_sub(3)..=candles.len()).rev() {
         for length in (5..=12).rev() {
             let start = end - length;
-            let channel = &candles[start..end];
-            let Some((upper, lower, slope)) = flag_channel(candles, channel, start, direction)
+            let Some((upper, lower, slope)) =
+                flag_channel(candles, &candles[start..end], start, dir)
             else {
                 continue;
             };
-            let following = &candles[end..];
             let mut outcome = Flag {
                 state: State::Waiting,
                 breakout: upper,
                 failure: lower,
             };
             let mut event = None;
-            for (offset, bar) in following.iter().enumerate() {
+            for (offset, bar) in candles[end..].iter().enumerate() {
                 let shift = slope * offset as f64;
-                let close = direction.close(bar);
+                let close = dir.close(bar);
                 if close < lower + shift {
                     outcome = Flag {
                         state: State::Failed,
@@ -178,19 +175,15 @@ fn flag_channel(
     candles: &[Candle],
     channel: &[Candle],
     start: usize,
-    direction: Direction,
+    dir: Direction,
 ) -> Option<(f64, f64, f64)> {
-    let min_low = channel
+    let (min_low, max_high) = channel
         .iter()
-        .map(|bar| direction.low(bar))
-        .fold(f64::INFINITY, f64::min);
-    let max_high = channel
-        .iter()
-        .map(|bar| direction.high(bar))
-        .fold(f64::NEG_INFINITY, f64::max);
-    let (high_center, high_slope) =
-        line(channel.iter().map(|bar| direction.high(bar)), channel.len());
-    let (low_center, low_slope) = line(channel.iter().map(|bar| direction.low(bar)), channel.len());
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), bar| {
+            (lo.min(dir.low(bar)), hi.max(dir.high(bar)))
+        });
+    let (high_center, high_slope) = line(channel.iter().map(|b| dir.high(b)), channel.len());
+    let (low_center, low_slope) = line(channel.iter().map(|b| dir.low(b)), channel.len());
     let slope = (high_slope + low_slope) / 2.0;
     let midpoint = (channel.len() - 1) as f64 / 2.0;
     for length in 5..=10 {
@@ -198,20 +191,17 @@ fn flag_channel(
             break;
         };
         let pole = &candles[begin..start];
-        let first = direction.close(&pole[0]);
-        let last = direction.close(pole.last()?);
+        let first = dir.close(&pole[0]);
+        let last = dir.close(pole.last()?);
         let rise = last - first;
         let average_range = pole
             .windows(2)
-            .map(|pair| {
-                let previous = pair[0].close;
-                pair[1].high.max(previous) - pair[1].low.min(previous)
-            })
+            .map(|p| true_range(p[0].close, &p[1]))
             .sum::<f64>()
             / (length - 1) as f64;
         let path = pole
             .windows(2)
-            .map(|pair| (pair[1].close - pair[0].close).abs())
+            .map(|p| (p[1].close - p[0].close).abs())
             .sum::<f64>();
         if rise <= 0.0
             || rise < 2.5 * average_range
@@ -223,16 +213,13 @@ fn flag_channel(
         {
             continue;
         }
-        let upper = channel
-            .iter()
-            .enumerate()
-            .map(|(i, bar)| direction.high(bar) - slope * i as f64)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let lower = channel
-            .iter()
-            .enumerate()
-            .map(|(i, bar)| direction.low(bar) - slope * i as f64)
-            .fold(f64::INFINITY, f64::min);
+        let (upper, lower) = channel.iter().enumerate().fold(
+            (f64::NEG_INFINITY, f64::INFINITY),
+            |(hi, lo), (i, bar)| {
+                let s = slope * i as f64;
+                (hi.max(dir.high(bar) - s), lo.min(dir.low(bar) - s))
+            },
+        );
         if upper - lower > 0.35 * rise || high_center - low_center < 0.35 * (upper - lower) {
             continue;
         }
@@ -244,13 +231,13 @@ fn flag_channel(
 
 fn line(values: impl Iterator<Item = f64>, length: usize) -> (f64, f64) {
     let midpoint = (length - 1) as f64 / 2.0;
-    let (sum, covariance, variance) = values.enumerate().fold(
-        (0.0, 0.0, 0.0),
-        |(sum, covariance, variance), (i, price)| {
-            let x = i as f64 - midpoint;
-            (sum + price, covariance + x * price, variance + x * x)
-        },
-    );
+    let (sum, covariance, variance) =
+        values
+            .enumerate()
+            .fold((0.0, 0.0, 0.0), |(sum, cov, var), (i, price)| {
+                let x = i as f64 - midpoint;
+                (sum + price, cov + x * price, var + x * x)
+            });
     (sum / length as f64, covariance / variance)
 }
 
@@ -277,10 +264,9 @@ fn pivots(candles: &[Candle]) -> Vec<Pivot> {
             high,
         };
         match result.last_mut() {
-            Some(previous) if previous.high == high => {
-                if (high && pivot.price > previous.price) || (!high && pivot.price < previous.price)
-                {
-                    *previous = pivot;
+            Some(prev) if prev.high == high => {
+                if (high && pivot.price > prev.price) || (!high && pivot.price < prev.price) {
+                    *prev = pivot;
                 }
             }
             _ => result.push(pivot),
@@ -297,29 +283,26 @@ struct Shark {
     confirmation: Option<f64>,
 }
 
-fn shark(candles: &[Candle], pivots: &[Pivot], direction: Direction) -> Option<Shark> {
+fn shark(candles: &[Candle], pivots: &[Pivot], dir: Direction) -> Option<Shark> {
     for points in pivots.windows(4).rev() {
         let b_index = points[3].index;
         if candles.len() - b_index > 27 {
             break;
         }
-        if points[0].high == (direction.0 > 0.0) {
+        if points[0].high == (dir.0 > 0.0) {
             continue;
         }
-        let [o, x, a, b] = std::array::from_fn(|i| direction.0 * points[i].price);
-        let ox = x - o;
-        let xa = x - a;
-        let ab = b - a;
+        let [o, x, a, b] = std::array::from_fn(|i| dir.0 * points[i].price);
+        let (ox, xa, ab) = (x - o, x - a, b - a);
         if ox <= 0.0
             || !(0.382..=0.618).contains(&(xa / ox))
             || !(1.13..=1.618).contains(&(ab / xa))
         {
             continue;
         }
-        // O-X-A-B-C variant: intersect the OX retracement with the BC/AB extension.
         let far = (x - 1.13 * ox).max(b - 2.24 * ab);
         let near = (x - 0.886 * ox).min(b - 1.618 * ab);
-        if far >= near || direction.0 * far <= 0.0 || direction.0 * near <= 0.0 {
+        if far >= near || dir.0 * far <= 0.0 || dir.0 * near <= 0.0 {
             continue;
         }
         let mut signal = Shark {
@@ -329,9 +312,8 @@ fn shark(candles: &[Candle], pivots: &[Pivot], direction: Direction) -> Option<S
             confirmation: None,
         };
         let mut event = b_index;
-        for i in b_index + 1..candles.len() {
-            let bar = &candles[i];
-            let low = direction.low(bar);
+        for (i, bar) in candles.iter().enumerate().skip(b_index + 1) {
+            let low = dir.low(bar);
             if low < far {
                 signal.state = State::Failed;
                 event = i;
@@ -340,7 +322,7 @@ fn shark(candles: &[Candle], pivots: &[Pivot], direction: Direction) -> Option<S
             if signal.state == State::Touched
                 && signal
                     .confirmation
-                    .is_some_and(|level| direction.close(bar) > level)
+                    .is_some_and(|level| dir.close(bar) > level)
             {
                 signal.state = State::Confirmed;
                 event = i;
@@ -350,7 +332,7 @@ fn shark(candles: &[Candle], pivots: &[Pivot], direction: Direction) -> Option<S
                 event = i;
             }
             if signal.state == State::Touched {
-                signal.confirmation = Some(direction.high(bar));
+                signal.confirmation = Some(dir.high(bar));
             }
         }
         let freshness = if signal.state == State::Waiting {

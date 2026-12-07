@@ -20,6 +20,97 @@ pub enum Mode {
     Delete(usize),
 }
 
+struct TradeInput<'a> {
+    asset: &'a str,
+    account: &'a str,
+    side: model::Side,
+    original_stamp: Option<i64>,
+    date: &'a str,
+    quantity: &'a str,
+    price: &'a str,
+    fee: &'a str,
+    fee_in_base: Option<bool>,
+    unknown_fee_currency: bool,
+    cost: &'a str,
+    cost_per_coin: bool,
+}
+
+impl TradeInput<'_> {
+    fn estimates_fee(&self) -> bool {
+        self.account == "OKX" && self.side == model::Side::Buy && !self.unknown_fee_currency
+    }
+
+    fn build(&self) -> Result<model::Purchase, &'static str> {
+        let date = NaiveDateTime::parse_from_str(self.date.trim(), "%Y-%m-%d %H:%M:%S")
+            .or_else(|_| NaiveDateTime::parse_from_str(self.date.trim(), "%Y-%m-%d %H:%M"))
+            .map_err(|_| "请输入北京时间，格式为 YYYY-MM-DD HH:MM，可附秒数")?;
+        let stamp = self
+            .original_stamp
+            .filter(|stamp| beijing(*stamp, "%Y-%m-%d %H:%M:%S") == self.date.trim())
+            .unwrap_or_else(|| date.and_utc().timestamp_millis() - 28_800_000);
+        let quantity = amount(self.quantity)
+            .filter(|v| *v > 0.0)
+            .ok_or("请输入有效的成交数量")?;
+        let price = amount(self.price)
+            .filter(|v| *v > 0.0)
+            .ok_or("请输入有效的成交单价")?;
+        let estimates = self.estimates_fee();
+        let fee_in_base = self.fee_in_base.unwrap_or(estimates);
+        let fee_estimated = estimates && self.fee.trim().is_empty();
+        let fee = if fee_estimated {
+            let coin_fee = quantity * crate::rebuy::default_fee(self.account, self.side) / 100.0;
+            if !fee_in_base {
+                coin_fee * price
+            } else if self.asset == "BTC" {
+                (coin_fee * 1e8).floor() / 1e8
+            } else {
+                coin_fee
+            }
+        } else if self.fee.trim().is_empty() {
+            if self.unknown_fee_currency {
+                return Err("请核对手续费币种并填写金额，确认无手续费时可填 0");
+            }
+            0.0
+        } else {
+            amount(self.fee).ok_or("请输入有效的手续费")?
+        };
+        let cost_override = if self.cost.trim().is_empty() {
+            None
+        } else {
+            let cost = amount(self.cost)
+                .filter(|v| *v > 0.0)
+                .ok_or("请输入有效的买入成本或净卖出收入")?;
+            Some(if self.cost_per_coin {
+                cost * if self.side == model::Side::Buy && fee_in_base {
+                    quantity - fee
+                } else {
+                    quantity
+                }
+            } else {
+                cost
+            })
+        };
+        let entry = model::Purchase {
+            side: self.side,
+            account: self.account.to_owned(),
+            stamp,
+            quantity,
+            price,
+            fee,
+            fee_in_base,
+            fee_estimated,
+            cost_override,
+        };
+        if entry.total() < 0.0
+            || entry.total().max(entry.amount()) > 1e15
+            || (entry.side == model::Side::Buy && entry.position_delta() <= 0.0)
+        {
+            return Err("成交金额或手续费超出可记录范围");
+        }
+        Ok(entry)
+    }
+}
+
 pub struct Dialog {
     pub asset: String,
     pub account: String,
@@ -53,19 +144,24 @@ struct ImportRow {
 
 impl ImportRow {
     fn trade(&self, account: &str) -> Result<model::Purchase, String> {
-        let receipt = &self.receipt;
-        let mut draft = Dialog::new(receipt.asset.clone(), account.to_owned(), Mode::Add);
-        draft.side = receipt.side;
-        draft.date = receipt.date.clone().unwrap_or_default();
-        draft.quantity = receipt.quantity.clone().unwrap_or_default();
-        draft.price = receipt.price.clone().unwrap_or_default();
-        draft.fee = self.fee.clone();
-        draft.fee_in_base = self.fee_in_base;
-        draft.unknown_fee_currency = receipt.other_fee_currency;
-        draft.cost = receipt.total.clone().unwrap_or_default();
-        draft
-            .entry()
-            .map_err(|error| format!("{} {}  {error}", receipt.asset, draft.date))
+        let r = &self.receipt;
+        let date = r.date.as_deref().unwrap_or_default();
+        TradeInput {
+            asset: &r.asset,
+            account,
+            side: r.side,
+            original_stamp: None,
+            date,
+            quantity: r.quantity.as_deref().unwrap_or_default(),
+            price: r.price.as_deref().unwrap_or_default(),
+            fee: &self.fee,
+            fee_in_base: self.fee_in_base,
+            unknown_fee_currency: r.other_fee_currency,
+            cost: r.total.as_deref().unwrap_or_default(),
+            cost_per_coin: false,
+        }
+        .build()
+        .map_err(|error| format!("{} {date}  {error}", r.asset))
     }
 }
 
@@ -95,28 +191,40 @@ impl TradeTotals {
         }
     }
 
-    fn show(&self, ui: &mut egui::Ui, asset: &str, unit: &str) {
-        ui.label(format!(
-            "买入 {} {asset} · 支出 {} {unit}",
-            display_amount(self.bought),
-            display_amount(self.paid)
-        ));
-        ui.label(format!(
-            "卖出 {} {asset} · 净收入 {} {unit}",
-            display_amount(self.sold),
-            display_amount(self.received)
-        ));
+    fn lines(&self, asset: &str, unit: &str) -> (String, String, String, Option<String>) {
         let delta = self.position_delta;
-        ui.label(format!(
-            "持仓净变动 {}{} {asset}",
-            if delta > 0.0 { "+" } else { "" },
-            display_amount(delta)
-        ));
-        if self.bought > 0.0 {
-            ui.label(format!(
-                "成交加权买价 {} {unit}",
-                chart::price(self.buy_amount / self.bought)
-            ));
+        (
+            format!(
+                "买入 {} {asset} · 支出 {} {unit}",
+                display_amount(self.bought),
+                display_amount(self.paid)
+            ),
+            format!(
+                "卖出 {} {asset} · 净收入 {} {unit}",
+                display_amount(self.sold),
+                display_amount(self.received)
+            ),
+            format!(
+                "持仓净变动 {}{} {asset}",
+                if delta > 0.0 { "+" } else { "" },
+                display_amount(delta)
+            ),
+            (self.bought > 0.0).then(|| {
+                format!(
+                    "成交加权买价 {} {unit}",
+                    chart::price(self.buy_amount / self.bought)
+                )
+            }),
+        )
+    }
+
+    fn show(&self, ui: &mut egui::Ui, asset: &str, unit: &str) {
+        let (b, s, d, w) = self.lines(asset, unit);
+        ui.label(b);
+        ui.label(s);
+        ui.label(d);
+        if let Some(w) = w {
+            ui.label(w);
         }
     }
 }
@@ -129,9 +237,11 @@ fn scoped_trades(row: &Value, account: Option<&str>) -> Vec<(usize, model::Purch
     trades
 }
 
-pub fn holding_line(asset: &str, position: &Value) -> String {
-    let quantity = model::base_quantity(position).map_or_else(|| "—".into(), display_amount);
-    let average = model::number(position, "average").map_or_else(|| "—".into(), chart::price);
+pub fn holding_line_pos(asset: &str, position: &model::Position) -> String {
+    let quantity = position
+        .quantity
+        .map_or_else(|| "—".into(), display_amount);
+    let average = position.average.map_or_else(|| "—".into(), chart::price);
     format!(
         "当前持有 {quantity} {asset}  ·  持仓均价 {average} {}",
         currency(asset)
@@ -149,45 +259,30 @@ pub fn holding_trades(ui: &mut egui::Ui, asset: &str, row: &Value, account: Opti
         totals.include(trade);
     }
     let unit = currency(asset);
+    let (bought_line, sold_line, delta_line, weighted_line) = totals.lines(asset, unit);
     ui.add_space(SECTION_GAP / 2.0);
-    ui.columns(2, |columns| {
-        columns[0].label(format!(
-            "买入 {} {asset} · 支出 {} {unit}",
-            display_amount(totals.bought),
-            display_amount(totals.paid)
-        ));
-        columns[1].label(format!(
-            "卖出 {} {asset} · 净收入 {} {unit}",
-            display_amount(totals.sold),
-            display_amount(totals.received)
-        ));
-        let delta = totals.position_delta;
-        columns[0].label(
-            RichText::new(format!(
-                "持仓净变动 {}{} {asset}",
-                if delta > 0.0 { "+" } else { "" },
-                display_amount(delta)
-            ))
-            .color(DIM),
-        );
-        if totals.bought > 0.0 {
-            columns[1].label(
-                RichText::new(format!(
-                    "成交加权买价 {} {unit}",
-                    chart::price(totals.buy_amount / totals.bought)
-                ))
-                .color(DIM),
-            );
-        }
-    });
+    egui::Frame::new()
+        .fill(crate::WELL)
+        .stroke(egui::Stroke::new(1.0_f32, crate::BORDER_SUBTLE))
+        .corner_radius(10)
+        .inner_margin(10)
+        .show(ui, |ui| {
+            ui.columns(2, |columns| {
+                columns[0].label(RichText::new(bought_line).color(INK));
+                columns[1].label(RichText::new(sold_line).color(INK));
+                columns[0].label(RichText::new(delta_line).color(DIM));
+                if let Some(w) = weighted_line {
+                    columns[1].label(RichText::new(w).color(DIM));
+                }
+            });
+        });
     ui.add_space(SECTION_GAP / 2.0);
-    if trades.len() > 8 {
-        ui.label(
-            RichText::new(format!("最近 8 笔 · 共 {} 笔 · 北京时间", trades.len())).color(DIM),
-        );
+    let caption = if trades.len() > 8 {
+        format!("最近 8 笔 · 共 {} 笔 · 北京时间", trades.len())
     } else {
-        ui.label(RichText::new(format!("{} 笔 · 北京时间", trades.len())).color(DIM));
-    }
+        format!("{} 笔 · 北京时间", trades.len())
+    };
+    ui.label(RichText::new(caption).color(DIM));
     ui.add_space(SECTION_GAP / 2.0);
     egui::ScrollArea::horizontal()
         .id_salt("holding trade list")
@@ -197,20 +292,18 @@ pub fn holding_trades(ui: &mut egui::Ui, asset: &str, row: &Value, account: Opti
                 .spacing([SECTION_GAP, 6.0])
                 .show(ui, |ui| {
                     let cells = |ui: &mut egui::Ui, row: [String; 6], header: bool| {
-                        for (column, (value, width)) in row
+                        for (col, (value, width)) in row
                             .into_iter()
                             .zip([136.0, 66.0, 48.0, 90.0, 94.0, 130.0])
                             .enumerate()
                         {
                             ui.add_sized(
                                 [width, ROW_HEIGHT - 6.0],
-                                egui::Label::new(RichText::new(value).color(if header {
-                                    DIM
-                                } else {
-                                    INK
-                                }))
+                                egui::Label::new(
+                                    RichText::new(value).color(if header { DIM } else { INK }),
+                                )
                                 .extend()
-                                .halign(if column < 3 {
+                                .halign(if col < 3 {
                                     egui::Align::LEFT
                                 } else {
                                     egui::Align::RIGHT
@@ -233,7 +326,7 @@ pub fn holding_trades(ui: &mut egui::Ui, asset: &str, row: &Value, account: Opti
                         true,
                     );
                     for (_, trade) in trades.iter().take(8) {
-                        let quantity = if trade.side == model::Side::Buy {
+                        let sign = if trade.side == model::Side::Buy {
                             "+"
                         } else {
                             "−"
@@ -244,10 +337,7 @@ pub fn holding_trades(ui: &mut egui::Ui, asset: &str, row: &Value, account: Opti
                                 beijing(trade.stamp, "%Y-%m-%d %H:%M:%S"),
                                 ledger_account(&trade.account).to_owned(),
                                 trade.side.label().to_owned(),
-                                format!(
-                                    "{quantity}{}",
-                                    display_amount(trade.position_delta().abs())
-                                ),
+                                format!("{sign}{}", display_amount(trade.position_delta().abs())),
                                 display_amount(trade.price),
                                 format!("{} {unit}", display_amount(trade.total())),
                             ],
@@ -315,84 +405,36 @@ impl Dialog {
         dialog
     }
 
-    pub fn entry(&self) -> Result<model::Purchase, &'static str> {
-        let date = NaiveDateTime::parse_from_str(self.date.trim(), "%Y-%m-%d %H:%M:%S")
-            .or_else(|_| NaiveDateTime::parse_from_str(self.date.trim(), "%Y-%m-%d %H:%M"))
-            .map_err(|_| "请输入北京时间，格式为 YYYY-MM-DD HH:MM，可附秒数")?;
-        let stamp = self
-            .original_stamp
-            .filter(|stamp| beijing(*stamp, "%Y-%m-%d %H:%M:%S") == self.date.trim())
-            .unwrap_or_else(|| date.and_utc().timestamp_millis() - 28_800_000);
-        let quantity = amount(&self.quantity)
-            .filter(|v| *v > 0.0)
-            .ok_or("请输入有效的成交数量")?;
-        let price = amount(&self.price)
-            .filter(|v| *v > 0.0)
-            .ok_or("请输入有效的成交单价")?;
-        let fee_in_base = self.fee_in_base.unwrap_or(self.estimates_fee());
-        let fee_estimated = self.estimates_fee() && self.fee.trim().is_empty();
-        let fee = if fee_estimated {
-            let fraction = crate::rebuy::default_fee(&self.account, self.side) / 100.0;
-            let coin_fee = quantity * fraction;
-            if !fee_in_base {
-                coin_fee * price
-            } else if self.asset == "BTC" {
-                (coin_fee * 1e8).floor() / 1e8
-            } else {
-                coin_fee
-            }
-        } else if self.fee.trim().is_empty() {
-            if self.unknown_fee_currency {
-                return Err("请核对手续费币种并填写金额，确认无手续费时可填 0");
-            }
-            0.0
-        } else {
-            amount(&self.fee).ok_or("请输入有效的手续费")?
-        };
-        let cost_override = if self.cost.trim().is_empty() {
-            None
-        } else {
-            let cost = amount(&self.cost)
-                .filter(|v| *v > 0.0)
-                .ok_or("请输入有效的买入成本或净卖出收入")?;
-            Some(if self.cost_per_coin {
-                cost * if self.side == model::Side::Buy && fee_in_base {
-                    quantity - fee
-                } else {
-                    quantity
-                }
-            } else {
-                cost
-            })
-        };
-        let entry = model::Purchase {
+    fn as_input(&self) -> TradeInput<'_> {
+        TradeInput {
+            asset: &self.asset,
+            account: &self.account,
             side: self.side,
-            account: self.account.clone(),
-            stamp,
-            quantity,
-            price,
-            fee,
-            fee_in_base,
-            fee_estimated,
-            cost_override,
-        };
-        if entry.total() < 0.0
-            || entry.total().max(entry.amount()) > 1e15
-            || (entry.side == model::Side::Buy && entry.position_delta() <= 0.0)
-        {
-            return Err("成交金额或手续费超出可记录范围");
+            original_stamp: self.original_stamp,
+            date: &self.date,
+            quantity: &self.quantity,
+            price: &self.price,
+            fee: &self.fee,
+            fee_in_base: self.fee_in_base,
+            unknown_fee_currency: self.unknown_fee_currency,
+            cost: &self.cost,
+            cost_per_coin: self.cost_per_coin,
         }
-        Ok(entry)
+    }
+
+    pub fn entry(&self) -> Result<model::Purchase, &'static str> {
+        self.as_input().build()
     }
 
     fn estimates_fee(&self) -> bool {
-        self.account == "OKX" && self.side == model::Side::Buy && !self.unknown_fee_currency
+        self.as_input().estimates_fee()
     }
 
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         config: &Value,
+        cache: &model::PortfolioCache,
         requested: &mut Option<Mode>,
     ) -> bool {
         self.poll_image();
@@ -401,6 +443,7 @@ impl Dialog {
                 ui.label("这笔成交记录不存在。");
                 return false;
             };
+            let unit = currency(&self.asset);
             ui.label(format!(
                 "{}  ·  {}  ·  {}",
                 self.asset,
@@ -412,16 +455,13 @@ impl Dialog {
                 beijing(trade.stamp, "%Y-%m-%d %H:%M")
             ));
             ui.label(format!(
-                "数量 {}  ·  成交单价 {} {}",
-                trade.quantity,
-                trade.price,
-                currency(&self.asset)
+                "数量 {}  ·  成交单价 {} {unit}",
+                trade.quantity, trade.price
             ));
             ui.label(format!(
-                "{} {} {}",
+                "{} {} {unit}",
                 cash_label(trade.side),
-                display_amount(trade.total()),
-                currency(&self.asset)
+                display_amount(trade.total())
             ));
             ui.label(RichText::new("删除后将按剩余记录重算持仓。").color(DIM));
             if !self.error.is_empty() {
@@ -439,7 +479,7 @@ impl Dialog {
                     && self.image_rows.iter().any(|row| row.selected);
             }
         }
-        let mut assets = model::assets(config);
+        let mut assets = cache.assets.clone();
         if self.imported && model::valid_asset(&self.asset) && !assets.contains(&self.asset) {
             assets.push(self.asset.clone());
         }
@@ -471,21 +511,21 @@ impl Dialog {
             });
         let row = &config[&self.asset];
         let position = if self.account == "*" {
-            model::shown_position(row, "")
+            cache.record(&self.asset, "")
         } else {
-            model::tracked_position(row, &self.account)
+            cache.record(&self.asset, &self.account)
         };
-        let format =
-            |field| model::number(&position, field).map_or_else(|| "—".into(), chart::price);
-        let qty = model::base_quantity(&position).map_or_else(|| "—".into(), display_amount);
+        let qty = position
+            .quantity
+            .map_or_else(|| "—".into(), display_amount);
+        let avg = position.average.map_or_else(|| "—".into(), chart::price);
+        let cost = position.cost.map_or_else(|| "—".into(), chart::price);
         let unit = currency(&self.asset);
         ui.add_space(4.0);
         ui.label(
             RichText::new(format!(
-                "持有 {qty} {}  ·  均价 {} {unit}  ·  成本 {} {unit}",
-                self.asset,
-                format("average"),
-                format("cost")
+                "持有 {qty} {}  ·  均价 {avg} {unit}  ·  成本 {cost} {unit}",
+                self.asset
             ))
             .color(DIM),
         );
@@ -494,117 +534,116 @@ impl Dialog {
             if !self.image_note.is_empty() {
                 ui.label(RichText::new(&self.image_note).color(DIM));
             }
-            *requested = self.show_entries(ui, row, unit);
+            *requested = self.show_entries(ui, row, &position, unit);
         } else {
-            ui.horizontal(|ui| {
-                ui.label("成交方向");
-                let previous = self.side;
-                ui.selectable_value(&mut self.side, model::Side::Buy, "买入");
-                ui.selectable_value(&mut self.side, model::Side::Sell, "卖出");
-                if self.side != previous {
-                    self.cost.clear();
-                    self.cost_per_coin = false;
-                    self.fee.clear();
-                    self.fee_in_base = None;
-                    self.unknown_fee_currency = false;
-                }
-            });
-            ui.add_space(SECTION_GAP / 2.0);
-            let base_fee = self.fee_in_base.unwrap_or(self.estimates_fee());
-            let fee_unit = if base_fee { self.asset.as_str() } else { unit };
-            let fee_hint = if self.estimates_fee() {
-                "留空按 0.08% 估算"
-            } else {
-                "实际支付的手续费"
-            };
-            egui::Grid::new("purchase fields")
-                .spacing([16.0, 12.0])
-                .show(ui, |ui| {
-                    input(
-                        ui,
-                        "成交时间 · 北京时间",
-                        &mut self.date,
-                        "YYYY-MM-DD HH:MM",
-                    );
-                    input(
-                        ui,
-                        &format!("成交数量 · {}", self.asset),
-                        &mut self.quantity,
-                        "实际成交的币种数量",
-                    );
-                    ui.end_row();
-                    input(
-                        ui,
-                        &format!("成交单价 · {unit}/{}", self.asset),
-                        &mut self.price,
-                        "每枚币的实际成交价格",
-                    );
-                    input(ui, &format!("手续费 · {fee_unit}"), &mut self.fee, fee_hint);
-                    ui.end_row();
-                    input(
-                        ui,
-                        &format!("{} · {unit}（选填）", cash_label(self.side)),
-                        &mut self.cost,
-                        "扣除或包含手续费后的金额",
-                    );
-                    if self.side == model::Side::Buy {
-                        ui.vertical(|ui| {
-                            ui.label("成本填写方式");
-                            ui.horizontal(|ui| {
-                                ui.selectable_value(&mut self.cost_per_coin, false, "整笔总成本");
-                                ui.selectable_value(&mut self.cost_per_coin, true, "每枚成本价");
-                            });
-                        });
-                    }
-                    ui.end_row();
-                });
-            ui.horizontal(|ui| {
-                ui.label("手续费币种");
-                fee_currency_picker(
-                    ui,
-                    "manual fee currency",
-                    &self.asset,
-                    base_fee,
-                    &mut self.fee_in_base,
-                );
-            });
-            ui.add_space(SECTION_GAP / 2.0);
-            if let Ok(trade) = self.entry() {
-                ui.label(format!(
-                    "成交金额 {} {unit}  ·  {} {} {unit}",
-                    display_amount(trade.amount()),
-                    cash_label(trade.side),
-                    display_amount(trade.total())
-                ));
-                if trade.fee > 0.0 {
-                    ui.label(format!(
-                        "{} {} {fee_unit} · 持仓变动 {} {}",
-                        if trade.fee_estimated {
-                            "预计手续费"
-                        } else {
-                            "实际手续费"
-                        },
-                        display_amount(trade.fee),
-                        display_amount(trade.position_delta()),
-                        self.asset
-                    ));
-                }
-            }
-            ui.label(
-                RichText::new(if base_fee {
-                    "手续费从持币数量扣除，计价币成交金额不另加这笔手续费。"
-                } else if self.side == model::Side::Buy {
-                    "留空时，买入成本按数量 × 成交单价 + 手续费计算。"
-                } else {
-                    "留空时，净卖出收入按数量 × 成交单价 − 手续费计算。"
-                })
-                .color(DIM),
-            );
+            self.show_form(ui, unit);
         }
         if !self.error.is_empty() {
             ui.colored_label(ALERT, &self.error);
         }
         self.image_job.is_none()
+    }
+
+    fn show_form(&mut self, ui: &mut egui::Ui, unit: &str) {
+        ui.horizontal(|ui| {
+            ui.label("成交方向");
+            let previous = self.side;
+            ui.selectable_value(&mut self.side, model::Side::Buy, "买入");
+            ui.selectable_value(&mut self.side, model::Side::Sell, "卖出");
+            if self.side != previous {
+                self.cost.clear();
+                self.cost_per_coin = false;
+                self.fee.clear();
+                self.fee_in_base = None;
+                self.unknown_fee_currency = false;
+            }
+        });
+        ui.add_space(SECTION_GAP / 2.0);
+        let base_fee = self.fee_in_base.unwrap_or(self.estimates_fee());
+        let fee_unit = if base_fee { self.asset.as_str() } else { unit };
+        let fee_hint = if self.estimates_fee() {
+            "留空按 0.08% 估算"
+        } else {
+            "实际支付的手续费"
+        };
+        egui::Grid::new("purchase fields")
+            .spacing([16.0, 12.0])
+            .show(ui, |ui| {
+                input(ui, "成交时间 · 北京时间", &mut self.date, "YYYY-MM-DD HH:MM");
+                input(
+                    ui,
+                    &format!("成交数量 · {}", self.asset),
+                    &mut self.quantity,
+                    "实际成交的币种数量",
+                );
+                ui.end_row();
+                input(
+                    ui,
+                    &format!("成交单价 · {unit}/{}", self.asset),
+                    &mut self.price,
+                    "每枚币的实际成交价格",
+                );
+                input(ui, &format!("手续费 · {fee_unit}"), &mut self.fee, fee_hint);
+                ui.end_row();
+                input(
+                    ui,
+                    &format!("{} · {unit}（选填）", cash_label(self.side)),
+                    &mut self.cost,
+                    "扣除或包含手续费后的金额",
+                );
+                if self.side == model::Side::Buy {
+                    ui.vertical(|ui| {
+                        ui.label("成本填写方式");
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.cost_per_coin, false, "整笔总成本");
+                            ui.selectable_value(&mut self.cost_per_coin, true, "每枚成本价");
+                        });
+                    });
+                }
+                ui.end_row();
+            });
+        ui.horizontal(|ui| {
+            ui.label("手续费币种");
+            fee_currency_picker(
+                ui,
+                "manual fee currency",
+                &self.asset,
+                base_fee,
+                &mut self.fee_in_base,
+            );
+        });
+        ui.add_space(SECTION_GAP / 2.0);
+        if let Ok(trade) = self.entry() {
+            ui.label(format!(
+                "成交金额 {} {unit}  ·  {} {} {unit}",
+                display_amount(trade.amount()),
+                cash_label(trade.side),
+                display_amount(trade.total())
+            ));
+            if trade.fee > 0.0 {
+                ui.label(format!(
+                    "{} {} {fee_unit} · 持仓变动 {} {}",
+                    if trade.fee_estimated {
+                        "预计手续费"
+                    } else {
+                        "实际手续费"
+                    },
+                    display_amount(trade.fee),
+                    display_amount(trade.position_delta()),
+                    self.asset
+                ));
+            }
+        }
+        ui.label(
+            RichText::new(if base_fee {
+                "手续费从持币数量扣除，计价币成交金额不另加这笔手续费。"
+            } else if self.side == model::Side::Buy {
+                "留空时，买入成本按数量 × 成交单价 + 手续费计算。"
+            } else {
+                "留空时，净卖出收入按数量 × 成交单价 − 手续费计算。"
+            })
+            .color(DIM),
+        );
     }
 
     fn image_controls(&mut self, ui: &mut egui::Ui) {
@@ -661,7 +700,7 @@ impl Dialog {
                 import.receipts.len(),
                 import.skipped
             );
-            if let Some(account) = import.receipts.first().and_then(|receipt| receipt.account) {
+            if let Some(account) = import.receipts.first().and_then(|r| r.account) {
                 self.account = account.into();
             }
             self.image_rows = import
@@ -727,11 +766,7 @@ impl Dialog {
             );
         }
         ui.add_space(SECTION_GAP / 2.0);
-        if self
-            .image_rows
-            .iter()
-            .any(|row| row.receipt.assumed_beijing)
-        {
+        if self.image_rows.iter().any(|r| r.receipt.assumed_beijing) {
             ui.label(RichText::new("请核对成交时间。截图未标时区时采用北京时间。").color(DIM));
         }
         ui.label(
@@ -742,11 +777,8 @@ impl Dialog {
             })
             .color(DIM),
         );
-        let show_recorded_total = self
-            .image_rows
-            .iter()
-            .any(|row| row.receipt.total.is_some());
-        if show_recorded_total {
+        let show_total = self.image_rows.iter().any(|r| r.receipt.total.is_some());
+        if show_total {
             ui.label(RichText::new("截图中的实付或到账金额会直接用于统计。").color(DIM));
         }
         egui::ScrollArea::both().max_height(315.0).show(ui, |ui| {
@@ -765,7 +797,7 @@ impl Dialog {
                     ] {
                         ui.strong(heading);
                     }
-                    if show_recorded_total {
+                    if show_total {
                         ui.strong("实付 / 到账");
                     }
                     ui.end_row();
@@ -806,7 +838,7 @@ impl Dialog {
                                 );
                             })
                         });
-                        if show_recorded_total {
+                        if show_total {
                             ui.label(r.total.as_deref().unwrap_or("—"));
                         }
                         ui.end_row();
@@ -860,7 +892,7 @@ impl Dialog {
         for row in self.image_rows.iter().filter(|row| row.selected) {
             entries.push((row.receipt.asset.as_str(), row.trade(&self.account)?));
         }
-        entries.sort_by_key(|(_, entry)| entry.stamp);
+        entries.sort_by_key(|(_, entry)| (entry.stamp, entry.side == model::Side::Sell));
         let mut first = None;
         let mut count = 0;
         let mut duplicates = 0;
@@ -899,7 +931,13 @@ impl Dialog {
         ))
     }
 
-    fn show_entries(&self, ui: &mut egui::Ui, row: &Value, unit: &str) -> Option<Mode> {
+    fn show_entries(
+        &self,
+        ui: &mut egui::Ui,
+        row: &Value,
+        position: &model::Position,
+        unit: &str,
+    ) -> Option<Mode> {
         let mut requested = None;
         let trades = scoped_trades(row, (self.account != "*").then_some(self.account.as_str()));
         let mut totals = TradeTotals::default();
@@ -916,15 +954,15 @@ impl Dialog {
         if !trades.is_empty() {
             ui.horizontal_wrapped(|ui| totals.show(ui, &self.asset, unit));
             if totals.sold > 0.0 {
-                let position = if self.account == "*" {
-                    model::shown_position(row, "")
-                } else {
-                    model::tracked_position(row, &self.account)
-                };
-                if let Some(profit) = position["realized"].as_f64() {
+                if let Some(profit) = position.realized {
+                    let suffix = if position.realized_incomplete {
+                        "（部分账户原始持仓成本缺失）"
+                    } else {
+                        ""
+                    };
                     ui.colored_label(
                         crate::money_color(profit),
-                        format!("已实现盈亏 {} {unit}", display_amount(profit)),
+                        format!("已实现盈亏 {} {unit}{suffix}", display_amount(profit)),
                     );
                 } else {
                     ui.label(RichText::new("原始持仓成本缺失，已实现盈亏待核算。").color(DIM));
@@ -953,7 +991,14 @@ impl Dialog {
                         for (index, trade) in trades {
                             ui.label(beijing(trade.stamp, "%Y-%m-%d %H:%M:%S"));
                             ui.label(ledger_account(&trade.account));
-                            ui.label(trade.side.label());
+                            ui.colored_label(
+                                if trade.side == model::Side::Buy {
+                                    crate::GAIN
+                                } else {
+                                    crate::LOSS
+                                },
+                                trade.side.label(),
+                            );
                             for value in [trade.quantity, trade.price] {
                                 ui.label(value.to_string());
                             }

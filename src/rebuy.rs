@@ -17,6 +17,8 @@ pub const FIELDS: [(&str, &str, &str); 5] = [
     ("target", "目标净收益", "可留空"),
 ];
 
+const VALID_AMOUNT: std::ops::RangeInclusive<f64> = 1e-12..=1e15;
+
 pub struct Draft {
     pub asset: String,
     pub exchange: String,
@@ -33,6 +35,12 @@ impl Draft {
         let custom_fees = value["custom_fees"]
             .as_bool()
             .unwrap_or(value["sell_fee"].is_number());
+        let num_str = |key: &str| {
+            value[key]
+                .as_f64()
+                .map(|n| n.to_string())
+                .unwrap_or_default()
+        };
         Self {
             asset: value["asset"].as_str().unwrap_or_default().into(),
             exchange: value["exchange"].as_str().unwrap_or_default().into(),
@@ -49,23 +57,19 @@ impl Draft {
             fee_in_coin: value["fee_in_coin"].as_bool().unwrap_or(true),
             custom_fees,
             fixed_budget: value["fixed_budget"].as_bool().unwrap_or(false),
-            buy_budget: value["buy_budget"]
-                .as_f64()
-                .map(|n| n.to_string())
-                .unwrap_or_default(),
-            buy_price: value["buy_price"]
-                .as_f64()
-                .map(|n| n.to_string())
-                .unwrap_or_default(),
+            buy_budget: num_str("buy_budget"),
+            buy_price: num_str("buy_price"),
         }
     }
 
     pub fn save(&self, config: &mut Value, reference: Option<(f64, &str)>) -> Result<(), String> {
-        if self.inputs.iter().all(|value| value.trim().is_empty()) {
-            config
-                .as_object_mut()
-                .expect("settings object")
-                .remove("_rebuy");
+        let all_empty = self.inputs.iter().all(|value| value.trim().is_empty())
+            && (!self.fixed_budget
+                || (self.buy_budget.trim().is_empty() && self.buy_price.trim().is_empty()));
+        if all_empty {
+            if let Some(obj) = config.as_object_mut() {
+                obj.remove("_rebuy");
+            }
             return Ok(());
         }
         if self.asset == "USDT" || !crate::model::assets(config).contains(&self.asset) {
@@ -102,10 +106,7 @@ impl Draft {
                     value["reference_source"] = json!(source);
                     Some(price)
                 }
-                _ => input
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|number| number.is_finite()),
+                _ => input.parse::<f64>().ok().filter(|n| n.is_finite()),
             };
             value[key] = json!(parsed.ok_or_else(|| format!("请填写有效的{label}。"))?);
         }
@@ -133,7 +134,7 @@ impl Draft {
                         .trim()
                         .parse::<f64>()
                         .ok()
-                        .filter(|n| (1e-12..=1e15).contains(n))
+                        .filter(|n| VALID_AMOUNT.contains(n))
                         .ok_or_else(|| format!("{label}须大于 0。"))?;
                     value[key] = json!(number);
                 }
@@ -157,10 +158,10 @@ impl Estimate {
     pub fn new(value: &Value) -> Option<Self> {
         let proceeds = value["proceeds"]
             .as_f64()
-            .filter(|n| (1e-12..=1e15).contains(n))?;
+            .filter(|n| VALID_AMOUNT.contains(n))?;
         let sell_price = value["sell_price"]
             .as_f64()
-            .filter(|n| (1e-12..=1e15).contains(n))?;
+            .filter(|n| VALID_AMOUNT.contains(n))?;
         let fee = |key: &str, side| {
             let default = value["exchange"]
                 .as_str()
@@ -208,8 +209,11 @@ impl Estimate {
         let price = plan["buy_price"]
             .as_f64()
             .or(live_price)
-            .filter(|n| (1e-12..=1e15).contains(n))?;
-        let budget = plan["buy_budget"].as_f64().unwrap_or(self.gross_proceeds);
+            .filter(|n| VALID_AMOUNT.contains(n))?;
+        let budget = match plan.get("buy_budget") {
+            None | Some(Value::Null) => self.gross_proceeds,
+            Some(v) => v.as_f64().filter(|n| VALID_AMOUNT.contains(n))?,
+        };
         let bought = budget / (price * (self.cost_per_price / self.quantity));
         let extra_coins = bought - self.quantity;
         // Compare against holding the original coins and keeping any additional cash.
@@ -260,6 +264,9 @@ mod tests {
             .unwrap();
         assert!((result.net_at_buy - 32.8833333333).abs() < 1e-8);
         assert!((result.net_at_sell - 49.5).abs() < 1e-8);
+        assert!(estimate
+            .fixed_budget(&json!({"buy_budget": -50}), Some(50000.0))
+            .is_none());
     }
 
     #[test]

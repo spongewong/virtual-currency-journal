@@ -20,9 +20,17 @@ use model::{account_label, ACCOUNTS, EXCHANGES, FIELDS};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    sync::{mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
+
+#[inline]
+fn lock_mut<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 const NAME: &str = "虚拟日记";
 const PAGE: usize = 6;
@@ -38,17 +46,25 @@ const HOLDING_TOP: f32 = 270.0;
 const HOLDING_CARD_HEIGHT: f32 = 130.0;
 const TITLE_HEIGHT: f32 = 34.0;
 const DASHBOARD_SCALE_HEIGHT: f32 = 730.0;
-const BG: Color32 = Color32::from_rgb(40, 41, 45);
-const CARD: Color32 = Color32::from_rgb(34, 34, 34);
-const DIM: Color32 = Color32::from_rgb(181, 181, 181);
-const INK: Color32 = Color32::from_gray(247);
-const PANEL_BORDER: Color32 = Color32::from_rgb(73, 76, 83);
-const PRIMARY_FILL: Color32 = Color32::from_rgb(51, 72, 68);
-const BUTTON_TEXT: Color32 = Color32::from_gray(219);
-const WINDOW_BUTTON_WIDTH: f32 = 46.0;
-const GAIN: Color32 = Color32::from_rgb(100, 220, 155);
-const LOSS: Color32 = Color32::from_rgb(120, 186, 255);
-const ALERT: Color32 = Color32::from_rgb(255, 136, 136);
+// Obsidian Bento dark palette (cool midnight slate, crisp hairlines, luminous typography).
+const BG: Color32 = Color32::from_rgb(21, 22, 30);
+const CARD: Color32 = Color32::from_rgb(30, 31, 42);
+const WELL: Color32 = Color32::from_rgb(23, 24, 34);
+const ELEVATED: Color32 = Color32::from_rgb(41, 43, 58);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(48, 51, 69);
+const PANEL_BORDER: Color32 = Color32::from_rgb(64, 68, 90);
+const SPECULAR: Color32 = Color32::from_rgba_premultiplied(22, 22, 22, 22);
+const DIM: Color32 = Color32::from_rgb(144, 148, 170);
+const MUTED: Color32 = Color32::from_rgb(98, 102, 124);
+const INK: Color32 = Color32::from_rgb(242, 244, 250);
+const BUTTON_FILL: Color32 = Color32::from_rgb(35, 37, 50);
+const BUTTON_TEXT: Color32 = Color32::from_rgb(220, 223, 238);
+const PRIMARY_FILL: Color32 = Color32::from_rgb(46, 52, 76);
+const PRIMARY_BORDER: Color32 = Color32::from_rgb(112, 122, 166);
+const WINDOW_BUTTON_WIDTH: f32 = 42.0;
+const GAIN: Color32 = Color32::from_rgb(92, 224, 168);
+const LOSS: Color32 = Color32::from_rgb(126, 182, 255);
+const ALERT: Color32 = Color32::from_rgb(255, 132, 142);
 
 fn main() -> eframe::Result<()> {
     let image = image::load_from_memory(include_bytes!("../assets/app-icon.png"))
@@ -88,7 +104,7 @@ fn beijing(stamp: i64, format: &str) -> String {
         .unwrap_or_default()
 }
 
-fn currency(asset: &str) -> &str {
+fn currency(asset: &str) -> &'static str {
     if asset == "USDT" {
         "CNY"
     } else {
@@ -116,7 +132,45 @@ fn money_color(value: f64) -> Color32 {
 }
 
 fn action(label: impl Into<String>) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(label.into()).color(BUTTON_TEXT)).fill(Color32::from_gray(21))
+    egui::Button::new(RichText::new(label.into()).color(BUTTON_TEXT))
+        .fill(BUTTON_FILL)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(8.0)
+}
+
+fn primary_action(label: impl Into<String>) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(label.into()).color(INK))
+        .fill(PRIMARY_FILL)
+        .stroke(Stroke::new(1.0_f32, PRIMARY_BORDER))
+        .corner_radius(8.0)
+}
+
+fn seg_button(label: impl Into<String>, selected: bool) -> egui::Button<'static> {
+    if selected {
+        egui::Button::new(RichText::new(label.into()).color(INK))
+            .fill(ELEVATED)
+            .stroke(Stroke::new(1.0_f32, PRIMARY_BORDER))
+            .corner_radius(8.0)
+    } else {
+        egui::Button::new(RichText::new(label.into()).color(DIM))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(8.0)
+    }
+}
+
+fn pill_action(label: impl Into<String>, selected: bool) -> egui::Button<'static> {
+    if selected {
+        egui::Button::new(RichText::new(label.into()).size(11.0).color(INK))
+            .fill(PRIMARY_FILL)
+            .stroke(Stroke::new(1.0_f32, PRIMARY_BORDER))
+            .corner_radius(99.0)
+    } else {
+        egui::Button::new(RichText::new(label.into()).size(11.0).color(BUTTON_TEXT))
+            .fill(WELL)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .corner_radius(99.0)
+    }
 }
 
 fn fit_zoom(window: Vec2, chart_fullscreen: bool) -> f32 {
@@ -136,24 +190,30 @@ fn close_control(ui: &mut egui::Ui, rect: egui::Rect) -> bool {
     let response = ui.interact(rect, ui.id().with("close control"), egui::Sense::click());
     if response.hovered() {
         ui.painter()
-            .rect_filled(rect, 0, Color32::from_rgb(196, 43, 28));
+            .rect_filled(rect.shrink2(Vec2::new(4.0, 5.0)), 7.0, Color32::from_rgb(176, 54, 64));
     }
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         "×",
-        egui::FontId::proportional(17.0),
-        BUTTON_TEXT,
+        egui::FontId::proportional(16.0),
+        if response.hovered() { INK } else { DIM },
     );
     response.on_hover_text("关闭").clicked()
 }
 
 fn popup_frame() -> Frame {
     Frame::new()
-        .fill(BG)
-        .corner_radius(10)
-        .inner_margin(16)
+        .fill(CARD)
+        .corner_radius(14)
+        .inner_margin(18)
         .stroke(Stroke::new(1.0_f32, PANEL_BORDER))
+        .shadow(egui::Shadow {
+            offset: [0, 12],
+            blur: 28,
+            spread: 0,
+            color: Color32::from_black_alpha(120),
+        })
 }
 
 fn popup_header(ui: &mut egui::Ui, rect: egui::Rect, title: &str) -> bool {
@@ -207,82 +267,193 @@ fn show_trend_summary(ui: &mut egui::Ui, summary: analysis::Synthesis) {
             }
         });
     ui.add_space(SECTION_GAP);
-    ui.strong("成交量热力图");
+    ui.strong("成交量热力图（1 秒看懂多空筹码）");
     let Some(heat) = summary.heat else {
         ui.label("成交量历史不足或价格区间过窄。");
         return;
     };
-    let (buy_label, sell_label, source) = if heat.exact_side {
-        (
-            "主动买入",
-            "主动卖出",
-            "按交易所主动成交量拆分，再按 K 线收盘价分区。",
-        )
-    } else {
-        (
-            "多方参考 · 上涨 K",
-            "空方参考 · 下跌 K",
-            "交易所未提供主动买卖拆分。按每根 K 线涨跌归类，开收相同归入平盘。",
-        )
-    };
-    ui.label(
-        RichText::new(format!("最近最多 40 根已收盘 K 线。{source}"))
-            .small()
-            .color(DIM),
-    );
-    let peak = heat
+    let (total_buy, total_sell, _) = heat
         .bands
         .iter()
-        .map(|band| band.buy.max(band.sell))
-        .fold(0.0_f64, f64::max);
-    egui::Grid::new("volume heat by price")
-        .striped(true)
-        .spacing([14.0, 9.0])
+        .fold((0.0, 0.0, 0.0), |(b, s, f), band| {
+            (b + band.buy, s + band.sell, f + band.flat)
+        });
+    let buy_sell_sum = (total_buy + total_sell).max(1e-12);
+    let buy_pct = 100.0 * total_buy / buy_sell_sum;
+    let sell_pct = 100.0 - buy_pct;
+    let peak_idx = heat
+        .bands
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.volume().total_cmp(&b.volume()))
+        .map(|(i, _)| i);
+    let peak_vol = peak_idx.map_or(0.0, |i| heat.bands[i].volume());
+
+    // 1-second plain-English verdict card + Buy/Sell tug-of-war bar.
+    Frame::new()
+        .fill(WELL)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(10)
+        .inner_margin(10)
         .show(ui, |ui| {
-            ui.strong("收盘价区间");
-            ui.colored_label(GAIN, buy_label);
-            ui.colored_label(LOSS, sell_label);
-            if !heat.exact_side {
-                ui.label("平盘量");
+            let (power_text, power_color) = if buy_pct >= 54.0 {
+                (format!("买盘占优（买 {buy_pct:.0}% vs 卖 {sell_pct:.0}%）"), GAIN)
+            } else if sell_pct >= 54.0 {
+                (format!("卖盘占优（卖 {sell_pct:.0}% vs 买 {buy_pct:.0}%）"), LOSS)
+            } else {
+                (format!("多空势均力敌（买 {buy_pct:.0}% vs 卖 {sell_pct:.0}%）"), INK)
+            };
+            ui.label(RichText::new(power_text).strong().color(power_color));
+            let (bar_rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width().min(420.0), 10.0), egui::Sense::hover());
+            let split_x = bar_rect.left() + bar_rect.width() * (buy_pct as f32 / 100.0).clamp(0.0, 1.0);
+            ui.painter().rect_filled(bar_rect, 5.0, LOSS);
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(bar_rect.min, egui::pos2(split_x, bar_rect.bottom())),
+                5.0,
+                GAIN,
+            );
+            if let Some(poc) = peak_idx.map(|i| &heat.bands[i]) {
+                let (pos_note, pos_color) = if heat.last_close > poc.high {
+                    (
+                        format!(
+                            "结论：现价站在主力密集区（{}–{}）上方，下方承接较强。",
+                            chart::price(poc.low),
+                            chart::price(poc.high)
+                        ),
+                        GAIN,
+                    )
+                } else if heat.last_close < poc.low {
+                    (
+                        format!(
+                            "结论：现价压在主力密集区（{}–{}）下方，上方套牢压力较大。",
+                            chart::price(poc.low),
+                            chart::price(poc.high)
+                        ),
+                        LOSS,
+                    )
+                } else {
+                    (
+                        format!(
+                            "结论：现价正在主力密集区（{}–{}）内拉锯，等待选方向。",
+                            chart::price(poc.low),
+                            chart::price(poc.high)
+                        ),
+                        INK,
+                    )
+                };
+                ui.add_space(4.0);
+                ui.label(RichText::new(pos_note).color(pos_color));
             }
+        });
+
+    ui.add_space(6.0);
+    // Simplified single stacked bar per price level: green (buy) + blue (sell), total length =筹码厚度.
+    egui::Grid::new("volume heat simple")
+        .striped(true)
+        .spacing([12.0, 7.0])
+        .show(ui, |ui| {
+            ui.label(RichText::new("价格带").small().color(DIM));
+            ui.label(RichText::new("筹码分布（绿买 / 蓝卖）").small().color(DIM));
+            ui.label(RichText::new("占比").small().color(DIM));
+            ui.label(RichText::new("一看就懂").small().color(DIM));
             ui.end_row();
-            for band in heat.bands {
-                ui.label(format!(
-                    "{}–{}",
-                    chart::price(band.low),
-                    chart::price(band.high)
+            for (idx, band) in heat.bands.iter().enumerate() {
+                let is_poc = peak_idx == Some(idx);
+                let is_here = heat.last_close >= band.low && heat.last_close <= band.high;
+                let range_text = format!("{}–{}", chart::price(band.low), chart::price(band.high));
+                ui.label(
+                    RichText::new(range_text)
+                        .color(if is_here || is_poc { INK } else { DIM }),
+                );
+                let band_vol = band.volume();
+                let frac = if peak_vol > 0.0 {
+                    (band_vol / peak_vol) as f32
+                } else {
+                    0.0
+                };
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(176.0, 12.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 4.0, WELL);
+                let fill_w = (rect.width() * frac).max(if band_vol > 0.0 { 2.0 } else { 0.0 });
+                let buy_w = if band_vol > 0.0 {
+                    fill_w * (band.buy / band_vol) as f32
+                } else {
+                    0.0
+                };
+                let sell_w = if band_vol > 0.0 {
+                    fill_w * (band.sell / band_vol) as f32
+                } else {
+                    0.0
+                };
+                if buy_w > 0.0 {
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(rect.min, Vec2::new(buy_w, rect.height())),
+                        3.0,
+                        GAIN,
+                    );
+                }
+                if sell_w > 0.0 {
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            egui::pos2(rect.left() + buy_w, rect.top()),
+                            Vec2::new(sell_w, rect.height()),
+                        ),
+                        3.0,
+                        LOSS,
+                    );
+                }
+                let flat_w = (fill_w - buy_w - sell_w).max(0.0);
+                if flat_w > 0.5 {
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            egui::pos2(rect.left() + buy_w + sell_w, rect.top()),
+                            Vec2::new(flat_w, rect.height()),
+                        ),
+                        3.0,
+                        MUTED,
+                    );
+                }
+                resp.on_hover_text(format!(
+                    "买 {} / 卖 {}（总 {}）",
+                    chart::price(band.buy),
+                    chart::price(band.sell),
+                    chart::price(band_vol)
                 ));
-                for (value, color) in [(band.buy, GAIN), (band.sell, LOSS)] {
-                    ui.horizontal(|ui| {
-                        let intensity = if peak > 0.0 {
-                            (value / peak) as f32
-                        } else {
-                            0.0
-                        };
-                        ui.add(
-                            egui::ProgressBar::new(intensity)
-                                .desired_width(82.0)
-                                .desired_height(10.0)
-                                .fill(color),
-                        );
-                        ui.label(
-                            RichText::new(format!("{:.1}%", 100.0 * value / heat.total))
-                                .color(color),
-                        );
-                    })
-                    .response
-                    .on_hover_text(format!("币种成交量 {}", chart::price(value)));
-                }
-                if !heat.exact_side {
-                    ui.label(format!("{:.1}%", 100.0 * band.flat / heat.total));
-                }
+
+                ui.label(
+                    RichText::new(format!("{:.0}%", 100.0 * band_vol / heat.total))
+                        .color(if is_poc { INK } else { DIM }),
+                );
+                let (tag, tag_color) = if is_poc && is_here {
+                    ("★ 主力区 · 现价", GAIN)
+                } else if is_poc {
+                    ("★ 主力密集区", PRIMARY_BORDER)
+                } else if is_here {
+                    ("● 当前现价", INK)
+                } else if band.buy > band.sell * 1.25 {
+                    ("买盘托底", GAIN)
+                } else if band.sell > band.buy * 1.25 {
+                    ("卖盘偏重", LOSS)
+                } else {
+                    ("筹码一般", MUTED)
+                };
+                ui.label(RichText::new(tag).small().color(tag_color));
                 ui.end_row();
             }
         });
+    ui.add_space(3.0);
     ui.label(
-        RichText::new("百分比以整个窗口的成交量为基数。")
-            .small()
-            .color(DIM),
+        RichText::new(format!(
+            "绿条=买盘托底 · 蓝条=卖盘压制 · 条越长说明该价位筹码越厚（支撑或阻力越强）。{}",
+            if heat.exact_side {
+                "数据来自交易所主动成交量。"
+            } else {
+                "按 K 线涨跌归类估算。"
+            }
+        ))
+        .small()
+        .color(MUTED),
     );
 }
 
@@ -303,13 +474,66 @@ impl Board {
     }
 
     fn panel(&self, x: f32, y: f32, width: f32, height: f32) {
+        let rect = self.rect(x, y, width, height);
+        // Subtle ambient elevation shadow + Bento hairline + top specular rim.
+        self.painter.rect_filled(
+            rect.translate(Vec2::new(0.0, 2.0)),
+            14.0,
+            Color32::from_black_alpha(52),
+        );
         self.painter.rect(
-            self.rect(x, y, width, height),
-            10,
+            rect,
+            14.0,
             CARD,
-            Stroke::new(1.0_f32, Color32::from_gray(55)),
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
             egui::StrokeKind::Inside,
         );
+        let inset = 14.0_f32.min(rect.width() * 0.25);
+        self.painter.line_segment(
+            [
+                egui::pos2(rect.left() + inset, rect.top() + 1.0),
+                egui::pos2(rect.right() - inset, rect.top() + 1.0),
+            ],
+            Stroke::new(1.0_f32, SPECULAR),
+        );
+    }
+
+    fn recessed(&self, x: f32, y: f32, width: f32, height: f32, radius: f32) {
+        let rect = self.rect(x, y, width, height);
+        self.painter.rect(
+            rect,
+            radius,
+            WELL,
+            Stroke::new(1.0_f32, Color32::from_rgb(40, 42, 56)),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    fn dot(&self, x: f32, y: f32, radius: f32, color: Color32) {
+        let p = self.pos(x, y);
+        self.painter.circle_filled(
+            p,
+            radius + 2.2,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 36),
+        );
+        self.painter.circle_filled(p, radius, color);
+    }
+
+    fn pill(&self, x: f32, y: f32, text: &str, text_color: Color32, border_color: Color32) {
+        let galley =
+            self.painter
+                .layout_no_wrap(text.into(), egui::FontId::proportional(10.5), text_color);
+        let pos = self.pos(x, y);
+        let pad = Vec2::new(8.0, 3.0);
+        let rect = egui::Rect::from_min_size(pos, galley.size() + pad * 2.0);
+        self.painter.rect(
+            rect,
+            99.0,
+            WELL,
+            Stroke::new(1.0_f32, border_color),
+            egui::StrokeKind::Inside,
+        );
+        self.painter.galley(pos + pad, galley, text_color);
     }
 
     fn text(&self, x: f32, y: f32, text: impl ToString, size: f32, color: Color32) {
@@ -322,7 +546,7 @@ impl Board {
         );
     }
 
-    fn detail(&self, x: f32, y: f32, mut value: String, color: Color32) {
+    fn detail(&self, x: f32, y: f32, value: String, color: Color32) {
         for size in [12.0, 11.0, 10.0] {
             let galley =
                 self.painter
@@ -332,17 +556,19 @@ impl Board {
                 return;
             }
         }
-        while !value.is_empty() {
-            value.pop();
-            let shortened = format!("{value}…");
-            let galley =
-                self.painter
-                    .layout_no_wrap(shortened, egui::FontId::proportional(10.0), color);
-            if galley.size().x <= 204.0 {
-                self.painter.galley(self.pos(x, y), galley, color);
-                return;
-            }
-        }
+        // Single-pass native ellipsis truncation instead of O(L^2) char-by-char re-layout.
+        let mut job = egui::text::LayoutJob::single_section(
+            value,
+            egui::TextFormat::simple(egui::FontId::proportional(10.0), color),
+        );
+        job.wrap = egui::text::TextWrapping {
+            max_width: 204.0,
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        let galley = self.painter.layout_job(job);
+        self.painter.galley(self.pos(x, y), galley, color);
     }
 
     fn line(&self, points: &[(f32, f32)], color: Color32, width: f32) {
@@ -354,53 +580,57 @@ impl Board {
     fn coin(&self, asset: &str, x: f32, y: f32) {
         let p = self.pos(x, y);
         let point = |dx: f32, dy: f32| p + Vec2::new(dx, dy);
-        self.painter.circle_filled(p, 12.0, INK);
+        // Machined dark medallion matching the Bento reference circular badges.
+        self.painter.circle_filled(p, 13.0, WELL);
+        self.painter.circle_filled(p, 11.5, ELEVATED);
+        self.painter
+            .circle_stroke(p, 12.0, Stroke::new(1.0_f32, PANEL_BORDER));
         let polygon = |coords: &[(f32, f32)]| {
             self.painter.add(egui::Shape::convex_polygon(
                 coords.iter().map(|&(a, b)| point(a, b)).collect(),
-                CARD,
+                INK,
                 Stroke::NONE,
             ));
         };
         let line = |coords: &[(f32, f32)], width| {
             self.painter.add(egui::Shape::line(
                 coords.iter().map(|&(a, b)| point(a, b)).collect(),
-                Stroke::new(width, CARD),
+                Stroke::new(width, INK),
             ));
         };
         match asset {
             "ETH" => {
-                polygon(&[(0.0, -9.0), (5.0, 0.0), (0.0, 3.0), (-5.0, 0.0)]);
-                polygon(&[(-5.0, 2.0), (0.0, 5.0), (5.0, 2.0), (0.0, 9.0)]);
+                polygon(&[(0.0, -7.5), (4.5, 0.0), (0.0, 2.5), (-4.5, 0.0)]);
+                polygon(&[(-4.5, 1.8), (0.0, 4.5), (4.5, 1.8), (0.0, 7.5)]);
             }
             "BNB" => {
-                for dx in [-6.0, 0.0, 6.0] {
-                    polygon(&[(dx, -2.0), (dx + 2.0, 0.0), (dx, 2.0), (dx - 2.0, 0.0)]);
+                for dx in [-5.2, 0.0, 5.2] {
+                    polygon(&[(dx, -1.8), (dx + 1.8, 0.0), (dx, 1.8), (dx - 1.8, 0.0)]);
                 }
-                line(&[(-4.0, -2.0), (0.0, -6.0), (4.0, -2.0)], 2.0_f32);
-                line(&[(-4.0, 2.0), (0.0, 6.0), (4.0, 2.0)], 2.0_f32);
+                line(&[(-3.5, -1.8), (0.0, -5.2), (3.5, -1.8)], 1.7_f32);
+                line(&[(-3.5, 1.8), (0.0, 5.2), (3.5, 1.8)], 1.7_f32);
             }
             "NEAR" => line(
                 &[
-                    (-6.0, 5.0),
-                    (-6.0, -6.0),
-                    (6.0, 6.0),
-                    (6.0, -6.0),
-                    (2.0, -2.0),
+                    (-5.0, 4.5),
+                    (-5.0, -5.0),
+                    (5.0, 5.0),
+                    (5.0, -5.0),
+                    (1.5, -1.5),
                 ],
-                2.0_f32,
+                1.7_f32,
             ),
             "WLD" => {
                 self.painter
-                    .circle_stroke(p, 7.0, Stroke::new(1.5_f32, CARD));
-                line(&[(-7.0, 0.0), (7.0, 0.0)], 1.3_f32);
-                line(&[(-3.0, -6.0), (-3.0, 6.0)], 1.2_f32);
-                line(&[(3.0, -6.0), (3.0, 6.0)], 1.2_f32);
+                    .circle_stroke(p, 6.2, Stroke::new(1.3_f32, INK));
+                line(&[(-6.2, 0.0), (6.2, 0.0)], 1.2_f32);
+                line(&[(-2.6, -5.2), (-2.6, 5.2)], 1.1_f32);
+                line(&[(2.6, -5.2), (2.6, 5.2)], 1.1_f32);
             }
             "USDT" => {
-                line(&[(-6.0, -5.0), (6.0, -5.0)], 2.0_f32);
-                line(&[(0.0, -5.0), (0.0, 7.0)], 2.0_f32);
-                line(&[(-7.0, 0.0), (7.0, 0.0)], 1.2_f32);
+                line(&[(-5.2, -4.5), (5.2, -4.5)], 1.8_f32);
+                line(&[(0.0, -4.5), (0.0, 6.0)], 1.8_f32);
+                line(&[(-6.0, 0.0), (6.0, 0.0)], 1.1_f32);
             }
             _ => {
                 let symbol = if asset == "BTC" {
@@ -412,8 +642,8 @@ impl Board {
                     p,
                     egui::Align2::CENTER_CENTER,
                     symbol,
-                    egui::FontId::proportional(if asset == "BTC" { 19.0 } else { 13.0 }),
-                    CARD,
+                    egui::FontId::proportional(if asset == "BTC" { 15.0 } else { 12.0 }),
+                    INK,
                 );
             }
         }
@@ -515,7 +745,28 @@ impl Draft {
             for (key, _) in FIELDS {
                 row.remove(key);
             }
-            row.remove("accounts");
+            // Preserve unknown accounts and unknown fields instead of wiping the whole "accounts" object.
+            if let Some(accounts) = row.get_mut("accounts").and_then(Value::as_object_mut) {
+                for acc in ACCOUNTS {
+                    match accounts.get_mut(acc) {
+                        Some(Value::Number(_)) => {
+                            accounts.remove(acc);
+                        }
+                        Some(Value::Object(map)) => {
+                            for (key, _) in FIELDS {
+                                map.remove(key);
+                            }
+                            if map.is_empty() {
+                                accounts.remove(acc);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if accounts.is_empty() {
+                    row.remove("accounts");
+                }
+            }
         }
         for ((asset, account, field), value) in &self.fields {
             if value.trim().is_empty() {
@@ -588,9 +839,12 @@ fn holding_cards_bottom(count: usize) -> f32 {
 struct WyckoffSnapshot {
     asset: String,
     requested: String,
+    period: Period,
     source: String,
+    bars: Vec<market::Candle>,
     reading: wyckoff::Reading,
     received: Instant,
+    updated_stamp: i64,
 }
 
 struct Diary {
@@ -601,10 +855,14 @@ struct Diary {
     holding_notice: String,
     scroll_to_holding: bool,
     config: Value,
+    cache: model::PortfolioCache,
     config_error: Option<String>,
     notice: Option<String>,
     selection: Arc<Mutex<Selection>>,
+    stop: Arc<AtomicBool>,
     rx: mpsc::Receiver<Event>,
+    system_font_rx: Option<mpsc::Receiver<Vec<u8>>>,
+    base_fonts: FontDefinitions,
     preferred: String,
     actual: String,
     view: String,
@@ -657,44 +915,74 @@ impl Diary {
                 .or_default()
                 .extend(["noto-sc".into(), "noto-sc-chart".into()]);
         }
-        let system_fonts = [
-            "C:/Windows/Fonts/msyh.ttc",
-            "/System/Library/Fonts/PingFang.ttc",
-            "/System/Library/Fonts/LanguageSupport/PingFang.ttc",
-            "/System/Library/Fonts/STHeiti Medium.ttc",
-        ];
-        if let Some(data) = system_fonts
-            .into_iter()
-            .find_map(|path| std::fs::read(path).ok())
-        {
-            fonts
-                .font_data
-                .insert("system-cjk".into(), Arc::new(FontData::from_owned(data)));
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .push("system-cjk".into());
-        }
-        ctx.set_fonts(fonts);
+        ctx.set_fonts(fonts.clone());
+        let (font_tx, font_rx) = mpsc::channel();
+        let font_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let system_fonts = [
+                "C:/Windows/Fonts/msyh.ttc",
+                "/System/Library/Fonts/PingFang.ttc",
+                "/System/Library/Fonts/LanguageSupport/PingFang.ttc",
+                "/System/Library/Fonts/STHeiti Medium.ttc",
+            ];
+            if let Some(data) = system_fonts
+                .into_iter()
+                .find_map(|path| std::fs::read(path).ok())
+            {
+                if font_tx.send(data).is_ok() {
+                    font_ctx.request_repaint();
+                }
+            }
+        });
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = BG;
-        visuals.window_fill = BG;
-        visuals.extreme_bg_color = Color32::from_rgb(28, 29, 32);
-        visuals.widgets.inactive.bg_fill = Color32::from_gray(21);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(48, 49, 54);
+        visuals.window_fill = CARD;
+        visuals.window_corner_radius = egui::CornerRadius::same(12);
+        visuals.window_stroke = Stroke::new(1.0_f32, PANEL_BORDER);
+        visuals.extreme_bg_color = WELL;
+        visuals.faint_bg_color = Color32::from_rgb(25, 26, 36);
+        visuals.widgets.noninteractive.bg_fill = CARD;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+        visuals.widgets.noninteractive.fg_stroke.color = DIM;
+        visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(8);
+        visuals.widgets.inactive.bg_fill = BUTTON_FILL;
+        visuals.widgets.inactive.weak_bg_fill = BUTTON_FILL;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
         visuals.widgets.inactive.fg_stroke.color = BUTTON_TEXT;
-        visuals.widgets.hovered.fg_stroke.color = BUTTON_TEXT;
-        visuals.widgets.active.fg_stroke.color = BUTTON_TEXT;
-        visuals.selection.stroke.color = BUTTON_TEXT;
+        visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
+        visuals.widgets.hovered.bg_fill = ELEVATED;
+        visuals.widgets.hovered.weak_bg_fill = ELEVATED;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(92, 98, 128));
+        visuals.widgets.hovered.fg_stroke.color = INK;
+        visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
+        visuals.widgets.active.bg_fill = PRIMARY_FILL;
+        visuals.widgets.active.weak_bg_fill = PRIMARY_FILL;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, PRIMARY_BORDER);
+        visuals.widgets.active.fg_stroke.color = INK;
+        visuals.widgets.active.corner_radius = egui::CornerRadius::same(8);
+        visuals.widgets.open.bg_fill = ELEVATED;
+        visuals.widgets.open.weak_bg_fill = ELEVATED;
+        visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, PRIMARY_BORDER);
+        visuals.widgets.open.fg_stroke.color = INK;
+        visuals.widgets.open.corner_radius = egui::CornerRadius::same(8);
+        visuals.selection.bg_fill = PRIMARY_FILL;
+        visuals.selection.stroke = Stroke::new(1.0_f32, PRIMARY_BORDER);
+        visuals.popup_shadow = egui::Shadow {
+            offset: [0, 8],
+            blur: 20,
+            spread: 0,
+            color: Color32::from_black_alpha(110),
+        };
         ctx.set_theme(egui::Theme::Dark);
         ctx.set_visuals(visuals);
         let (config, config_error) = match model::load() {
             Ok(value) => (value, None),
             Err(e) => (json!({}), Some(format!("本机配置读取失败：{e}"))),
         };
+        let mut cache = model::PortfolioCache::default();
+        cache.rebuild(&config);
         let preferred = model::preferred(&config).to_owned();
-        let assets = model::assets(&config);
+        let assets = cache.assets.clone();
         let chart_asset = config["_chart_asset"]
             .as_str()
             .filter(|asset| model::valid_asset(asset))
@@ -713,7 +1001,8 @@ impl Diary {
             chart_revision: 0,
             chart_period,
         }));
-        let rx = market::start(selection.clone(), ctx.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let rx = market::start(selection.clone(), stop.clone(), ctx.clone());
         Self {
             purchase: None,
             wyckoff: [None, None, None],
@@ -722,10 +1011,14 @@ impl Diary {
             holding_notice: String::new(),
             scroll_to_holding: false,
             config,
+            cache,
             config_error,
             notice: None,
             selection,
+            stop,
             rx,
+            system_font_rx: Some(font_rx),
+            base_fonts: fonts,
             preferred,
             actual: String::new(),
             view: String::new(),
@@ -790,9 +1083,11 @@ impl Diary {
                         self.preferred, self.actual
                     )
                 };
-                let mut selection = self.selection.lock().unwrap();
+                let mut selection = lock_mut(&self.selection);
                 selection.actual = self.actual.clone();
                 selection.chart_revision += u64::from(source_changed);
+                drop(selection);
+                self.refresh_wyckoff_live();
             }
             Event::Error(preferred) if preferred == self.preferred => {
                 self.status = "报价未更新，正在重试".into()
@@ -812,15 +1107,30 @@ impl Diary {
                 asset,
                 requested,
                 index,
+                period,
                 source,
-                reading,
+                mut bars,
+                mut reading,
             } if asset == self.chart_asset && requested == self.wyckoff_market() => {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                if let (Some(live_price), Some(last)) = (
+                    self.quotes.get(&asset).map(|q| q.price),
+                    bars.last_mut(),
+                ) {
+                    last.close = live_price;
+                    last.high = last.high.max(live_price);
+                    last.low = last.low.min(live_price);
+                    reading = wyckoff::read_live(&bars, period.duration_ms(), now_ms);
+                }
                 self.wyckoff[index] = Some(WyckoffSnapshot {
                     asset,
                     requested,
+                    period,
                     source,
+                    bars,
                     reading,
                     received: Instant::now(),
+                    updated_stamp: now_ms,
                 });
             }
             Event::Chart {
@@ -830,7 +1140,7 @@ impl Diary {
                 asset,
                 candles,
             } if asset == self.chart_asset
-                && revision == self.selection.lock().unwrap().chart_revision
+                && revision == lock_mut(&self.selection).chart_revision
                 && &requested
                     == if self.actual.is_empty() {
                         &self.preferred
@@ -854,14 +1164,14 @@ impl Diary {
                     return;
                 }
             }
-            self.config = next;
+            self.set_config(next);
             self.preferred = view.clone();
             self.actual.clear();
             self.quotes.clear();
             self.supplemental.clear();
             self.chart.clear();
             self.status = format!("正在连接 {}…", self.preferred);
-            let mut selection = self.selection.lock().unwrap();
+            let mut selection = lock_mut(&self.selection);
             selection.preferred = self.preferred.clone();
             selection.actual.clear();
             selection.chart_revision += 1;
@@ -871,31 +1181,17 @@ impl Diary {
         self.collapse_holding();
     }
 
-    fn scoped_assets(&self) -> Vec<String> {
-        model::assets(&self.config)
-            .into_iter()
-            .filter(|asset| {
-                let row = &self.config[asset];
-                self.view.is_empty()
-                    || !model::account_record(row, &self.view)
-                        .as_object()
-                        .unwrap()
-                        .is_empty()
-                    || model::purchases(row).any(|trade| trade.account == self.view)
-                    || (asset == "USDT"
-                        && model::number(&self.config["_balances"], &self.view).is_some())
-            })
-            .collect()
+    fn set_config(&mut self, next: Value) {
+        self.config = next;
+        self.cache.rebuild(&self.config);
     }
 
-    fn record(&self, asset: &str) -> Value {
-        let mut record = model::shown_position(&self.config[asset], &self.view);
-        if asset == "USDT" && !self.view.is_empty() && model::quantity(&record).is_none() {
-            if let Some(qty) = model::number(&self.config["_balances"], &self.view) {
-                record["quantity"] = json!(qty);
-            }
-        }
-        record
+    fn scoped_assets(&self) -> Vec<String> {
+        self.cache.scoped_assets(&self.view)
+    }
+
+    fn record(&self, asset: &str) -> model::Position {
+        self.cache.record(asset, &self.view)
     }
 
     fn page_assets(&mut self) -> (Vec<String>, usize) {
@@ -944,7 +1240,7 @@ impl Diary {
         let tile_width = (available / columns as f32).min(134.0).floor();
         let has_value = assets.iter().any(|asset| {
             let record = self.record(asset);
-            model::number(&record, "cost").is_none() && model::quantity(&record).is_some()
+            record.cost.is_none() && record.quantity.is_some()
         });
         let tile_height = if has_value { 76.0 } else { 61.0 };
         MiniLayout {
@@ -1061,12 +1357,39 @@ impl Diary {
                 window.top() + TITLE_HEIGHT,
             ),
         );
+        // Subtle Bento chrome: three minimalist header dots + live status indicator + crisp hairline.
+        for i in 0..3 {
+            ui.painter().circle_filled(
+                window.min + Vec2::new(16.0 + i as f32 * 10.0, 17.0),
+                2.5,
+                Color32::from_rgb(56, 60, 78),
+            );
+        }
+        let live_color = if !self.actual.is_empty() {
+            if self.actual == self.preferred {
+                GAIN
+            } else {
+                LOSS
+            }
+        } else {
+            MUTED
+        };
+        ui.painter().circle_filled(
+            window.min + Vec2::new(56.0, 17.0),
+            3.0,
+            live_color,
+        );
         ui.painter().text(
-            window.min + Vec2::new(14.0, 17.0),
+            window.min + Vec2::new(66.0, 17.0),
             egui::Align2::LEFT_CENTER,
-            format!("{NAME} · {source} 现货行情{fallback}"),
-            egui::FontId::proportional(12.0),
+            format!("{NAME}  ·  {source} 现货行情{fallback}"),
+            egui::FontId::proportional(11.5),
             DIM,
+        );
+        ui.painter().hline(
+            window.x_range(),
+            window.top() + TITLE_HEIGHT - 1.0,
+            Stroke::new(1.0_f32, Color32::from_rgb(31, 33, 45)),
         );
         let response = ui.interact(
             drag,
@@ -1096,14 +1419,18 @@ impl Diary {
                 egui::Sense::click(),
             );
             if control.hovered() {
-                ui.painter().rect_filled(rect, 0, Color32::from_gray(70));
+                ui.painter().rect_filled(
+                    rect.shrink2(Vec2::new(4.0, 5.0)),
+                    7.0,
+                    ELEVATED,
+                );
             }
             ui.painter().text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 glyph,
-                egui::FontId::proportional(17.0),
-                BUTTON_TEXT,
+                egui::FontId::proportional(15.0),
+                if control.hovered() { INK } else { DIM },
             );
             if control.clicked() {
                 match index {
@@ -1142,7 +1469,7 @@ impl Diary {
         self.chart_asset = base.into();
         self.chart.clear();
         {
-            let mut selection = self.selection.lock().unwrap();
+            let mut selection = lock_mut(&self.selection);
             selection.chart_asset = base.into();
             selection.chart_revision += 1;
         }
@@ -1156,7 +1483,7 @@ impl Diary {
         self.chart_period = period;
         self.chart.clear();
         {
-            let mut selection = self.selection.lock().unwrap();
+            let mut selection = lock_mut(&self.selection);
             selection.chart_period = period;
             selection.chart_revision += 1;
         }
@@ -1203,13 +1530,13 @@ impl Diary {
                         format!("{}/{}", self.chart_asset, currency(&self.chart_asset))
                     })
                     .show_ui(ui, |ui| {
-                        for asset in model::assets(&self.config) {
-                            let label = format!("{asset}/{}", currency(&asset));
+                        for asset in &self.cache.assets {
+                            let label = format!("{asset}/{}", currency(asset));
                             if ui
-                                .selectable_label(asset == self.chart_asset, label)
+                                .selectable_label(*asset == self.chart_asset, label)
                                 .clicked()
                             {
-                                selected = Some(asset);
+                                selected = Some(asset.clone());
                             }
                         }
                     });
@@ -1277,12 +1604,22 @@ impl Diary {
             self.chart.zoom(zoom_in);
         }
         let plot = canvas.rect(16.0, 80.0, bounds.width() - 107.0, bounds.height() - 111.0);
-        let area = ui.interact(plot, ui.id().with("candlestick plot"), egui::Sense::hover());
+        let area = ui.interact(
+            plot,
+            ui.id().with("candlestick plot"),
+            egui::Sense::click_and_drag(),
+        );
         if area.hovered() {
             let scroll = ui.input(|input| input.raw_scroll_delta.y);
             if scroll != 0.0 {
                 self.chart.zoom(scroll > 0.0);
             }
+        }
+        if area.dragged() {
+            self.chart.pan(area.drag_delta().x, plot.width());
+        }
+        if area.double_clicked() {
+            self.chart.reset_zoom();
         }
         let mut period = self.chart_period;
         ui.scope_builder(
@@ -1425,31 +1762,32 @@ impl Diary {
         for x in [132.0, 370.0, 608.0] {
             canvas.panel(x, 129.0, 232.0, 72.0);
         }
-        canvas.text(146.0, 138.0, "人民币估值 · 四账户合计", 12.0, DIM);
+        canvas.dot(148.0, 144.0, 2.6, if self.unlocked { GAIN } else { MUTED });
+        canvas.text(156.0, 138.0, "人民币估值 · 四账户合计", 11.0, DIM);
         if self.unlocked {
-            let now = chrono::Utc::now().timestamp_millis();
+            let max_age = Duration::from_secs(60);
             let mut prices: HashMap<_, _> = self
                 .supplemental
                 .iter()
-                .filter(|(_, q)| now - q.stamp <= 60_000)
+                .filter(|(_, q)| q.received.elapsed() <= max_age)
                 .map(|(asset, q)| (asset.clone(), q.price))
                 .collect();
             prices.extend(
                 self.quotes
                     .iter()
-                    .filter(|(_, q)| now - q.stamp <= 60_000)
+                    .filter(|(_, q)| q.received.elapsed() <= max_age)
                     .map(|(asset, q)| (asset.clone(), q.price)),
             );
-            let (value, count, missing) = model::portfolio(&self.config, &prices, self.rate);
+            let (value, count, missing) = self.cache.portfolio(&prices, self.rate);
             let amount = match value {
                 Some(value) if value < 100.0 => format!("≈ ¥ {:.4} 万", value / 10_000.0),
                 Some(value) => format!("≈ ¥ {:.2} 万", value / 10_000.0),
                 None => "≈ ¥ — 万".into(),
             };
-            canvas.text(146.0, 156.0, amount, 19.0, INK);
+            canvas.text(146.0, 155.0, amount, 20.0, INK);
             canvas.text(
                 146.0,
-                183.0,
+                182.0,
                 if missing > 0 && count == 0 {
                     if self.rate.is_none() && !prices.contains_key("USDT") {
                         "等待人民币折算汇率".into()
@@ -1463,48 +1801,53 @@ impl Diary {
                 } else {
                     format!("已计入 {count} 个币种")
                 },
-                11.0,
-                DIM,
+                10.5,
+                MUTED,
             );
         } else {
-            canvas.text(146.0, 156.0, "****", 19.0, INK);
-            canvas.text(146.0, 183.0, "输入密码后查看", 11.0, DIM);
+            canvas.text(146.0, 156.0, "• • • •", 19.0, INK);
+            canvas.text(146.0, 182.0, "输入密码后查看估值", 10.5, MUTED);
         }
-        let now = chrono::Utc::now().timestamp_millis();
         let usdt = self
             .quotes
             .get("USDT")
             .into_iter()
             .chain(self.supplemental.get("USDT"))
-            .find(|quote| now - quote.stamp <= 60_000)
+            .find(|quote| quote.received.elapsed() <= Duration::from_secs(60))
             .map(|quote| quote.price)
             .or(self.rate);
-        canvas.text(384.0, 138.0, "USDT/CNY", 12.0, DIM);
-        canvas.text(384.0, 156.0, price_text("USDT", usdt), 19.0, INK);
-        canvas.text(384.0, 183.0, "人民币参考折算", 11.0, DIM);
+        canvas.dot(386.0, 144.0, 2.6, if usdt.is_some() { LOSS } else { MUTED });
+        canvas.text(394.0, 138.0, "USDT / CNY", 11.0, DIM);
+        canvas.text(384.0, 155.0, price_text("USDT", usdt), 20.0, INK);
+        canvas.text(384.0, 182.0, "人民币参考折算", 10.5, MUTED);
 
-        let (fear, date) = if let Some((score, caption, stamp)) = &self.fear {
-            let label = match caption.as_str() {
-                "Extreme Fear" => "极度恐慌",
-                "Fear" => "恐慌",
-                "Neutral" => "中性",
-                "Greed" => "贪婪",
-                "Extreme Greed" => "极度贪婪",
-                _ => "未知",
+        let (fear, date, fear_dot) = if let Some((score, caption, stamp)) = &self.fear {
+            let (label, dot_color) = match caption.as_str() {
+                "Extreme Fear" => ("极度恐慌", ALERT),
+                "Fear" => ("恐慌", LOSS),
+                "Neutral" => ("中性", DIM),
+                "Greed" => ("贪婪", GAIN),
+                "Extreme Greed" => ("极度贪婪", GAIN),
+                _ => ("未知", MUTED),
             };
             (
                 format!("{score}/100  {label}"),
                 format!("Alternative.me · {}", beijing(*stamp * 1000, "%m-%d")),
+                dot_color,
             )
         } else {
-            ("读取中…".into(), "Alternative.me · 每日".into())
+            ("读取中…".into(), "Alternative.me · 每日".into(), MUTED)
         };
-        canvas.text(622.0, 138.0, "恐慌贪婪指数", 12.0, DIM);
-        canvas.text(622.0, 156.0, fear, 19.0, INK);
-        canvas.text(622.0, 183.0, date, 11.0, DIM);
+        canvas.dot(624.0, 144.0, 2.6, fear_dot);
+        canvas.text(632.0, 138.0, "恐慌贪婪指数", 11.0, DIM);
+        canvas.text(622.0, 155.0, fear, 20.0, INK);
+        canvas.text(622.0, 182.0, date, 10.5, MUTED);
         let label = if self.unlocked { "隐藏" } else { "查看" };
         if ui
-            .put(canvas.rect(298.0, 154.0, 55.0, 22.0), action(label))
+            .put(
+                canvas.rect(298.0, 155.0, 54.0, 22.0),
+                pill_action(label, self.unlocked),
+            )
             .clicked()
         {
             if self.unlocked {
@@ -1519,50 +1862,52 @@ impl Diary {
 
     fn card(&self, canvas: &Board, asset: &str, x: f32, y: f32) {
         canvas.panel(x, y, 232.0, 130.0);
-        canvas.coin(asset, x + 25.0, y + 24.0);
+        canvas.coin(asset, x + 26.0, y + 24.0);
         canvas
             .painter
-            .with_clip_rect(canvas.rect(x + 45.0, y + 12.0, 128.0, 22.0))
+            .with_clip_rect(canvas.rect(x + 45.0, y + 12.0, 126.0, 22.0))
             .text(
-                canvas.pos(x + 45.0, y + 14.0),
+                canvas.pos(x + 45.0, y + 15.0),
                 egui::Align2::LEFT_TOP,
                 format!(
-                    "{asset}/{}{}",
+                    "{asset} / {}{}",
                     currency(asset),
                     if asset == "USDT" { " 参考" } else { "" }
                 ),
-                egui::FontId::proportional(13.0),
+                egui::FontId::proportional(12.5),
                 INK,
             );
         let position = self.record(asset);
         let price = self.quotes.get(asset).map(|q| q.price);
-        canvas.text(x + 13.0, y + 42.0, price_text(asset, price), 21.0, INK);
-        let average = model::number(&position, "average")
+        canvas.text(x + 14.0, y + 42.0, price_text(asset, price), 21.5, INK);
+        let average = position
+            .average
             .map(|v| format!("均价 {v:.4}"))
             .unwrap_or_else(|| "均价 —".into());
-        let value = model::quantity(&position).zip(price).map(|(q, p)| q * p);
-        let info = if model::number(&position, "cost").is_none() {
+        let value = position.quantity.zip(price).map(|(q, p)| q * p);
+        let info = if position.cost.is_none() {
             value
                 .map(|v| format!("市值 {v:.2} · {average}"))
                 .unwrap_or(average)
         } else {
             average
         };
-        canvas.detail(x + 13.0, y + 71.0, info, DIM);
-        let (profit, color) = model::pnl(&position, price)
+        canvas.detail(x + 14.0, y + 71.0, info, DIM);
+        let (profit, color) = position
+            .pnl(price)
             .map(|(value, ratio)| {
                 (
                     format!(
-                        "浮盈浮亏 {value:+.2} {}（{:+.2}%）",
+                        "浮盈亏 {value:+.2} {} ({:+.2}%)",
                         currency(asset),
                         ratio * 100.0
                     ),
                     money_color(value),
                 )
             })
-            .unwrap_or_else(|| ("浮盈浮亏 —".into(), DIM));
-        canvas.detail(x + 13.0, y + 88.0, profit, color);
-        let watch = model::number(&position, "watch");
+            .unwrap_or_else(|| ("浮盈亏 —".into(), MUTED));
+        canvas.detail(x + 14.0, y + 88.0, profit, color);
+        let watch = position.watch;
         let reached = watch
             .zip(price)
             .is_some_and(|(level, price)| price <= level);
@@ -1581,12 +1926,12 @@ impl Diary {
                 format!("观察价 {level:.4}{mark}")
             })
             .unwrap_or_else(|| "观察价 —".into());
-        canvas.detail(
-            x + 13.0,
-            y + 105.0,
-            label,
-            if reached { ALERT } else { DIM },
-        );
+        if reached {
+            canvas.dot(x + 18.0, y + 111.0, 2.5, ALERT);
+            canvas.detail(x + 26.0, y + 105.0, label, ALERT);
+        } else {
+            canvas.detail(x + 14.0, y + 105.0, label, MUTED);
+        }
     }
 
     fn wyckoff_market(&self) -> &str {
@@ -1597,41 +1942,105 @@ impl Diary {
         }
     }
 
+    fn refresh_wyckoff_live(&mut self) {
+        let Some(quote) = self.quotes.get(&self.chart_asset) else {
+            return;
+        };
+        let live_price = quote.price;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let market = self.wyckoff_market().to_owned();
+        for item in self.wyckoff.iter_mut().flatten() {
+            if item.asset != self.chart_asset || item.requested != market || item.bars.is_empty() {
+                continue;
+            }
+            if let Some(last) = item.bars.last_mut() {
+                last.close = live_price;
+                last.high = last.high.max(live_price);
+                last.low = last.low.min(live_price);
+            }
+            item.reading = wyckoff::read_live(&item.bars, item.period.duration_ms(), now_ms);
+            item.updated_stamp = now_ms;
+        }
+    }
+
     fn wyckoff_panel(&mut self, ui: &mut egui::Ui, canvas: &Board) {
         let snapshots = self.wyckoff.each_ref().map(|item| {
             item.as_ref().filter(|item| {
                 item.asset == self.chart_asset
                     && item.requested == self.wyckoff_market()
-                    && item.received.elapsed() <= Duration::from_secs(100)
+                    && item.received.elapsed() <= Duration::from_secs(45)
             })
         });
         let waiting = match self.chart_asset.as_str() {
             "" => "请在 K 线中选择币种",
             "USDT" => "折算行情缺少对应现货成交量",
-            _ => "等待已收盘量价数据",
+            _ => "等待实时量价数据",
         };
         let instrument = if self.chart_asset.is_empty() {
             String::new()
         } else {
             format!("{} / {}", self.chart_asset, currency(&self.chart_asset))
         };
+        let latest_stamp = snapshots.iter().flatten().map(|s| s.updated_stamp).max();
+        let live_price = self.quotes.get(&self.chart_asset).map(|q| q.price);
         canvas.panel(132.0, 50.0, 708.0, 264.0);
-        canvas.text(146.0, 55.0, "威科夫走势", 16.0, INK);
-        canvas.text(411.0, 57.0, instrument, 13.0, DIM);
+        canvas.text(148.0, 58.0, "威科夫走势", 15.5, INK);
+        if !instrument.is_empty() {
+            canvas.pill(238.0, 57.0, &instrument, BUTTON_TEXT, BORDER_SUBTLE);
+        }
+        if let Some(stamp) = latest_stamp {
+            canvas.dot(342.0, 67.0, 2.5, GAIN);
+            canvas.text(
+                350.0,
+                60.0,
+                format!("盘面实时 · {}", beijing(stamp, "%H:%M:%S")),
+                10.5,
+                DIM,
+            );
+        }
+        // Multi-timeframe (MTF) resonance verdict pill (Day = macro, 4H = swing, 1H = timing).
+        let biases = [
+            snapshots[0].map(|s| s.reading.bias),
+            snapshots[1].map(|s| s.reading.bias),
+            snapshots[2].map(|s| s.reading.bias),
+        ];
+        let (mtf_text, mtf_color) = match biases {
+            [Some(wyckoff::Bias::Up), Some(wyckoff::Bias::Up), Some(wyckoff::Bias::Up)] => {
+                ("三周期共振偏多", GAIN)
+            }
+            [Some(wyckoff::Bias::Down), Some(wyckoff::Bias::Down), Some(wyckoff::Bias::Down)] => {
+                ("三周期共振偏空", LOSS)
+            }
+            [_, Some(wyckoff::Bias::Up), Some(wyckoff::Bias::Up)] => ("大中周期偏多 · 顺势低吸", GAIN),
+            [_, Some(wyckoff::Bias::Down), Some(wyckoff::Bias::Down)] => ("大中周期偏空 · 防守为主", LOSS),
+            [Some(wyckoff::Bias::Up), _, Some(wyckoff::Bias::Down)] => ("大空小多 · 反弹防诱多", ALERT),
+            [Some(wyckoff::Bias::Down), _, Some(wyckoff::Bias::Up)] => ("大多小空 · 回调看承接", LOSS),
+            [Some(_), Some(_), Some(_)] => ("多周期分歧 · 观察结构", DIM),
+            _ => ("", MUTED),
+        };
+        if !mtf_text.is_empty() {
+            canvas.pill(
+                526.0,
+                57.0,
+                mtf_text,
+                mtf_color,
+                Color32::from_rgba_unmultiplied(mtf_color.r(), mtf_color.g(), mtf_color.b(), 110),
+            );
+        }
         if ui
             .put(
-                canvas.rect(718.0, 55.0, 108.0, ROW_HEIGHT),
-                action("趋势总览"),
+                canvas.rect(726.0, 56.0, 98.0, 26.0),
+                primary_action("趋势总览"),
             )
             .clicked()
         {
             self.analysis.method = analysis::Method::Synthesis;
             self.analysis.open = true;
         }
-        canvas.text(146.0, 82.0, "时间周期", 12.0, DIM);
-        canvas.text(333.0, 82.0, "方向判断", 12.0, DIM);
+        canvas.text(148.0, 86.0, "时间周期", 11.0, MUTED);
+        canvas.text(320.0, 86.0, "实时方向判断", 11.0, MUTED);
 
-        let rule = |y| canvas.line(&[(146.0, y), (826.0, y)], BG, 1.0);
+        let rule = |y| canvas.line(&[(148.0, y), (824.0, y)], Color32::from_rgb(40, 42, 56), 1.0);
         for (i, (title, period)) in [
             ("未来 24 小时", "1小时K"),
             ("未来 3–7 天", "4小时K"),
@@ -1641,16 +2050,16 @@ impl Diary {
         .enumerate()
         {
             let y = 112.0 + i as f32 * 27.0;
-            rule(y - 4.0);
-            canvas.text(146.0, y, title, 13.0, INK);
-            let (text, color) = if let Some(item) = snapshots[i] {
+            rule(y - 5.0);
+            canvas.text(148.0, y, title, 12.5, BUTTON_TEXT);
+            let (text, color, dot_color) = if let Some(item) = snapshots[i] {
                 let reading = &item.reading;
                 let color = match reading.bias {
                     wyckoff::Bias::Up => GAIN,
                     wyckoff::Bias::Down => LOSS,
                     wyckoff::Bias::Neutral => INK,
                 };
-                let range = if i == 1 && reading.volume_ratio.is_some() {
+                let range = if i == 1 && reading.volume_ratio.is_some() && !reading.live {
                     reading
                         .range
                         .map(|(low, high)| {
@@ -1661,117 +2070,225 @@ impl Diary {
                     String::new()
                 };
                 let direction = if reading.volume_ratio.is_some() {
+                    let tag = if reading.event_tag.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", reading.event_tag)
+                    };
+                    let conf = if reading.confidence >= 52 {
+                        format!(" · {}", reading.confidence_label())
+                    } else {
+                        String::new()
+                    };
                     let detail = if range.is_empty() {
                         format!(" · {}", reading.evidence)
                     } else {
                         range
                     };
-                    format!("{} · {}{detail}", reading.bias.label(), reading.phase)
+                    format!("{}{tag}{conf}{detail}", reading.bias.label())
                 } else if item.source.is_empty() {
                     "行情暂不可用".into()
                 } else {
                     reading.evidence.into()
                 };
                 if !item.source.is_empty() {
-                    canvas.text(
-                        694.0,
-                        y + 1.0,
-                        format!("{period} · {}", item.source),
-                        11.0,
-                        DIM,
+                    let badge = match reading.volume_ratio {
+                        Some(r) if r.is_finite() => {
+                            format!("{period} · {r:.1}× · {}", item.source)
+                        }
+                        _ => format!("{period} · {}", item.source),
+                    };
+                    canvas.pill(
+                        674.0,
+                        y - 2.0,
+                        &badge,
+                        if reading.live { BUTTON_TEXT } else { DIM },
+                        if reading.live {
+                            PRIMARY_BORDER
+                        } else {
+                            Color32::from_rgb(42, 45, 60)
+                        },
                     );
                 }
-                (direction, color)
+                (
+                    direction,
+                    color,
+                    if reading.volume_ratio.is_some() {
+                        color
+                    } else {
+                        MUTED
+                    },
+                )
             } else {
-                (waiting.into(), DIM)
+                (waiting.into(), MUTED, MUTED)
             };
-            canvas.text(333.0, y, text, 13.0, color);
+            canvas.dot(324.0, y + 7.5, 2.5, dot_color);
+            canvas.painter
+                .with_clip_rect(canvas.rect(332.0, y - 2.0, 336.0, 22.0))
+                .text(
+                    canvas.pos(334.0, y),
+                    egui::Align2::LEFT_TOP,
+                    text,
+                    egui::FontId::proportional(12.5),
+                    color,
+                );
         }
         let daily = snapshots[2].map(|item| &item.reading);
-        let targets = daily.and_then(wyckoff::Reading::targets);
-        let confirmed =
-            daily.is_some_and(|reading| reading.breakout && reading.bias == wyckoff::Bias::Up);
-        let upside = targets.map_or_else(
-            || "等待日线放量收于区间上沿之外".into(),
-            |(low, high, _)| {
-                format!(
-                    "{} {}–{}",
-                    if confirmed {
-                        "日线已放量上破，观察"
+        let bearish = daily.is_some_and(|reading| reading.bias == wyckoff::Bias::Down);
+        let targets = if bearish {
+            daily.and_then(wyckoff::Reading::downside_targets)
+        } else {
+            daily.and_then(wyckoff::Reading::targets)
+        };
+        let confirmed = daily.is_some_and(|reading| {
+            reading.breakout
+                && reading.bias
+                    == if bearish {
+                        wyckoff::Bias::Down
                     } else {
-                        "日线放量上破后观察"
+                        wyckoff::Bias::Up
+                    }
+        });
+        let last_close = daily.and_then(|r| r.last_close);
+        let (primary_label, ext_label, primary_text, ext_text) = {
+            let verb = if bearish { "下破" } else { "上破" };
+            let pair = |levels: &[f64]| match levels {
+                [a, b, ..] => format!("{} → {}", chart::price(*a), chart::price(*b)),
+                [a] => chart::price(*a),
+                [] => String::new(),
+            };
+            let primary = match &targets {
+                Some(levels) => format!(
+                    "{} 第一目标 {}",
+                    if confirmed {
+                        format!("日线已放量{verb}")
+                    } else {
+                        format!("日线放量{verb}后")
                     },
-                    chart::price(low),
-                    chart::price(high)
-                )
-            },
-        );
-        let reversal = targets.map_or_else(
-            || "等待中期上涨区间".into(),
-            |(_, upper, extension)| {
-                if confirmed
-                    && daily
-                        .and_then(|reading| reading.last_close)
-                        .is_some_and(|close| close > upper)
-                {
-                    format!("已越过目标区上沿，观察 {} 附近", chart::price(extension))
-                } else {
-                    format!(
-                        "站上 {} 后观察 {} 附近",
-                        chart::price(upper),
-                        chart::price(extension)
-                    )
+                    pair(levels)
+                ),
+                None if bearish => "下破量度目标不可用（箱体过宽或价位过低）".into(),
+                None => format!("等待日线放量{verb}箱体边界"),
+            };
+            let ext = match targets.as_ref().and_then(|l| l.get(2).map(|e| (l[1], *e))) {
+                Some((near, far)) => {
+                    let passed = last_close.is_some_and(|c| if bearish { c < near } else { c > near });
+                    if confirmed && passed {
+                        format!("已越过第一目标区，下一观察位 {}", chart::price(far))
+                    } else {
+                        format!(
+                            "{} {} 后看 {}",
+                            if bearish { "失守" } else { "站上" },
+                            chart::price(near),
+                            chart::price(far)
+                        )
+                    }
                 }
-            },
-        );
+                None => "无更远的量度目标（仅作结构参考）".into(),
+            };
+            if bearish {
+                ("中期下跌目标", "中期弱势延伸目标", primary, ext)
+            } else {
+                ("中期上涨目标", "中期强势延伸目标", primary, ext)
+            }
+        };
         for (y, label, value) in [
-            (193.0, "中期上涨目标", upside),
-            (220.0, "中期强势反转目标", reversal),
+            (193.0, primary_label, primary_text),
+            (219.0, ext_label, ext_text),
         ] {
-            rule(y - 4.0);
-            canvas.text(146.0, y, label, 13.0, INK);
+            rule(y - 5.0);
+            canvas.text(148.0, y, label, 12.5, DIM);
             canvas.text(
-                333.0,
+                320.0,
                 y,
                 value,
-                13.0,
-                if targets.is_some() { INK } else { DIM },
+                12.5,
+                if targets.is_some() { INK } else { MUTED },
             );
         }
-        rule(243.0);
-        canvas.text(146.0, 250.0, "关键观察位", 12.0, DIM);
+        rule(241.0);
         let levels = [
             (
                 "底部防守",
                 snapshots[1].and_then(|s| s.reading.range.map(|(low, _)| low)),
+                GAIN,
             ),
             (
                 "短线转强",
                 snapshots[0].and_then(|s| s.reading.range.map(|(_, high)| high)),
+                LOSS,
             ),
             (
                 "结构突破",
                 snapshots[2].and_then(|s| s.reading.range.map(|(_, high)| high)),
+                PRIMARY_BORDER,
             ),
         ];
-        for (i, (label, level)) in levels.into_iter().enumerate() {
+        for (i, (label, level, accent)) in levels.into_iter().enumerate() {
+            let bx = 148.0 + i as f32 * 228.0;
+            canvas.recessed(bx, 248.0, 216.0, 40.0, 9.0);
+            let delta = level.zip(live_price).filter(|(lv, _)| *lv > 0.0).map(|(lv, p)| {
+                (p / lv - 1.0) * 100.0
+            });
+            let triggered = match (i, delta) {
+                (0, Some(d)) => d <= 0.0,
+                (1 | 2, Some(d)) => d >= 0.0,
+                _ => false,
+            };
+            let dot_c = if triggered {
+                if i == 0 { ALERT } else { GAIN }
+            } else if level.is_some() {
+                accent
+            } else {
+                MUTED
+            };
+            canvas.dot(bx + 12.0, 260.0, 2.2, dot_c);
+            canvas.text(bx + 20.0, 253.0, label, 10.5, DIM);
+            if let Some(d) = delta {
+                let tag = if i == 0 && d <= 0.0 {
+                    format!("已失守 {d:+.2}%")
+                } else if i != 0 && d >= 0.0 {
+                    format!("已突破 {d:+.2}%")
+                } else {
+                    format!("距现价 {d:+.2}%")
+                };
+                canvas.painter.text(
+                    canvas.pos(bx + 206.0, 253.0),
+                    egui::Align2::RIGHT_TOP,
+                    tag,
+                    egui::FontId::proportional(10.0),
+                    if triggered { dot_c } else { MUTED },
+                );
+            }
             canvas.text(
-                146.0 + i as f32 * 225.0,
-                270.0,
-                format!(
-                    "{label}  {}",
-                    level.map_or_else(|| "—".into(), chart::price)
-                ),
-                13.0,
-                INK,
+                bx + 12.0,
+                268.0,
+                level.map_or_else(|| "—".into(), chart::price),
+                13.5,
+                if level.is_some() { INK } else { MUTED },
             );
         }
+        let structure_note: String = snapshots[2].map_or_else(
+            || "等待日线数据".into(),
+            |s| {
+                if s.reading.structural {
+                    format!("日线有效箱体 {} 根（多次测试支撑/压力）", s.reading.range_bars)
+                } else {
+                    "日线未形成有效箱体 · 信号已降权".into()
+                }
+            },
+        );
+        let invalidation_note = snapshots[2]
+            .and_then(|s| s.reading.invalidation)
+            .or_else(|| snapshots[1].and_then(|s| s.reading.invalidation))
+            .map(|lv| format!(" · 结构失效参考 {}", chart::price(lv)))
+            .unwrap_or_default();
         canvas.text(
-            146.0,
-            292.0,
-            "吸筹与底部有待量价确认 · 目标为满足条件后的量度参考",
+            148.0,
+            294.0,
+            format!("{structure_note}{invalidation_note}"),
             10.0,
-            DIM,
+            MUTED,
         );
     }
 
@@ -1793,7 +2310,9 @@ impl Diary {
         };
         let sidebar_height = (window.bottom() - origin.y - 20.0).max(205.0);
         canvas.panel(10.0, 10.0, 110.0, sidebar_height);
-        canvas.text(22.0, 27.0, "虚拟日记", 17.0, INK);
+        canvas.text(22.0, 24.0, "虚拟日记", 16.0, INK);
+        canvas.text(22.0, 44.0, "SPOT LEDGER", 9.0, MUTED);
+        canvas.line(&[(20.0, 60.0), (110.0, 60.0)], Color32::from_rgb(40, 42, 56), 1.0);
         for (index, (tab, label)) in [
             (DashboardTab::Holdings, "持仓"),
             (DashboardTab::Chart, "K 线行情"),
@@ -1802,22 +2321,23 @@ impl Diary {
         .into_iter()
         .enumerate()
         {
-            let button = action(label).selected(self.dashboard_tab == tab);
+            let active = self.dashboard_tab == tab;
+            let y = 70.0 + index as f32 * (ROW_HEIGHT + 8.0);
             if ui
-                .put(
-                    canvas.rect(
-                        18.0,
-                        64.0 + index as f32 * (ROW_HEIGHT + 8.0),
-                        94.0,
-                        ROW_HEIGHT,
-                    ),
-                    button,
-                )
+                .put(canvas.rect(18.0, y, 94.0, ROW_HEIGHT), seg_button(label, active))
                 .clicked()
             {
                 self.dashboard_tab = tab;
             }
+            if active {
+                canvas.dot(26.0, y + ROW_HEIGHT / 2.0, 2.2, PRIMARY_BORDER);
+            }
         }
+        canvas.line(
+            &[(20.0, sidebar_height - ROW_HEIGHT - 12.0), (110.0, sidebar_height - ROW_HEIGHT - 12.0)],
+            Color32::from_rgb(40, 42, 56),
+            1.0,
+        );
         if ui
             .put(
                 canvas.rect(18.0, sidebar_height - ROW_HEIGHT, 94.0, ROW_HEIGHT),
@@ -1898,21 +2418,21 @@ impl Diary {
         pages: usize,
     ) {
         self.overview(ui, canvas);
-        canvas.detail(134.0, 207.0, self.status.clone(), DIM);
+        canvas.dot(140.0, 213.0, 2.3, if self.actual.is_empty() { MUTED } else { GAIN });
+        canvas.detail(148.0, 206.0, self.status.clone(), MUTED);
+        // Segmented Obsidian Bento tab track.
+        canvas.recessed(132.0, 224.0, 708.0, 38.0, 11.0);
         for (index, tab) in DashboardTab::ALL.into_iter().enumerate() {
-            let x = 132.0 + index as f32 * 238.0;
+            let x = 136.0 + index as f32 * 234.0;
             let selected = self.dashboard_tab == tab;
             if ui
                 .put(
-                    canvas.rect(x, 228.0, 232.0, ROW_HEIGHT),
-                    action(tab.label()).selected(selected),
+                    canvas.rect(x, 228.0, 232.0, 30.0),
+                    seg_button(tab.label(), selected),
                 )
                 .clicked()
             {
                 self.dashboard_tab = tab;
-            }
-            if self.dashboard_tab == tab {
-                canvas.line(&[(x, 260.0), (x + 232.0, 260.0)], DIM, 1.0);
             }
         }
         match self.dashboard_tab {
@@ -1958,10 +2478,8 @@ impl Diary {
             let expanded = self.holding_asset.as_ref() == Some(asset);
             if ui
                 .put(
-                    canvas.rect(x + 178.0, y + 10.0, 45.0, 23.0),
-                    action(if expanded { "收起" } else { "持仓" })
-                        .small()
-                        .selected(expanded),
+                    canvas.rect(x + 176.0, y + 12.0, 46.0, 22.0),
+                    pill_action(if expanded { "收起" } else { "持仓" }, expanded),
                 )
                 .on_hover_text(if expanded {
                     "收起此币种的持仓明细"
@@ -2016,9 +2534,9 @@ impl Diary {
         let mut collapse = false;
         Frame::new()
             .fill(CARD)
-            .stroke(Stroke::new(1.0_f32, PANEL_BORDER))
-            .corner_radius(10)
-            .inner_margin(12)
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .corner_radius(14)
+            .inner_margin(16)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -2039,7 +2557,7 @@ impl Diary {
                 });
                 ui.separator();
                 ui.add_space(SECTION_GAP / 2.0);
-                ui.strong(purchase::holding_line(asset, &self.record(asset)));
+                ui.strong(purchase::holding_line_pos(asset, &self.record(asset)));
                 if !self.holding_notice.is_empty() {
                     ui.label(RichText::new(&self.holding_notice).color(DIM));
                 }
@@ -2055,14 +2573,14 @@ impl Diary {
     }
 
     fn rebuy_quote(&self, asset: &str) -> Option<(&Quote, &str)> {
-        let now = chrono::Utc::now().timestamp_millis();
         let source = self.actual.as_str();
         if source.is_empty() {
             return None;
         }
+        // Use monotonic local elapsed time so host wall-clock skew never drops live quotes.
         self.quotes
             .get(asset)
-            .filter(|quote| (-2000..=10_000).contains(&(now - quote.stamp)))
+            .filter(|quote| quote.received.elapsed() <= Duration::from_secs(12))
             .map(|quote| (quote, source))
     }
 
@@ -2137,7 +2655,7 @@ impl Diary {
             canvas.text(146.0, 305.0, line, 11.0, color);
         }
         if ui
-            .put(canvas.rect(719.0, 285.0, 104.0, 23.0), action("回买测算"))
+            .put(canvas.rect(720.0, 286.0, 102.0, 26.0), primary_action("回买测算"))
             .clicked()
         {
             self.open_editor();
@@ -2170,54 +2688,70 @@ impl Diary {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
-        canvas.painter.rect_filled(
-            canvas.rect(0.0, 0.0, size.width, size.height),
-            0,
-            Color32::from_rgba_unmultiplied(34, 34, 34, 204),
+        let dock_rect = canvas.rect(0.0, 0.0, size.width, size.height);
+        canvas.painter.rect(
+            dock_rect,
+            12.0,
+            Color32::from_rgba_unmultiplied(22, 23, 32, 238),
+            Stroke::new(1.0_f32, PANEL_BORDER),
+            egui::StrokeKind::Inside,
         );
         for (index, asset) in assets.iter().enumerate() {
             let x = (index % size.columns) as f32 * size.tile_width;
             let y = (index / size.columns) as f32 * size.tile_height;
-            canvas.painter.rect_stroke(
-                canvas.rect(x, y, size.tile_width, size.tile_height),
-                0,
-                Stroke::new(1.0_f32, Color32::from_gray(72)),
-                egui::StrokeKind::Inside,
-            );
+            if index % size.columns > 0 {
+                canvas.painter.vline(
+                    canvas.pos(x, y).x,
+                    (canvas.pos(x, y + 8.0).y)..=(canvas.pos(x, y + size.tile_height - 8.0).y),
+                    Stroke::new(1.0_f32, BORDER_SUBTLE),
+                );
+            }
+            if index >= size.columns {
+                canvas.painter.hline(
+                    (canvas.pos(x + 8.0, y).x)..=(canvas.pos(x + size.tile_width - 8.0, y).x),
+                    canvas.pos(x, y).y,
+                    Stroke::new(1.0_f32, BORDER_SUBTLE),
+                );
+            }
             let price = self.quotes.get(asset).map(|q| q.price);
             let row = self.record(asset);
             canvas.text(
-                x + 7.0,
-                y + 2.0,
-                format!("{asset}/{}", currency(asset)),
-                11.0,
+                x + 9.0,
+                y + 4.0,
+                format!("{asset} / {}", currency(asset)),
+                10.5,
                 DIM,
             );
-            canvas.text(x + 7.0, y + 17.0, price_text(asset, price), 15.0, INK);
-            if let Some((pnl, _)) = model::pnl(&row, price) {
+            canvas.text(x + 9.0, y + 18.0, price_text(asset, price), 15.5, INK);
+            if let Some((pnl, _)) = row.pnl(price) {
                 canvas.text(
-                    x + 7.0,
+                    x + 9.0,
                     y + 39.0,
                     format!("浮盈亏 {pnl:+.2}"),
-                    11.0,
+                    10.5,
                     money_color(pnl),
                 );
             } else {
-                canvas.text(x + 7.0, y + 39.0, "浮盈亏 —", 11.0, DIM);
+                canvas.text(x + 9.0, y + 39.0, "浮盈亏 —", 10.5, MUTED);
             }
-            if model::number(&row, "cost").is_none() {
-                if let Some((qty, price)) = model::quantity(&row).zip(price) {
+            if row.cost.is_none() {
+                if let Some((qty, price)) = row.quantity.zip(price) {
                     canvas.text(
-                        x + 7.0,
+                        x + 9.0,
                         y + 56.0,
                         format!("市值 {:.2}", qty * price),
-                        11.0,
-                        DIM,
+                        10.5,
+                        MUTED,
                     );
                 }
             }
         }
         let x = size.width - 94.0;
+        canvas.painter.vline(
+            canvas.pos(x, 0.0).x,
+            (canvas.pos(x, 8.0).y)..=(canvas.pos(x, size.height - 8.0).y),
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+        );
         let provider = if self.actual.is_empty() {
             &self.preferred
         } else {
@@ -2339,7 +2873,7 @@ impl Diary {
                     .clicked();
                 let applied = ui
                     .add_enabled_ui(enabled, |ui| {
-                        ui.put(button_rect(right), action(primary).fill(PRIMARY_FILL))
+                        ui.put(button_rect(right), primary_action(primary))
                     })
                     .inner
                     .clicked();
@@ -2378,10 +2912,12 @@ impl Diary {
         if !self.analysis.open {
             return;
         }
-        let closed = self.chart.closed_candles();
-        let ready = self.chart.analysis_ready() && !closed.is_empty();
+        let closed_len = self.chart.closed_candles().len();
+        let ready = self.chart.analysis_ready() && closed_len > 0;
         let period = self.chart_period.label();
-        let latest = closed
+        let latest = self
+            .chart
+            .closed_candles()
             .last()
             .map(|bar| beijing(bar.stamp, "%Y-%m-%d %H:%M:%S"))
             .unwrap_or_default();
@@ -2391,9 +2927,6 @@ impl Diary {
             currency(&self.chart_asset),
             self.chart.source()
         );
-        let env_key = std::env::var("OPENAI_API_KEY")
-            .ok()
-            .filter(|key| !key.trim().is_empty());
         let action = Self::popup(
             &self.glass,
             ctx,
@@ -2437,49 +2970,103 @@ impl Diary {
                         Err(error) => ui.colored_label(ALERT, *error),
                     };
                 }
-                ui.add_space(9.0);
-                if env_key.is_none() {
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.analysis.key)
-                                .password(true)
-                                .desired_width(250.0)
-                                .hint_text("OpenAI API 密钥（仅本次运行）"),
+                ui.add_space(10.0);
+                Frame::new()
+                    .fill(WELL)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(10)
+                    .inner_margin(10)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("AI 引擎").color(DIM));
+                            let mut provider = self.analysis.provider;
+                            for option in analysis::Provider::ALL {
+                                ui.selectable_value(&mut provider, option, option.label());
+                            }
+                            self.analysis.set_provider(provider);
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("模型").color(DIM));
+                            egui::ComboBox::from_id_salt("ai model picker")
+                                .width(154.0)
+                                .selected_text(&self.analysis.model)
+                                .show_ui(ui, |ui| {
+                                    for &m in self.analysis.provider.models() {
+                                        ui.selectable_value(&mut self.analysis.model, m.into(), m);
+                                    }
+                                });
+                        });
+                        ui.add_space(6.0);
+                        let active_env = self.analysis.provider.env_key();
+                        if let Some((env_name, _)) = active_env {
+                            ui.label(
+                                RichText::new(format!("● 已从环境变量读取 {env_name}"))
+                                    .small()
+                                    .color(GAIN),
+                            );
+                        } else {
+                            let hint = self.analysis.provider.key_hint();
+                            let url = self.analysis.provider.key_url();
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(self.analysis.active_key_mut())
+                                        .password(true)
+                                        .desired_width(270.0)
+                                        .hint_text(hint),
+                                );
+                                ui.hyperlink_to("获取密钥", url);
+                            });
+                        }
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(
+                                "AI 解读可选。点击后发送公开 K 线和指标，可能产生 API 费用。",
+                            )
+                            .small()
+                            .color(MUTED),
                         );
-                        ui.hyperlink_to("获取密钥", "https://platform.openai.com/api-keys");
                     });
-                }
-                ui.label(
-                    RichText::new("AI 解读可选。点击后发送公开 K 线和指标，可能产生 API 费用。")
-                        .small()
-                        .color(DIM),
-                );
                 if self.analysis.pending.is_some() {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("正在生成解读…");
+                        ui.label(format!(
+                            "正在使用 {} ({}) 生成解读…",
+                            self.analysis.provider.label(),
+                            self.analysis.model
+                        ));
                     });
                 }
-                self.analysis.pending.is_none()
-                    && ready
-                    && (env_key.is_some() || !self.analysis.key.trim().is_empty())
+                let has_key = self.analysis.provider.env_key().is_some()
+                    || !self.analysis.active_key().trim().is_empty();
+                self.analysis.pending.is_none() && ready && has_key
             },
         );
         if action == PopupAction::Dismiss {
             self.analysis.open = false;
         } else if action == PopupAction::Primary {
-            let key = env_key.unwrap_or_else(|| self.analysis.key.trim().into());
+            let provider = self.analysis.provider;
+            let model = self.analysis.model.clone();
+            let key = provider
+                .env_key()
+                .map(|(_, value)| value)
+                .unwrap_or_else(|| self.analysis.active_key().trim().into());
             let method = self.analysis.method;
             let facts = self.chart.analysis_facts(method);
             let market_label = label.clone();
+            let closed = self.chart.closed_candles();
             let data = closed[closed.len().saturating_sub(48)..].to_vec();
             let (send, receive) = mpsc::channel();
             let ctx = ctx.clone();
-            self.analysis.request_label = format!("{} · {}", method.label(), label);
+            self.analysis.request_label = format!(
+                "{} ({model}) · {} · {label}",
+                provider.label(),
+                method.label()
+            );
             self.analysis.result = None;
             self.analysis.pending = Some(receive);
             std::thread::spawn(move || {
                 let _ = send.send(analysis::analyze(
+                    provider,
+                    &model,
                     key.trim(),
                     &market_label,
                     method,
@@ -2667,7 +3254,7 @@ impl Diary {
         };
         let mut requested = None;
         let action = Self::popup(&self.glass, ctx, id, title, dismiss, primary, |ui| {
-            draft.show(ui, &self.config, &mut requested)
+            draft.show(ui, &self.config, &self.cache, &mut requested)
         });
         if action == PopupAction::Dismiss {
             self.purchase = draft
@@ -2715,8 +3302,8 @@ impl Diary {
             .and_then(|output| model::save(&next).map(|()| output));
             match result {
                 Ok((asset, notice)) => {
-                    self.config = next;
-                    self.selection.lock().unwrap().assets = model::assets(&self.config);
+                    self.set_config(next);
+                    lock_mut(&self.selection).assets = self.cache.assets.clone();
                     if !self.view.is_empty() && self.view != draft.account {
                         self.view.clear();
                     }
@@ -2762,7 +3349,13 @@ impl Diary {
         let Some(mut draft) = self.editor.take() else {
             return;
         };
-        let card = || Frame::new().fill(CARD).corner_radius(10).inner_margin(12);
+        let card = || {
+            Frame::new()
+                .fill(WELL)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .corner_radius(11)
+                .inner_margin(14)
+        };
         let action = Self::popup(
             &self.glass,
             ctx,
@@ -2882,11 +3475,14 @@ impl Diary {
                     if let Some(asset) = removal {
                         draft.clear(&asset);
                     }
+                    let profile_slot = model::account_index(&draft.profile).unwrap_or(0);
                     let with_trades: Vec<_> = model::assets(&draft.data)
                         .into_iter()
                         .filter(|asset| {
-                            model::purchases(&self.config[asset])
-                                .any(|trade| trade.account == draft.profile)
+                            self.cache
+                                .entries
+                                .get(asset)
+                                .is_some_and(|e| e.has_trades_in_account[profile_slot])
                         })
                         .collect();
                     if !with_trades.is_empty() {
@@ -2894,9 +3490,8 @@ impl Diary {
                         card().show(ui, |ui| {
                             ui.strong("已保存持仓");
                             for asset in with_trades {
-                                let position =
-                                    model::tracked_position(&self.config[&asset], &draft.profile);
-                                ui.label(purchase::holding_line(&asset, &position));
+                                let position = self.cache.record(&asset, &draft.profile);
+                                ui.label(purchase::holding_line_pos(&asset, &position));
                             }
                         });
                     }
@@ -2914,14 +3509,14 @@ impl Diary {
                 .and_then(|value| model::save(&value).map(|()| value))
             {
                 Ok(value) => {
-                    self.config = value;
-                    let assets = model::assets(&self.config);
+                    self.set_config(value);
+                    let assets = self.cache.assets.clone();
                     if self.chart_asset.is_empty() {
                         if let Some(first) = assets.first() {
                             self.select_chart_asset(first);
                         }
                     }
-                    self.selection.lock().unwrap().assets = assets;
+                    lock_mut(&self.selection).assets = assets;
                     self.page = 0;
                     return;
                 }
@@ -2982,17 +3577,50 @@ impl Diary {
     }
 }
 
+impl Drop for Diary {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.analysis.scrub_key();
+    }
+}
+
 impl eframe::App for Diary {
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
     }
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
-        if let (Some(gl), Ok(mut glass)) = (gl, self.glass.lock()) {
-            glass.release(gl);
+        self.stop.store(true, Ordering::Relaxed);
+        self.analysis.scrub_key();
+        if let Some(gl) = gl {
+            lock_mut(&self.glass).release(gl);
         }
     }
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if let Some(rx) = &self.system_font_rx {
+            match rx.try_recv() {
+                Ok(data) => {
+                    self.base_fonts
+                        .font_data
+                        .insert("system-cjk".into(), Arc::new(FontData::from_owned(data)));
+                    self.base_fonts
+                        .families
+                        .entry(FontFamily::Proportional)
+                        .or_default()
+                        .push("system-cjk".into());
+                    ctx.set_fonts(self.base_fonts.clone());
+                    self.system_font_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.system_font_rx = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.chart_fullscreen {
+            if let Some(false) = ctx.input(|i| i.viewport().fullscreen) {
+                self.chart_fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
+            }
+        }
         if self.compact {
             ctx.set_zoom_factor(1.0);
         } else {
@@ -3124,5 +3752,124 @@ mod popup_tests {
         assert!(bigger.height() > short.height() + 90.0);
         assert!(long.height() > bigger.height() && long.height() < 420.0);
         assert_eq!(short.size(), small_again.size());
+    }
+
+    #[test]
+    fn draft_finish_preserves_unknown_accounts_and_extra_fields() {
+        let initial = json!({
+            "BTC": {
+                "accounts": {
+                    "Binance": {"quantity": 1.0, "average": 50000.0, "custom_tag": "keep"},
+                    "Bybit": {"quantity": 2.5, "average": 48000.0}
+                }
+            }
+        });
+        let draft = Draft::new(&initial, "Binance");
+        let saved = draft.finish("Binance", None).unwrap();
+        assert_eq!(saved["BTC"]["accounts"]["Bybit"]["quantity"], 2.5);
+        assert_eq!(saved["BTC"]["accounts"]["Binance"]["custom_tag"], "keep");
+    }
+
+    #[test]
+    fn cached_frame_portfolio_and_chart_analysis_speedup() {
+        // Build a realistic heavy workload: 12 assets x 150 trades each (1,800 trades total).
+        let mut root = serde_json::Map::new();
+        let mut prices = HashMap::new();
+        for a in 0..12 {
+            let sym = format!("COIN{a}");
+            prices.insert(sym.clone(), 100.0 + a as f64);
+            let mut trades = Vec::with_capacity(150);
+            for t in 0..150 {
+                let acc = ACCOUNTS[t % ACCOUNTS.len()];
+                trades.push(json!({
+                    "account": acc,
+                    "side": if t % 3 == 2 { "sell" } else { "buy" },
+                    "stamp": 1_700_000_000_000_i64 + (t as i64) * 60_000,
+                    "quantity": if t % 3 == 2 { 0.5 } else { 1.0 },
+                    "price": 90.0 + (t % 20) as f64,
+                    "fee": 0.05
+                }));
+            }
+            root.insert(sym, json!({ "purchases": trades }));
+        }
+        let config = Value::Object(root);
+        let mut cache = model::PortfolioCache::default();
+        cache.rebuild(&config);
+
+        const FRAMES: usize = 60;
+        let t0 = Instant::now();
+        for _ in 0..FRAMES {
+            let _ = model::portfolio(&config, &prices, Some(7.2));
+            for a in 0..6 {
+                let _ = model::shown_position(&config[format!("COIN{a}")], "");
+            }
+        }
+        let uncached = t0.elapsed();
+
+        let t1 = Instant::now();
+        for _ in 0..FRAMES {
+            let _ = cache.portfolio(&prices, Some(7.2));
+            for a in 0..6 {
+                let _ = cache.record(&format!("COIN{a}"), "");
+            }
+        }
+        let cached = t1.elapsed();
+
+        let speedup = uncached.as_nanos() as f64 / cached.as_nanos().max(1) as f64;
+        eprintln!(
+            "[BENCH] Portfolio 60 frames: uncached={uncached:?}, cached={cached:?}, speedup={speedup:.1}x"
+        );
+        assert_eq!(
+            model::portfolio(&config, &prices, Some(7.2)),
+            cache.portfolio(&prices, Some(7.2))
+        );
+        assert!(speedup > 50.0, "expected >50x speedup, got {speedup:.1}x");
+
+        // Benchmark chart incremental EMA + cached analysis across 60 frames.
+        let mut candles: Vec<market::Candle> = (0..600)
+            .map(|i| {
+                let base = 100.0 + (i as f64 * 0.17).sin() * 10.0 + i as f64 * 0.05;
+                market::Candle {
+                    stamp: 1_700_000_000_000 + i * 60_000,
+                    open: base,
+                    high: base + 2.0,
+                    low: base - 2.0,
+                    close: base + 0.5,
+                    volume: Some(100.0 + (i % 17) as f64 * 10.0),
+                    taker_buy_volume: Some(55.0),
+                }
+            })
+            .collect();
+        let mut chart = chart::Chart::default();
+        chart.update("Binance".into(), candles.clone());
+        let _ = chart.analysis_facts(analysis::Method::Patterns);
+        let _ = chart.synthesis();
+
+        let t2 = Instant::now();
+        for _ in 0..FRAMES {
+            let _ = analysis::report(
+                analysis::Method::Patterns,
+                chart.closed_candles(),
+                [None; 4],
+                (None, None),
+            );
+            let _ = analysis::synthesis(chart.closed_candles(), [None; 4], (None, None));
+        }
+        let uncached_ta = t2.elapsed();
+
+        let t3 = Instant::now();
+        // Realistic 1-second 60fps window: 1 live tick update + 60 UI frames reading analysis.
+        candles.last_mut().unwrap().close += 0.01;
+        chart.update("Binance".into(), candles.clone());
+        for _ in 0..FRAMES {
+            let _ = chart.analysis_facts(analysis::Method::Patterns);
+            let _ = chart.synthesis();
+        }
+        let cached_ta = t3.elapsed();
+        let ta_speedup = uncached_ta.as_nanos() as f64 / cached_ta.as_nanos().max(1) as f64;
+        eprintln!(
+            "[BENCH] Chart+TA 60 frames: uncached={uncached_ta:?}, cached={cached_ta:?}, speedup={ta_speedup:.1}x"
+        );
+        assert!(ta_speedup > 15.0, "expected >15x TA speedup, got {ta_speedup:.1}x");
     }
 }

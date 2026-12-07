@@ -1,9 +1,12 @@
 use crate::{chart, market::Candle, patterns, wyckoff};
 use serde_json::{json, Value};
-use std::{sync::mpsc, time::Duration};
+use std::{
+    sync::{mpsc, OnceLock},
+    time::Duration,
+};
 use wyckoff::Bias;
 
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Default, Eq, PartialEq, Hash)]
 pub enum Method {
     #[default]
     Patterns,
@@ -39,14 +42,133 @@ impl Method {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default, Eq, PartialEq, Debug)]
+pub enum Provider {
+    #[default]
+    Gemini,
+    OpenAI,
+}
+
+impl Provider {
+    pub const ALL: [Self; 2] = [Self::Gemini, Self::OpenAI];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gemini => "Gemini",
+            Self::OpenAI => "OpenAI",
+        }
+    }
+
+    pub fn models(self) -> &'static [&'static str] {
+        match self {
+            Self::Gemini => &["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+            Self::OpenAI => &["gpt-5-mini", "gpt-4.1-mini"],
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        self.models()[0]
+    }
+
+    pub fn env_key(self) -> Option<(&'static str, String)> {
+        let names: &[&str] = match self {
+            Self::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            Self::OpenAI => &["OPENAI_API_KEY"],
+        };
+        names.iter().find_map(|&name| {
+            std::env::var(name)
+                .ok()
+                .filter(|key| !key.trim().is_empty())
+                .map(|key| (name, key))
+        })
+    }
+
+    pub fn key_url(self) -> &'static str {
+        match self {
+            Self::Gemini => "https://aistudio.google.com/apikey",
+            Self::OpenAI => "https://platform.openai.com/api-keys",
+        }
+    }
+
+    pub fn key_hint(self) -> &'static str {
+        match self {
+            Self::Gemini => "Gemini API 密钥（仅本次运行）",
+            Self::OpenAI => "OpenAI API 密钥（仅本次运行）",
+        }
+    }
+}
+
 pub struct Panel {
     pub open: bool,
     pub method: Method,
-    pub key: String,
+    pub provider: Provider,
+    pub model: String,
+    pub gemini_key: String,
+    pub openai_key: String,
     pub pending: Option<mpsc::Receiver<Result<String, &'static str>>>,
     pub result: Option<Result<String, &'static str>>,
     pub request_label: String,
+}
+
+impl Default for Panel {
+    fn default() -> Self {
+        let provider = if Provider::Gemini.env_key().is_none() && Provider::OpenAI.env_key().is_some()
+        {
+            Provider::OpenAI
+        } else {
+            Provider::Gemini
+        };
+        Self {
+            open: false,
+            method: Method::default(),
+            model: provider.default_model().into(),
+            provider,
+            gemini_key: String::new(),
+            openai_key: String::new(),
+            pending: None,
+            result: None,
+            request_label: String::new(),
+        }
+    }
+}
+
+impl Panel {
+    pub fn set_provider(&mut self, provider: Provider) {
+        if self.provider != provider {
+            self.provider = provider;
+            self.model = provider.default_model().into();
+        }
+    }
+
+    pub fn active_key_mut(&mut self) -> &mut String {
+        match self.provider {
+            Provider::Gemini => &mut self.gemini_key,
+            Provider::OpenAI => &mut self.openai_key,
+        }
+    }
+
+    pub fn active_key(&self) -> &str {
+        match self.provider {
+            Provider::Gemini => &self.gemini_key,
+            Provider::OpenAI => &self.openai_key,
+        }
+    }
+
+    pub fn scrub_key(&mut self) {
+        for key in [&mut self.gemini_key, &mut self.openai_key] {
+            unsafe {
+                for byte in key.as_bytes_mut() {
+                    std::ptr::write_volatile(byte, 0);
+                }
+            }
+            key.clear();
+        }
+    }
+}
+
+#[inline]
+pub fn true_range(prev_close: f64, bar: &Candle) -> f64 {
+    bar.high.max(prev_close) - bar.low.min(prev_close)
 }
 
 pub fn report(
@@ -132,18 +254,22 @@ pub fn report(
     lines
 }
 
+#[derive(Clone)]
 pub struct Synthesis {
     pub facts: Vec<String>,
     pub signals: [(&'static str, Option<Bias>); 7],
     pub heat: Option<VolumeHeat>,
 }
 
+#[derive(Clone)]
 pub struct VolumeHeat {
     pub bands: Vec<VolumeBand>,
     pub exact_side: bool,
     pub total: f64,
+    pub last_close: f64,
 }
 
+#[derive(Clone)]
 pub struct VolumeBand {
     pub low: f64,
     pub high: f64,
@@ -158,6 +284,35 @@ impl VolumeBand {
     }
 }
 
+/// Single-pass Wilder RSI(14) series so divergence checks are O(1) lookups instead of O(N) recomputations.
+fn rsi_series(candles: &[Candle]) -> Vec<Option<f64>> {
+    let mut out = vec![None; candles.len()];
+    if candles.len() < 15 {
+        return out;
+    }
+    let (mut gain, mut loss) = (0.0, 0.0);
+    for i in 1..=14 {
+        let change = candles[i].close - candles[i - 1].close;
+        gain += change.max(0.0) / 14.0;
+        loss += (-change).max(0.0) / 14.0;
+    }
+    let score = |g: f64, l: f64| {
+        if g == 0.0 && l == 0.0 {
+            50.0
+        } else {
+            100.0 * g / (g + l)
+        }
+    };
+    out[14] = Some(score(gain, loss));
+    for i in 15..candles.len() {
+        let change = candles[i].close - candles[i - 1].close;
+        gain = (13.0 * gain + change.max(0.0)) / 14.0;
+        loss = (13.0 * loss + (-change).max(0.0)) / 14.0;
+        out[i] = Some(score(gain, loss));
+    }
+    out
+}
+
 pub fn synthesis(
     bars: &[Candle],
     ema: [Option<f64>; 4],
@@ -165,31 +320,34 @@ pub fn synthesis(
 ) -> Option<Synthesis> {
     use Bias::{Down, Neutral, Up};
     let last = bars.last()?;
-    let rsi_value = rsi(bars)?;
-    let recent = &bars[bars.len().saturating_sub(60)..];
-    let pivots = |is_high| {
+    let rsi_all = rsi_series(bars);
+    let rsi_value = *rsi_all.last()?.as_ref()?;
+    let recent_offset = bars.len().saturating_sub(60);
+    let recent = &bars[recent_offset..];
+    let recent_pivots = |is_high: bool| {
         recent
             .windows(5)
             .enumerate()
             .filter_map(move |(i, window)| {
-                let value = |bar: &Candle| if is_high { bar.high } else { -bar.low };
-                let point = value(&window[2]);
-                [0, 1, 3, 4]
-                    .into_iter()
-                    .all(|i| point > value(&window[i]))
-                    .then_some((bars.len() - recent.len() + i + 2, point))
+                let c = &window[2];
+                let ok = if is_high {
+                    [0, 1, 3, 4].into_iter().all(|k| c.high > window[k].high)
+                } else {
+                    [0, 1, 3, 4].into_iter().all(|k| c.low < window[k].low)
+                };
+                ok.then_some((recent_offset + i + 2, if is_high { c.high } else { c.low }))
             })
             .rev()
             .take(2)
             .collect::<Vec<_>>()
     };
-    let highs = pivots(true);
-    let lows = pivots(false);
+    let highs = recent_pivots(true);
+    let lows = recent_pivots(false);
     let structure = match (highs.as_slice(), lows.as_slice()) {
         ([(_, high), (_, former_high)], [(_, low), (_, former_low)]) => {
-            Some(if high > former_high && low < former_low {
+            Some(if high > former_high && low > former_low {
                 Up
-            } else if high < former_high && low > former_low {
+            } else if high < former_high && low < former_low {
                 Down
             } else {
                 Neutral
@@ -197,14 +355,20 @@ pub fn synthesis(
         }
         _ => None,
     };
-    let diverges = |points: &[(usize, f64)], high| -> Option<bool> {
-        let [(new, price), (old, prior)] = points else {
+    let diverges = |points: &[(usize, f64)], is_high: bool| -> Option<bool> {
+        let [(new_idx, new_price), (old_idx, old_price)] = points else {
             return None;
         };
-        let change = rsi(&bars[..=*new])? - rsi(&bars[..=*old])?;
-        Some(price > prior && if high { change <= -2.0 } else { change >= 2.0 })
+        let change = rsi_all[*new_idx]? - rsi_all[*old_idx]?;
+        Some(if is_high {
+            new_price > old_price && change <= -2.0
+        } else {
+            new_price < old_price && change >= 2.0
+        })
     };
-    let divergence = match (diverges(&highs, true), diverges(&lows, false)) {
+    let bear_div = diverges(&highs, true);
+    let bull_div = diverges(&lows, false);
+    let divergence = match (bear_div, bull_div) {
         (Some(true), Some(true)) => Some(Neutral),
         (Some(true), _) => Some(Down),
         (_, Some(true)) => Some(Up),
@@ -275,14 +439,8 @@ pub fn synthesis(
         ("RSI 背离", divergence),
         ("成交密集区", heat_bias),
     ];
-    let up = signals
-        .iter()
-        .filter(|(_, signal)| *signal == Some(Up))
-        .count();
-    let down = signals
-        .iter()
-        .filter(|(_, signal)| *signal == Some(Down))
-        .count();
+    let up = signals.iter().filter(|(_, s)| *s == Some(Up)).count();
+    let down = signals.iter().filter(|(_, s)| *s == Some(Down)).count();
     let direction = |bias, agrees, opposed| {
         agrees >= 3
             && agrees > opposed + 1
@@ -298,7 +456,7 @@ pub fn synthesis(
         Neutral
     };
     let price = |value: Option<f64>| value.map_or_else(|| "—".into(), chart::price);
-    let divergence_text = match (diverges(&highs, true), diverges(&lows, false), divergence) {
+    let divergence_text = match (bear_div, bull_div, divergence) {
         (Some(true), Some(true), _) => "顶、底背离同时出现，方向待确认",
         (_, _, Some(Up)) => "底背离候选，价格创新低时 RSI 抬升",
         (_, _, Some(Down)) => "顶背离候选，价格创新高时 RSI 回落",
@@ -324,7 +482,7 @@ pub fn synthesis(
         format!(
             "前高 {} · 前低 {} · 支撑 {} · 压力 {}",
             price(highs.first().map(|point| point.1)),
-            price(lows.first().map(|point| -point.1)),
+            price(lows.first().map(|point| point.1)),
             price(levels.0),
             price(levels.1)
         ),
@@ -337,11 +495,11 @@ pub fn synthesis(
             chart::price(peak.high),
             100.0 * peak.volume() / heat.total
         ));
-        let totals = heat
+        let (buy, sell, flat) = heat
             .bands
             .iter()
-            .fold((0.0, 0.0, 0.0), |(buy, sell, flat), band| {
-                (buy + band.buy, sell + band.sell, flat + band.flat)
+            .fold((0.0, 0.0, 0.0), |(b, s, f), band| {
+                (b + band.buy, s + band.sell, f + band.flat)
             });
         facts.push(format!(
             "{} · {} {:.1}% / {} {:.1}% / 平盘 {:.1}%",
@@ -355,14 +513,14 @@ pub fn synthesis(
             } else {
                 "上涨 K 线"
             },
-            100.0 * totals.0 / heat.total,
+            100.0 * buy / heat.total,
             if heat.exact_side {
                 "主动卖出"
             } else {
                 "下跌 K 线"
             },
-            100.0 * totals.1 / heat.total,
-            100.0 * totals.2 / heat.total,
+            100.0 * sell / heat.total,
+            100.0 * flat / heat.total,
         ));
     }
     Some(Synthesis {
@@ -379,33 +537,32 @@ fn volume_bands(bars: &[Candle]) -> Option<VolumeHeat> {
         .map(|bar| bar.volume)
         .sum::<Option<f64>>()
         .filter(|v| v.is_finite() && *v > 0.0)?;
-    let min = bars.iter().map(|bar| bar.low).fold(f64::INFINITY, f64::min);
-    let max = bars
+    let (min, max) = bars
         .iter()
-        .map(|bar| bar.high)
-        .fold(f64::NEG_INFINITY, f64::max);
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), bar| {
+            (lo.min(bar.low), hi.max(bar.high))
+        });
     let width = (max - min) / BINS as f64;
     if width <= 0.0 {
         return None;
     }
-    // Keep the methodology consistent across every price band in one chart.
     let exact_side = bars
         .iter()
         .all(|bar| bar.volume == Some(0.0) || bar.taker_buy_volume.is_some());
     let mut volume = [[0.0; 3]; BINS];
     for bar in bars {
-        let index = (((bar.close - min) / width) as usize).min(BINS - 1);
-        let total = bar.volume.unwrap_or_default();
+        let index = (((bar.close - min) / width).max(0.0) as usize).min(BINS - 1);
+        let vol = bar.volume.unwrap_or_default();
         if exact_side {
             let buy = bar.taker_buy_volume.unwrap_or_default();
             volume[index][0] += buy;
-            volume[index][1] += total - buy;
+            volume[index][1] += (vol - buy).max(0.0);
         } else if bar.close > bar.open {
-            volume[index][0] += total;
+            volume[index][0] += vol;
         } else if bar.close < bar.open {
-            volume[index][1] += total;
+            volume[index][1] += vol;
         } else {
-            volume[index][2] += total;
+            volume[index][2] += vol;
         }
     }
     let bands = volume
@@ -424,34 +581,18 @@ fn volume_bands(bars: &[Candle]) -> Option<VolumeHeat> {
         bands,
         exact_side,
         total,
+        last_close: bars.last().map_or(0.0, |b| b.close),
     })
 }
 
 fn rsi(candles: &[Candle]) -> Option<f64> {
-    let mut moves = candles.windows(2).map(|pair| pair[1].close - pair[0].close);
-    let (mut gain, mut loss) = (0.0, 0.0);
-    for _ in 0..14 {
-        let change = moves.next()?;
-        gain += change.max(0.0) / 14.0;
-        loss += (-change).max(0.0) / 14.0;
-    }
-    for change in moves {
-        gain = (13.0 * gain + change.max(0.0)) / 14.0;
-        loss = (13.0 * loss + (-change).max(0.0)) / 14.0;
-    }
-    Some(if gain == 0.0 && loss == 0.0 {
-        50.0
-    } else {
-        100.0 * gain / (gain + loss)
-    })
+    rsi_series(candles).last().copied().flatten()
 }
 
 fn atr(candles: &[Candle]) -> Option<f64> {
-    let mut ranges = candles.windows(2).map(|pair| {
-        let previous = pair[0].close;
-        let bar = pair[1];
-        bar.high.max(previous) - bar.low.min(previous)
-    });
+    let mut ranges = candles
+        .windows(2)
+        .map(|pair| true_range(pair[0].close, &pair[1]));
     let mut value = 0.0;
     for _ in 0..14 {
         value += ranges.next()? / 14.0;
@@ -463,8 +604,10 @@ fn atr(candles: &[Candle]) -> Option<f64> {
 }
 
 const OPENAI_URL: &str = "https://api.openai.com/v1/responses";
+const GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models";
+const SYSTEM_INSTRUCTIONS: &str = "你负责解读公开现货行情。用简体中文纯文本，简短说明现有数据支持的观察、相反情景和需要进一步确认的条件。不要编造数据、新闻或实时价格，不给下单指令或确定性预测。OHLC 只有已结束的K线，每行为UTC毫秒时间戳、开、高、低、收。仅使用提供的资料。";
 
-fn openai_agent() -> ureq::Agent {
+fn build_ai_agent(host: &str) -> ureq::Agent {
     let builder = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(30))
         .redirects(0)
@@ -477,15 +620,27 @@ fn openai_agent() -> ureq::Agent {
                 .and_then(|url| ureq::Proxy::new(&url).ok())
         });
     #[cfg(windows)]
-    let proxy = proxy.or_else(windows_openai_proxy);
+    let proxy = proxy.or_else(|| windows_proxy_for(host));
+    #[cfg(not(windows))]
+    let _ = host;
     match proxy {
         Some(proxy) => builder.proxy(proxy).build(),
         None => builder.build(),
     }
 }
 
+fn openai_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| build_ai_agent("api.openai.com"))
+}
+
+fn gemini_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| build_ai_agent("generativelanguage.googleapis.com"))
+}
+
 #[cfg(windows)]
-fn windows_openai_proxy() -> Option<ureq::Proxy> {
+fn windows_proxy_for(host: &str) -> Option<ureq::Proxy> {
     use windows_sys::Win32::{
         Foundation::GlobalFree,
         Networking::WinHttp::{
@@ -497,7 +652,6 @@ fn windows_openai_proxy() -> Option<ureq::Proxy> {
         if ptr.is_null() {
             return String::new();
         }
-        // WinHTTP returns a null-terminated UTF-16 string valid until GlobalFree.
         unsafe {
             let length = (0..).take_while(|&offset| *ptr.add(offset) != 0).count();
             String::from_utf16_lossy(std::slice::from_raw_parts(ptr, length))
@@ -517,18 +671,17 @@ fn windows_openai_proxy() -> Option<ureq::Proxy> {
             unsafe { GlobalFree(ptr.cast()) };
         }
     }
-    const HOST: &str = "api.openai.com";
     let bypasses_host = bypass
         .split(|c: char| c == ';' || c.is_whitespace())
         .any(|entry| {
             let entry = entry.to_ascii_lowercase();
             let hostname = entry.strip_prefix("https://").unwrap_or(&entry);
             let hostname = hostname.strip_suffix(":443").unwrap_or(hostname);
-            hostname == HOST
+            hostname == host
                 || hostname == "*"
                 || hostname
                     .strip_prefix('*')
-                    .is_some_and(|suffix| HOST.ends_with(suffix))
+                    .is_some_and(|suffix| host.ends_with(suffix))
         });
     if !success || bypasses_host {
         return None;
@@ -554,27 +707,97 @@ fn windows_openai_proxy() -> Option<ureq::Proxy> {
 }
 
 pub fn analyze(
+    provider: Provider,
+    model: &str,
     key: &str,
     label: &str,
     method: Method,
     facts: &[String],
     candles: &[Candle],
 ) -> Result<String, &'static str> {
+    let key = key.trim();
+    if key.is_empty() || key.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("API 密钥格式无效。");
+    }
+    let model = if provider.models().contains(&model) {
+        model
+    } else {
+        provider.default_model()
+    };
     let recent: Vec<_> = candles[candles.len().saturating_sub(48)..]
         .iter()
         .map(|bar| json!([bar.stamp, bar.open, bar.high, bar.low, bar.close]))
         .collect();
     let input =
         json!({"snapshot":label,"method":method.label(),"local_facts":facts,"ohlc_ms":recent});
-    let result = openai_agent().post(OPENAI_URL)
+    match provider {
+        Provider::Gemini => analyze_gemini(model, key, &input.to_string()),
+        Provider::OpenAI => analyze_openai(model, key, &input.to_string()),
+    }
+}
+
+fn analyze_gemini(model: &str, key: &str, input: &str) -> Result<String, &'static str> {
+    let url = format!("{GEMINI_BASE_URL}/{model}:generateContent");
+    let result = gemini_agent()
+        .post(&url)
+        .set("x-goog-api-key", key)
+        .send_json(json!({
+            "systemInstruction": {
+                "parts": [{"text": SYSTEM_INSTRUCTIONS}]
+            },
+            "contents": [{
+                "role": "user",
+                "parts": [{"text": input}]
+            }],
+            "generationConfig": {
+                "maxOutputTokens": 1100,
+                "temperature": 0.3
+            }
+        }));
+    match result {
+        Ok(response) => response
+            .into_json::<Value>()
+            .ok()
+            .and_then(|value| gemini_response_text(&value))
+            .ok_or("Gemini 未返回可显示的解读。"),
+        Err(ureq::Error::Status(400, response)) => {
+            let bad_key = response
+                .into_json::<Value>()
+                .ok()
+                .is_some_and(|v| {
+                    v["error"]["details"]
+                        .as_array()
+                        .is_some_and(|d| d.iter().any(|item| item["reason"] == "API_KEY_INVALID"))
+                        || v["error"]["message"]
+                            .as_str()
+                            .is_some_and(|m| m.to_ascii_lowercase().contains("api key"))
+                });
+            Err(if bad_key {
+                "Gemini API 密钥无效或已失效。"
+            } else {
+                "Gemini 拒绝了请求参数，请稍后重试。"
+            })
+        }
+        Err(ureq::Error::Status(401, _)) => Err("Gemini API 密钥无效或已失效。"),
+        Err(ureq::Error::Status(403, _)) => Err("Gemini 拒绝访问，请检查密钥权限或地区代理设置。"),
+        Err(ureq::Error::Status(404, _)) => Err("所选 Gemini 模型暂不可用，请切换其他模型。"),
+        Err(ureq::Error::Status(429, _)) => Err("Gemini API 额度已满或请求过于频繁，请稍后重试。"),
+        Err(ureq::Error::Status(_, _)) => Err("Gemini 接口暂时无法完成请求。"),
+        Err(_) => Err("暂时无法连接 Gemini，请检查网络或 HTTPS_PROXY 代理设置。"),
+    }
+}
+
+fn analyze_openai(model: &str, key: &str, input: &str) -> Result<String, &'static str> {
+    let result = openai_agent()
+        .post(OPENAI_URL)
         .set("Authorization", &format!("Bearer {key}"))
         .send_json(json!({
-            "model": "gpt-5-mini",
+            "model": model,
             "store": false,
             "reasoning": {"effort":"minimal"},
             "max_output_tokens": 1100,
-            "instructions": "你负责解读公开现货行情。用简体中文纯文本，简短说明现有数据支持的观察、相反情景和需要进一步确认的条件。不要编造数据、新闻或实时价格，不给下单指令或确定性预测。OHLC 只有已结束的K线，每行为UTC毫秒时间戳、开、高、低、收。仅使用提供的资料。",
-            "input": input.to_string()
+            "instructions": SYSTEM_INSTRUCTIONS,
+            "input": input
         }));
     match result {
         Ok(response) => response
@@ -598,6 +821,21 @@ pub fn analyze(
         Err(ureq::Error::Status(_, _)) => Err("AI 接口暂时无法完成请求。"),
         Err(_) => Err("暂时无法连接 OpenAI。"),
     }
+}
+
+fn gemini_response_text(value: &Value) -> Option<String> {
+    let text = value["candidates"]
+        .as_array()?
+        .first()?
+        .get("content")?
+        .get("parts")?
+        .as_array()?
+        .iter()
+        .filter(|part| part.get("thought").and_then(Value::as_bool) != Some(true))
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.trim().is_empty()).then_some(text)
 }
 
 fn response_text(value: &Value) -> Option<String> {
@@ -692,5 +930,21 @@ mod tests {
         assert!((atr(&[bar; 15]).unwrap() - 2.0).abs() < 1e-10);
         assert!(rsi(&[bar; 14]).is_none());
         assert_eq!(response_text(&json!({"output":[{"type":"reasoning"},{"type":"message","content":[{"type":"output_text","text":"走势"}]}]})).as_deref(), Some("走势"));
+        // Gemini response parser skips thought parts and joins visible text parts cleanly.
+        assert_eq!(
+            gemini_response_text(&json!({
+                "candidates": [{
+                    "content": {
+                        "parts": [
+                            {"text": "internal thought", "thought": true},
+                            {"text": "当前区间震荡，等待放量突破。"}
+                        ]
+                    }
+                }]
+            }))
+            .as_deref(),
+            Some("当前区间震荡，等待放量突破。")
+        );
+        assert!(gemini_response_text(&json!({"candidates": []})).is_none());
     }
 }

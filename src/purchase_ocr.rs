@@ -24,6 +24,40 @@ pub struct Import {
     pub card_layout: bool,
 }
 
+// Unified spot/status word lists shared across cards, tables, and single-order detail views.
+const DERIVATIVE_TERMS: &[&str] = &[
+    "合约", "合約", "永续", "永續", "杠杆", "槓桿", "平仓", "平倉", "开仓", "開倉", "FUTURES",
+    "PERPETUAL", "MARGIN", "SWAP",
+];
+const UNFILLED_TERMS: &[&str] = &[
+    "部分成交", "未成交", "未完全成交", "已撤", "已撤销", "已撤單", "已取消", "PARTIALLYFILLED",
+    "CANCELLED", "CANCELED", "UNFILLED", "PENDING",
+];
+const COMPLETED_EXACT: &[&str] = &[
+    "已成交", "全部成交", "完全成交", "已完成", "FILLED", "COMPLETED",
+];
+const QUANTITY: &[&str] = &[
+    "实际成交数量", "已成交数量", "成交数量", "已成交量", "成交量", "成交數量", "已成交數量",
+    "EXECUTED QUANTITY", "EXECUTED QTY", "FILLED QUANTITY", "FILLED QTY", "FILLED AMOUNT",
+];
+const PRICE: &[&str] = &[
+    "实际成交单价", "成交单价", "成交單價", "平均成交价格", "平均成交价", "成交均价", "成交价格",
+    "成交價", "成交均價", "成交价", "AVERAGE FILLED PRICE", "AVERAGE EXECUTION PRICE",
+    "AVERAGE PRICE", "AVG PRICE", "EXECUTION PRICE", "FILLED PRICE", "FILL PRICE",
+];
+const FEE: &[&str] = &["成交手续费", "交易手续费", "手續費", "手续费", "TRADING FEE", "FEE"];
+const BUY_TOTAL: &[&str] = &[
+    "实际支付金额", "实际支付", "实付金额", "总支出", "實付金額", "TOTAL PAID", "TOTAL COST",
+];
+const SELL_TOTAL: &[&str] = &[
+    "实际到账", "实际到账金额", "實際到帳", "净到账", "净收入", "NET PROCEEDS",
+    "TOTAL RECEIVED", "NET RECEIVED",
+];
+const DATE: &[&str] = &[
+    "成交时间", "完成时间", "交易时间", "成交時間", "交易時間", "FILLED AT",
+    "EXECUTION TIME", "TRADE TIME", "FILL TIME", "COMPLETED AT",
+];
+
 pub fn capture(screen: bool) -> Result<Option<Import>, &'static str> {
     let Some(output) = native_ocr(screen)? else {
         return Ok(None);
@@ -44,6 +78,23 @@ pub fn capture(screen: bool) -> Result<Option<Import>, &'static str> {
         Some(8) => Err("无法启动系统截图，请检查系统的截图功能和权限。"),
         _ => Err("本机无法读取这张图片，请尝试 PNG 或 JPG。"),
     }
+}
+
+fn contains_any(compact: &str, terms: &[&str]) -> bool {
+    terms.iter().any(|term| compact.contains(term))
+}
+
+fn has_ascii_word(text: &str, target: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphabetic())
+        .any(|word| word == target)
+}
+
+fn parse_fee_cell(raw: &str, asset: &str, quote: &str) -> (Option<String>, bool, bool) {
+    let parsed = read_fee(raw, asset, quote);
+    let fee_in_base = parsed.as_ref().is_some_and(|(_, base)| *base);
+    let fee = parsed.map(|(value, _)| value);
+    let other_currency = !raw.trim().is_empty() && fee.is_none();
+    (fee, fee_in_base, other_currency)
 }
 
 fn extract_image_text(text: &str) -> Result<Import, &'static str> {
@@ -114,18 +165,13 @@ fn extract_order_detail(text: &str, alternate: &str) -> Option<Result<Receipt, &
     {
         return None;
     }
-    let (head, fills) = text
-        .lines()
-        .position(|line| line.split_whitespace().collect::<String>() == "成交明细")
-        .map_or_else(
-            || (text.lines().collect::<Vec<_>>(), Vec::new()),
-            |index| {
-                (
-                    text.lines().take(index).collect(),
-                    text.lines().skip(index + 1).collect(),
-                )
-            },
-        );
+    let lines: Vec<_> = text.lines().collect();
+    let split = lines
+        .iter()
+        .position(|line| line.split_whitespace().collect::<String>() == "成交明细");
+    let (head, fills) = split.map_or((lines.as_slice(), &[][..]), |i| {
+        (&lines[..i], &lines[i + 1..])
+    });
     let mut order = head
         .iter()
         .map(|line| {
@@ -179,7 +225,6 @@ fn choose_image() -> Result<Option<std::ffi::OsString>, &'static str> {
     let filter: Vec<u16> = "图片\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff\0\0"
         .encode_utf16()
         .collect();
-    // The synchronous file dialog does not retain pointers to these buffers.
     let selected = unsafe {
         let mut options: OPENFILENAMEW = std::mem::zeroed();
         let foreground = GetForegroundWindow();
@@ -207,10 +252,7 @@ fn choose_image() -> Result<Option<std::ffi::OsString>, &'static str> {
             }
             return Ok(None);
         }
-        let end = file
-            .iter()
-            .position(|&character| character == 0)
-            .unwrap_or(file.len());
+        let end = file.iter().position(|&c| c == 0).unwrap_or(file.len());
         std::ffi::OsString::from_wide(&file[..end])
     };
     Ok(Some(selected))
@@ -269,79 +311,6 @@ fn native_ocr(_screen: bool) -> Result<Option<std::process::Output>, &'static st
     Err("图片识别适用于 Windows 和 macOS。")
 }
 
-const QUANTITY: &[&str] = &[
-    "实际成交数量",
-    "已成交数量",
-    "成交数量",
-    "已成交量",
-    "成交量",
-    "成交數量",
-    "已成交數量",
-    "EXECUTED QUANTITY",
-    "EXECUTED QTY",
-    "FILLED QUANTITY",
-    "FILLED QTY",
-    "FILLED AMOUNT",
-];
-const PRICE: &[&str] = &[
-    "实际成交单价",
-    "成交单价",
-    "成交單價",
-    "平均成交价格",
-    "平均成交价",
-    "成交均价",
-    "成交价格",
-    "成交價",
-    "成交均價",
-    "成交价",
-    "AVERAGE FILLED PRICE",
-    "AVERAGE EXECUTION PRICE",
-    "AVERAGE PRICE",
-    "AVG PRICE",
-    "EXECUTION PRICE",
-    "FILLED PRICE",
-    "FILL PRICE",
-];
-const FEE: &[&str] = &[
-    "成交手续费",
-    "交易手续费",
-    "手續費",
-    "手续费",
-    "TRADING FEE",
-    "FEE",
-];
-const BUY_TOTAL: &[&str] = &[
-    "实际支付金额",
-    "实际支付",
-    "实付金额",
-    "总支出",
-    "實付金額",
-    "TOTAL PAID",
-    "TOTAL COST",
-];
-const SELL_TOTAL: &[&str] = &[
-    "实际到账",
-    "实际到账金额",
-    "實際到帳",
-    "净到账",
-    "净收入",
-    "NET PROCEEDS",
-    "TOTAL RECEIVED",
-    "NET RECEIVED",
-];
-const DATE: &[&str] = &[
-    "成交时间",
-    "完成时间",
-    "交易时间",
-    "成交時間",
-    "交易時間",
-    "FILLED AT",
-    "EXECUTION TIME",
-    "TRADE TIME",
-    "FILL TIME",
-    "COMPLETED AT",
-];
-
 fn normalize(text: &str) -> String {
     text.chars()
         .map(|c| match c {
@@ -355,13 +324,15 @@ fn normalize(text: &str) -> String {
 }
 
 fn side(text: &str) -> Option<Side> {
-    let word = |value| {
-        text.split(|c: char| !c.is_ascii_alphabetic())
-            .any(|word| word == value)
-    };
     let compact: String = text.split_whitespace().collect();
-    let buy = word("BUY") || word("BOUGHT") || compact.contains("买入") || compact.contains("買入");
-    let sell = word("SELL") || word("SOLD") || compact.contains("卖出") || compact.contains("賣出");
+    let buy = has_ascii_word(text, "BUY")
+        || has_ascii_word(text, "BOUGHT")
+        || compact.contains("买入")
+        || compact.contains("買入");
+    let sell = has_ascii_word(text, "SELL")
+        || has_ascii_word(text, "SOLD")
+        || compact.contains("卖出")
+        || compact.contains("賣出");
     match (buy, sell) {
         (true, false) => Some(Side::Buy),
         (false, true) => Some(Side::Sell),
@@ -370,10 +341,7 @@ fn side(text: &str) -> Option<Side> {
 }
 
 fn extract_cards(text: &str, today: NaiveDate) -> Option<Vec<Option<Receipt>>> {
-    let rows: Vec<_> = text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .collect();
+    let rows: Vec<_> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let account = identify_account(text);
     let metric_label = |cell: &str, labels: &[&str]| {
         let compact: String = cell.split_whitespace().collect();
@@ -387,76 +355,42 @@ fn extract_cards(text: &str, today: NaiveDate) -> Option<Vec<Option<Receipt>>> {
             .any(|label| name == label.replace(' ', ""))
             .then(|| unit.map(str::to_owned))
     };
-    let cells = |line: &str| line.split(['\t', '|']).count();
     let mut cards = Vec::new();
     let mut start = 0;
     for (index, line) in rows.iter().enumerate() {
         let headers: Vec<_> = line.split(['\t', '|']).collect();
-        let quantity_column = headers
-            .iter()
-            .enumerate()
-            .find_map(|(column, label)| metric_label(label, QUANTITY).map(|unit| (column, unit)));
-        let price_column = headers
-            .iter()
-            .enumerate()
-            .find_map(|(column, label)| metric_label(label, PRICE).map(|unit| (column, unit)));
+        let find_col = |labels| {
+            headers
+                .iter()
+                .enumerate()
+                .find_map(|(col, lbl)| metric_label(lbl, labels).map(|unit| (col, unit)))
+        };
         let (Some((qty_col, qty_unit)), Some((price_col, price_unit))) =
-            (quantity_column, price_column)
+            (find_col(QUANTITY), find_col(PRICE))
         else {
             continue;
         };
         let header = rows[start..index].join("\n");
         let potential_values = rows.get(index + 1).copied();
-        start = index + 1;
-        if potential_values
-            .is_some_and(|line| line.trim_start().starts_with(|c: char| c.is_ascii_digit()))
-        {
-            start += 1;
-        }
+        start = index + 1
+            + usize::from(
+                potential_values
+                    .is_some_and(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit())),
+            );
         let receipt = (|| {
-            let values = potential_values.filter(|values| cells(values) == headers.len())?;
-            let values: Vec<_> = values.split(['\t', '|']).collect();
-            let compact: String = header.split_whitespace().collect();
-            if [
-                "部分成交",
-                "未成交",
-                "未完全成交",
-                "已撤",
-                "已取消",
-                "合约",
-                "合約",
-                "永续",
-                "永續",
-                "杠杆",
-                "槓桿",
-                "平仓",
-                "平倉",
-                "开仓",
-                "開倉",
-                "FUTURES",
-                "PERPETUAL",
-                "MARGIN",
-                "SWAP",
-                "PARTIALLYFILLED",
-                "CANCELLED",
-                "CANCELED",
-                "UNFILLED",
-            ]
-            .iter()
-            .any(|word| compact.contains(word))
-            {
+            let values: Vec<_> = potential_values?.split(['\t', '|']).collect();
+            if values.len() != headers.len() {
                 return None;
             }
-            if !["完全成交", "全部成交", "已成交", "FILLED"]
-                .iter()
-                .any(|word| compact.contains(word))
+            let compact: String = header.split_whitespace().collect();
+            if contains_any(&compact, DERIVATIVE_TERMS)
+                || contains_any(&compact, UNFILLED_TERMS)
+                || !contains_any(&compact, COMPLETED_EXACT)
             {
                 return None;
             }
             let (asset, quote) = pair(&header).ok()?;
-            if qty_unit.is_some_and(|unit| unit != asset)
-                || price_unit.is_some_and(|unit| unit != quote)
-            {
+            if qty_unit.is_some_and(|u| u != asset) || price_unit.is_some_and(|u| u != quote) {
                 return None;
             }
             let direction = side(&header)?;
@@ -465,33 +399,24 @@ fn extract_cards(text: &str, today: NaiveDate) -> Option<Vec<Option<Receipt>>> {
                 .flat_map(|line| line.split('\t'))
                 .filter_map(|line| card_date(line, today))
                 .collect();
-            let date = unique(dates.iter().map(|(date, _)| date.clone())).ok()??;
+            let date = unique(dates.iter().map(|(d, _)| d.clone())).ok()??;
             let assumed_beijing = dates.iter().any(|(_, assumed)| *assumed);
-            let quantity =
-                numeric(values[qty_col], Some(&asset), true).filter(|value| value != "0")?;
-            let price =
-                numeric(values[price_col], Some(&quote), true).filter(|value| value != "0")?;
-            let fee_col = headers
+            let quantity = numeric(values[qty_col], Some(&asset), true).filter(|v| v != "0")?;
+            let price = numeric(values[price_col], Some(&quote), true).filter(|v| v != "0")?;
+            let (fee, fee_in_base, other_fee_currency) = headers
                 .iter()
-                .position(|label| metric_label(label, FEE).is_some());
-            let parsed_fee = fee_col.and_then(|col| read_fee(values[col], &asset, &quote));
-            let fee_in_base = parsed_fee.as_ref().is_some_and(|(_, base)| *base);
-            let fee = parsed_fee.map(|(value, _)| value);
-            let other_fee_currency =
-                fee_col.is_some_and(|col| !values[col].trim().is_empty() && fee.is_none());
+                .position(|lbl| metric_label(lbl, FEE).is_some())
+                .map_or((None, false, false), |col| {
+                    parse_fee_cell(values[col], &asset, &quote)
+                });
+            let total_labels = if direction == Side::Buy {
+                BUY_TOTAL
+            } else {
+                SELL_TOTAL
+            };
             let total = headers
                 .iter()
-                .position(|label| {
-                    metric_label(
-                        label,
-                        if direction == Side::Buy {
-                            BUY_TOTAL
-                        } else {
-                            SELL_TOTAL
-                        },
-                    )
-                    .is_some()
-                })
+                .position(|lbl| metric_label(lbl, total_labels).is_some())
                 .and_then(|col| numeric(values[col], Some(&quote), true));
             Some(Receipt {
                 asset,
@@ -511,10 +436,7 @@ fn extract_cards(text: &str, today: NaiveDate) -> Option<Vec<Option<Receipt>>> {
     }
     let compact: String = text.split_whitespace().collect();
     (!cards.is_empty()
-        && (cards.len() > 1
-            || ["历史委托", "歷史委託", "ORDERHISTORY"]
-                .iter()
-                .any(|word| compact.contains(word))))
+        && (cards.len() > 1 || contains_any(&compact, &["历史委托", "歷史委託", "ORDERHISTORY"])))
     .then_some(cards)
 }
 
@@ -531,16 +453,15 @@ fn card_date(text: &str, today: NaiveDate) -> Option<(String, bool)> {
     if month.len() > 2 || day.len() > 2 {
         return None;
     }
-    let month = month.parse().ok()?;
-    let day = day.parse().ok()?;
-    [today.year(), today.year() - 1]
-        .into_iter()
-        .find_map(|year| {
-            let date = NaiveDate::from_ymd_opt(year, month, day)?;
-            (date <= today)
-                .then(|| read_date(&format!("{date} {clock}")))
-                .flatten()
-        })
+    let month: u32 = month.parse().ok()?;
+    let day: u32 = day.parse().ok()?;
+    // Search up to 4 years back so 02/29 leap dates also resolve cleanly in non-leap years.
+    (0..=4).find_map(|back| {
+        let date = NaiveDate::from_ymd_opt(today.year() - back, month, day)?;
+        (date <= today)
+            .then(|| read_date(&format!("{date} {clock}")))
+            .flatten()
+    })
 }
 
 fn extract_table(text: &str) -> Option<Result<Import, &'static str>> {
@@ -548,87 +469,50 @@ fn extract_table(text: &str) -> Option<Result<Import, &'static str>> {
         .lines()
         .map(|line| line.split(['\t', '|']).map(str::trim).collect())
         .collect();
-    let matches = |text: &str, labels: &[&str]| {
-        let compact: String = text.split_whitespace().collect();
+    let matches = |cell: &str, labels: &[&str]| {
+        let compact: String = cell.split_whitespace().collect();
         labels.iter().any(|label| compact == label.replace(' ', ""))
     };
     let (header_index, header, columns) = rows.iter().enumerate().find_map(|(index, header)| {
         let col = |labels: &[&str]| header.iter().position(|cell| matches(cell, labels));
         let direction = col(&[
-            "方向",
-            "买卖方向",
-            "買賣方向",
-            "买卖",
-            "買賣",
-            "SIDE",
-            "DIRECTION",
+            "方向", "买卖方向", "買賣方向", "买卖", "買賣", "SIDE", "DIRECTION",
         ])?;
-        let pair = col(&[
-            "交易对",
-            "交对",
-            "交易對",
-            "币对",
-            "幣對",
-            "交易品种",
-            "PAIR",
-            "SYMBOL",
-            "TRADING PAIR",
-            "INSTRUMENT",
+        let pair_col = col(&[
+            "交易对", "交对", "交易對", "币对", "幣對", "交易品种", "PAIR", "SYMBOL",
+            "TRADING PAIR", "INSTRUMENT",
         ])?;
-        let columns = [
-            col(DATE).or_else(|| col(&["时间", "時間", "TIME", "DATE"]))?,
-            pair,
-            direction,
-            col(QUANTITY)?,
-            col(PRICE)?,
-        ];
-        Some((index, header, columns))
+        Some((
+            index,
+            header,
+            [
+                col(DATE).or_else(|| col(&["时间", "時間", "TIME", "DATE"]))?,
+                pair_col,
+                direction,
+                col(QUANTITY)?,
+                col(PRICE)?,
+            ],
+        ))
     })?;
     let [date_index, pair_index, side_index, quantity_index, price_index] = columns;
     let col = |labels: &[&str]| header.iter().position(|cell| matches(cell, labels));
     let status = col(&["状态", "狀態", "订单状态", "STATUS", "ORDER STATUS"]);
     let market = col(&[
-        "市场",
-        "市場",
-        "类型",
-        "交易类型",
-        "交类型",
-        "交易類型",
-        "MARKET",
-        "MARKET TYPE",
-        "TYPE",
+        "市场", "市場", "类型", "交易类型", "交类型", "交易類型", "MARKET", "MARKET TYPE", "TYPE",
     ]);
     let fee_index = col(FEE);
     let buy_total = col(BUY_TOTAL);
     let sell_total = col(SELL_TOTAL);
     let compact: String = text.split_whitespace().collect();
-    let spot = compact.contains("现货") || compact.contains("現貨") || compact.contains("SPOT");
-    let derivative = [
-        "合约",
-        "合約",
-        "永续",
-        "永續",
-        "杠杆",
-        "槓桿",
-        "FUTURES",
-        "PERPETUAL",
-        "MARGIN",
-    ]
-    .iter()
-    .any(|term| compact.contains(term));
-    let history = [
-        "成交历史",
-        "成交歷史",
-        "成交记录",
-        "成交記錄",
-        "成交明细",
-        "成交明細",
-        "TRADEHISTORY",
-        "SPOTTRADES",
-        "FILLHISTORY",
-    ]
-    .iter()
-    .any(|term| compact.contains(term));
+    let spot = contains_any(&compact, &["现货", "現貨", "SPOT"]);
+    let derivative = contains_any(&compact, DERIVATIVE_TERMS);
+    let history = contains_any(
+        &compact,
+        &[
+            "成交历史", "成交歷史", "成交记录", "成交記錄", "成交明细", "成交明細",
+            "TRADEHISTORY", "SPOTTRADES", "FILLHISTORY",
+        ],
+    );
     if (market.is_none() && (!spot || derivative)) || (status.is_none() && !history) {
         return Some(Err(
             "请保留现货成交历史标题，或列表中的交易类型和已成交状态。",
@@ -649,36 +533,20 @@ fn extract_table(text: &str) -> Option<Result<Import, &'static str>> {
         if direction.is_none() && date.is_none() {
             continue;
         }
-        let parse = || {
+        let parsed = (|| {
             if cells.len() != header.len()
                 || market.is_some_and(|i| !matches(cell(i), &["现货", "現貨", "SPOT"]))
-                || status.is_some_and(|i| {
-                    !matches(
-                        cell(i),
-                        &[
-                            "已成交",
-                            "全部成交",
-                            "完全成交",
-                            "已完成",
-                            "FILLED",
-                            "COMPLETED",
-                        ],
-                    )
-                })
+                || status.is_some_and(|i| !matches(cell(i), COMPLETED_EXACT))
             {
                 return None;
             }
             let side = direction?;
             let (asset, quote) = pair(cell(pair_index)).ok()?;
             let (date, assumed_beijing) = date?;
-            let quantity =
-                numeric(cell(quantity_index), Some(&asset), true).filter(|n| n != "0")?;
+            let quantity = numeric(cell(quantity_index), Some(&asset), true).filter(|n| n != "0")?;
             let price = numeric(cell(price_index), Some(&quote), true).filter(|n| n != "0")?;
-            let raw_fee = fee_index.map(cell).unwrap_or("");
-            let parsed_fee = read_fee(raw_fee, &asset, &quote);
-            let fee_in_base = parsed_fee.as_ref().is_some_and(|(_, base)| *base);
-            let fee = parsed_fee.map(|(value, _)| value);
-            let other_fee_currency = !raw_fee.trim().is_empty() && fee.is_none();
+            let (fee, fee_in_base, other_fee_currency) =
+                parse_fee_cell(fee_index.map(cell).unwrap_or(""), &asset, &quote);
             let total = match side {
                 Side::Buy => buy_total,
                 Side::Sell => sell_total,
@@ -697,8 +565,8 @@ fn extract_table(text: &str) -> Option<Result<Import, &'static str>> {
                 assumed_beijing,
                 other_fee_currency,
             })
-        };
-        if let Some(receipt) = parse() {
+        })();
+        if let Some(receipt) = parsed {
             receipts.push(receipt);
         } else {
             skipped += 1;
@@ -730,57 +598,21 @@ fn extract_detail(text: &str, confirm_spot: bool) -> Result<Receipt, &'static st
     if lines.len() > 160 {
         return Err("请裁剪为一笔现货成交详情或一张完整的成交列表。");
     }
-    let compact = normalized.split_whitespace().collect::<String>();
-    let word = |value: &str| {
-        normalized
-            .split(|c: char| !c.is_ascii_alphabetic())
-            .any(|word| word == value)
-    };
-    let contains = |terms: &[&str]| terms.iter().any(|term| compact.contains(term));
-    let spot = word("SPOT") || contains(&["现货", "現貨"]);
+    let compact: String = normalized.split_whitespace().collect();
+    let spot = has_ascii_word(&normalized, "SPOT") || contains_any(&compact, &["现货", "現貨"]);
     let side = side(&normalized).ok_or("截图的现货买卖方向不明确。")?;
-    if (!spot && !confirm_spot)
-        || word("FUTURES")
-        || word("PERPETUAL")
-        || word("MARGIN")
-        || contains(&[
-            "合约", "合約", "永续", "永續", "杠杆", "槓桿", "平仓", "開倉",
-        ])
-    {
+    if (!spot && !confirm_spot) || contains_any(&compact, DERIVATIVE_TERMS) {
         return Err("未能确认是单笔现货成交。请裁剪出交易类型和成交方向。");
     }
-    let completed = lines.iter().any(|line| {
-        matches!(
-            *line,
-            "FILLED" | "COMPLETED" | "已成交" | "全部成交" | "完全成交" | "已完成"
-        )
-    }) || contains(&[
-        "状态:已成交",
-        "状态:已完成",
-        "狀態:已成交",
-        "STATUS:FILLED",
-        "STATUS:COMPLETED",
-        "成交详情",
-        "成交詳情",
-        "FILLDETAILS",
-        "TRADEDETAILS",
-        "全部成交",
-        "完全成交",
-    ]);
-    if !completed
-        || word("UNFILLED")
-        || word("PENDING")
-        || word("CANCELED")
-        || word("CANCELLED")
-        || contains(&[
-            "部分成交",
-            "未成交",
-            "未完全成交",
-            "已撤销",
-            "已撤單",
-            "PARTIALLYFILLED",
-        ])
-    {
+    let completed = lines.iter().any(|l| COMPLETED_EXACT.contains(l))
+        || contains_any(
+            &compact,
+            &[
+                "状态:已成交", "状态:已完成", "狀態:已成交", "STATUS:FILLED", "STATUS:COMPLETED",
+                "成交详情", "成交詳情", "FILLDETAILS", "TRADEDETAILS", "全部成交", "完全成交",
+            ],
+        );
+    if !completed || contains_any(&compact, UNFILLED_TERMS) {
         return Err("请使用已成交的现货详情，保留成交状态和实际成交数据。");
     }
     let (asset, quote) = pair(&normalized)?;
@@ -814,8 +646,7 @@ fn extract_detail(text: &str, confirm_spot: bool) -> Result<Receipt, &'static st
     }
     let fee = unique(parsed.into_iter().map(|(value, _)| value))?;
     let other_fee_currency = fee.is_none()
-        && labeled_values(&lines, FEE)
-            .any(|value| value.chars().any(|character| character.is_ascii_digit()));
+        && labeled_values(&lines, FEE).any(|v| v.chars().any(|c| c.is_ascii_digit()));
     let total_labels = if side == Side::Buy {
         BUY_TOTAL
     } else {
@@ -858,13 +689,13 @@ fn identify_account(text: &str) -> Option<&'static str> {
     let compact: String = text.split_whitespace().collect();
     let accounts = [("BINANCE", "Binance"), ("OKX", "OKX"), ("GATE", "Gate")];
     let mut matches = accounts.into_iter().filter(|(tag, _)| {
-        text.split(|c: char| !c.is_ascii_alphabetic())
-            .any(|word| word == *tag)
+        has_ascii_word(text, tag)
             || (*tag == "BINANCE" && compact.contains("币安"))
             || (*tag == "OKX"
-                && ["欧易", "歐易", "OKX现货", "OKX現貨", "OKXSPOT", "OKX成交"]
-                    .iter()
-                    .any(|term| compact.contains(term)))
+                && contains_any(
+                    &compact,
+                    &["欧易", "歐易", "OKX现货", "OKX現貨", "OKXSPOT", "OKX成交"],
+                ))
     });
     matches
         .next()
@@ -873,14 +704,14 @@ fn identify_account(text: &str) -> Option<&'static str> {
 }
 
 fn pair(text: &str) -> Result<(String, String), &'static str> {
-    let quote_codes = [
+    const QUOTE_CODES: &[&str] = &[
         "USDT", "CNY", "USDC", "FDUSD", "USD", "EUR", "BTC", "ETH", "BNB",
     ];
     let mut compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    for separator in ["/", "-", "_"] {
+    for sep in ["/", "-", "_"] {
         compact = compact
-            .replace(&format!(" {separator}"), separator)
-            .replace(&format!("{separator} "), separator);
+            .replace(&format!(" {sep}"), sep)
+            .replace(&format!("{sep} "), sep);
     }
     let mut pairs = Vec::new();
     for token in
@@ -889,9 +720,9 @@ fn pair(text: &str) -> Result<(String, String), &'static str> {
         let Some((base, quote)) = token.split_once(['/', '-', '_']) else {
             continue;
         };
-        if quote_codes.contains(&quote)
+        if QUOTE_CODES.contains(&quote)
             && crate::model::valid_asset(base)
-            && base.bytes().any(|byte| byte.is_ascii_alphabetic())
+            && base.bytes().any(|b| b.is_ascii_alphabetic())
         {
             let item = (base.to_owned(), quote.to_owned());
             if !pairs.contains(&item) {
@@ -901,14 +732,11 @@ fn pair(text: &str) -> Result<(String, String), &'static str> {
     }
     if pairs.is_empty() {
         for line in text.lines() {
-            let name = line
-                .rsplit_once(':')
-                .map_or(line, |(_, value)| value)
-                .trim();
+            let name = line.rsplit_once(':').map_or(line, |(_, v)| v).trim();
             if let Some(base) = name.strip_suffix("USDT") {
                 if base.len() <= 12
-                    && base.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                    && base.bytes().any(|byte| byte.is_ascii_alphabetic())
+                    && base.bytes().all(|b| b.is_ascii_alphanumeric())
+                    && base.bytes().any(|b| b.is_ascii_alphabetic())
                     && !pairs.iter().any(|(asset, _)| asset == base)
                 {
                     pairs.push((base.into(), "USDT".into()));
@@ -963,10 +791,7 @@ fn after_label<'a>(line: &'a str, label: &str) -> Option<&'a str> {
 fn numeric(text: &str, unit: Option<&str>, allow_no_unit: bool) -> Option<String> {
     let mut text = text.trim();
     let mut explicit_unit = false;
-    if let Some((prefix, rest)) = text
-        .strip_prefix('(')
-        .and_then(|value| value.split_once(')'))
-    {
+    if let Some((prefix, rest)) = text.strip_prefix('(').and_then(|v| v.split_once(')')) {
         if unit != Some(prefix.trim()) {
             return None;
         }
@@ -991,13 +816,12 @@ fn numeric(text: &str, unit: Option<&str>, allow_no_unit: bool) -> Option<String
     }
     let suffix = suffix.trim();
     if let Some(unit) = unit {
-        if suffix.is_empty() && !allow_no_unit && !explicit_unit {
+        if (suffix.is_empty() && !allow_no_unit && !explicit_unit)
+            || (!suffix.is_empty() && suffix != unit)
+        {
             return None;
         }
-        if !suffix.is_empty() && suffix != unit {
-            return None;
-        }
-    } else if !suffix.is_empty() && !suffix.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+    } else if !suffix.is_empty() && !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
     }
     let number: String = raw
@@ -1006,17 +830,17 @@ fn numeric(text: &str, unit: Option<&str>, allow_no_unit: bool) -> Option<String
         .map(|c| if matches!(c, '·' | '・') { '.' } else { c })
         .collect();
     let int = number.split('.').next()?;
-    if int.contains(',') && !int.split(',').skip(1).all(|group| group.len() == 3) {
+    if int.contains(',') {
+        let mut groups = int.split(',');
+        let first = groups.next()?;
+        if first.is_empty() || first.len() > 3 || !groups.all(|g| g.len() == 3) {
+            return None;
+        }
+    }
+    if number.split_once('.').is_some_and(|(_, dec)| dec.contains(',')) {
         return None;
     }
-    if number
-        .split_once('.')
-        .is_some_and(|(_, decimal)| decimal.contains(','))
-    {
-        return None;
-    }
-    let number = number.replace(',', "");
-    let value = number.parse::<f64>().ok()?;
+    let value = number.replace(',', "").parse::<f64>().ok()?;
     (0.0..=1e15).contains(&value).then_some(value.to_string())
 }
 
@@ -1026,30 +850,24 @@ fn read_date(value: &str) -> Option<(String, bool)> {
     let (time, offset, assumed) = if let Some(time) = value
         .strip_suffix("UTC+8")
         .or_else(|| value.strip_suffix("UTC+08:00"))
+        .or_else(|| value.strip_suffix("北京时间"))
+        .or_else(|| value.strip_suffix("北京時間"))
     {
         (time, 0, false)
     } else if let Some(time) = value
         .strip_suffix("UTC")
-        .or_else(|| value.strip_suffix("Z"))
+        .or_else(|| value.strip_suffix('Z'))
     {
         (time, 8, false)
-    } else if let Some(time) = value
-        .strip_suffix("北京时间")
-        .or_else(|| value.strip_suffix("北京時間"))
-    {
-        (time, 0, false)
     } else {
         (value, 0, true)
     };
     let compact: String = time
         .chars()
         .filter(|c| !c.is_whitespace() && *c != 'T')
-        .map(|c| {
-            if matches!(c, '/' | '一' | '—' | '−' | 'ー') {
-                '-'
-            } else {
-                c
-            }
+        .map(|c| match c {
+            '/' | '一' | '—' | '−' | 'ー' => '-',
+            _ => c,
         })
         .collect();
     let boundary = compact.find(':')?.checked_sub(2)?;
@@ -1057,18 +875,17 @@ fn read_date(value: &str) -> Option<(String, bool)> {
     let time = format!("{day} {clock}");
     let parsed = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"]
         .into_iter()
-        .find_map(|format| NaiveDateTime::parse_from_str(&time, format).ok())?;
+        .find_map(|fmt| NaiveDateTime::parse_from_str(&time, fmt).ok())?;
     let local = parsed.checked_add_signed(Duration::hours(offset))?;
-    let format = if clock.matches(':').count() > 1 {
+    let fmt = if clock.matches(':').count() > 1 {
         "%Y-%m-%d %H:%M:%S"
     } else {
         "%Y-%m-%d %H:%M"
     };
-    Some((local.format(format).to_string(), assumed))
+    Some((local.format(fmt).to_string(), assumed))
 }
 
-fn unique(values: impl Iterator<Item = String>) -> Result<Option<String>, &'static str> {
-    let mut values = values;
+fn unique(mut values: impl Iterator<Item = String>) -> Result<Option<String>, &'static str> {
     let first = values.next();
     if values.any(|value| Some(&value) != first.as_ref()) {
         Err("截图存在多组不同的成交数据，请裁剪到一笔成交。")
@@ -1119,6 +936,11 @@ mod tests {
             card_date("卖出 12/31 23:59:59", january).unwrap().0,
             "2025-12-31 23:59:59"
         );
+        // Leap day 02/29 resolves cleanly in non-leap year.
+        assert_eq!(
+            card_date("买入 02/29 10:00:00", january).unwrap().0,
+            "2024-02-29 10:00:00"
+        );
     }
 
     const SPOT: &str = "币 安 现 货 订 单\n交 对 ： BTC/USDT\n方 向 ： 买 入\n状 态 ： 已 成 交\n成 交 数 量 ： 0 · 0125 BTC\n成 交 均 价 ： 59 ， 220 · 50 USDT\n手 续 费 ： 0 · 73 USDT\n实 际 支 付 ： 740 · 99 USDT\n成 交 时 间 ： 2026 一 1 2 一 03 10 ： 15 ： 30 UTC+8";
@@ -1140,6 +962,7 @@ mod tests {
         assert_eq!(receipt.price.as_deref(), Some("1850.12"));
         assert_eq!(receipt.date.as_deref(), Some("2026-12-04 05:10:01"));
         assert!(receipt.other_fee_currency && receipt.fee.is_none());
+        assert!(numeric(",000", None, true).is_none());
     }
 
     #[test]
@@ -1152,6 +975,7 @@ mod tests {
         assert_eq!(receipt.total.as_deref(), Some("740.99"));
         for unsuitable in [
             SPOT.replace("现 货", "合 约"),
+            format!("{SPOT}\n开仓"),
             format!("{SPOT}\n卖出"),
             SPOT.replace("已 成 交", "未 成 交"),
             SPOT.replace("已 成 交", "部分成交"),

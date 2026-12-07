@@ -19,7 +19,8 @@ lipo -create "$target/purchase-ocr-arm64" "$target/purchase-ocr-x86_64" \
     -output "$app/MacOS/purchase-ocr"
 codesign --force --sign - "$app/MacOS/purchase-ocr"
 cp assets/app-icon.icns assets/OFL.txt "$app/Resources/"
-cat > "$app/Info.plist" <<'PLIST'
+VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+cat > "$app/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -28,11 +29,11 @@ cat > "$app/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>虚拟日记</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleIconFile</key><string>app-icon.icns</string>
-  <key>CFBundleShortVersionString</key><string>2.13.1</string>
-  <key>CFBundleVersion</key><string>2.13.1</string>
+  <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+  <key>CFBundleVersion</key><string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
 </dict></plist>
 PLIST
 codesign --force --sign - "$stage/虚拟日记.app"
-pkgbuild --root "$stage" --identifier local.btc.desktop.quote --version 2.13.1 \
+pkgbuild --root "$stage" --identifier local.btc.desktop.quote --version "$VERSION" \
     --install-location /Applications "dist/虚拟日记-macOS-安装包.pkg"
