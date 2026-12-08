@@ -3,6 +3,7 @@
 mod analysis;
 mod chart;
 mod glass;
+mod icons;
 mod market;
 mod model;
 mod patterns;
@@ -156,31 +157,7 @@ fn with_alpha(c: Color32, alpha: u8) -> Color32 {
 }
 
 fn coin_accent(asset: &str) -> Color32 {
-    match asset {
-        "BTC" => Color32::from_rgb(247, 166, 72),
-        "ETH" => Color32::from_rgb(126, 142, 252),
-        "SOL" => Color32::from_rgb(154, 120, 255),
-        "BNB" => Color32::from_rgb(242, 192, 68),
-        "USDT" | "USDC" => Color32::from_rgb(76, 206, 168),
-        "MATIC" | "POL" => Color32::from_rgb(164, 118, 255),
-        "NEAR" => Color32::from_rgb(98, 200, 245),
-        "WLD" => Color32::from_rgb(236, 140, 198),
-        "DOGE" => Color32::from_rgb(232, 196, 108),
-        "XRP" => Color32::from_rgb(106, 190, 250),
-        _ => {
-            const PALETTE: [Color32; 5] = [
-                ACCENT_VIOLET,
-                ACCENT_ROSE,
-                ACCENT_CYAN,
-                GAIN,
-                ACCENT_AMBER,
-            ];
-            let hash = asset
-                .bytes()
-                .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
-            PALETTE[hash % PALETTE.len()]
-        }
-    }
+    icons::accent(asset)
 }
 
 fn action(label: impl Into<String>) -> egui::Button<'static> {
@@ -820,82 +797,19 @@ impl Board {
     }
 
     fn coin(&self, asset: &str, x: f32, y: f32) {
-        let p = self.pos(x, y);
-        let point = |dx: f32, dy: f32| p + Vec2::new(dx, dy);
-        let accent = coin_accent(asset);
-        // Jewel-toned circular medallion with soft halo + colored rim matching reference badges.
-        self.painter.circle_filled(p, 15.0, with_alpha(accent, 22));
-        self.painter.circle_filled(p, 13.0, WELL);
-        self.painter.circle_filled(p, 12.0, lerp_color(SUBCARD, accent, 0.24));
-        self.painter
-            .circle_stroke(p, 12.2, Stroke::new(1.1_f32, with_alpha(accent, 175)));
-        let polygon = |coords: &[(f32, f32)]| {
-            self.painter.add(egui::Shape::convex_polygon(
-                coords.iter().map(|&(a, b)| point(a, b)).collect(),
-                INK,
-                Stroke::NONE,
-            ));
-        };
-        let line = |coords: &[(f32, f32)], width| {
-            self.painter.add(egui::Shape::line(
-                coords.iter().map(|&(a, b)| point(a, b)).collect(),
-                Stroke::new(width, INK),
-            ));
-        };
-        match asset {
-            "ETH" => {
-                polygon(&[(0.0, -7.2), (4.3, 0.0), (0.0, 2.4), (-4.3, 0.0)]);
-                polygon(&[(-4.3, 1.8), (0.0, 4.4), (4.3, 1.8), (0.0, 7.2)]);
-            }
-            "BNB" => {
-                for dx in [-5.0, 0.0, 5.0] {
-                    polygon(&[(dx, -1.7), (dx + 1.7, 0.0), (dx, 1.7), (dx - 1.7, 0.0)]);
-                }
-                line(&[(-3.4, -1.7), (0.0, -5.0), (3.4, -1.7)], 1.6_f32);
-                line(&[(-3.4, 1.7), (0.0, 5.0), (3.4, 1.7)], 1.6_f32);
-            }
-            "SOL" => {
-                for dy in [-3.8, 0.0, 3.8] {
-                    line(&[(-4.8, dy + 0.8), (4.8, dy - 0.8)], 1.7_f32);
-                }
-            }
-            "NEAR" => line(
-                &[
-                    (-4.8, 4.3),
-                    (-4.8, -4.8),
-                    (4.8, 4.8),
-                    (4.8, -4.8),
-                    (1.4, -1.4),
-                ],
-                1.6_f32,
-            ),
-            "WLD" => {
-                self.painter
-                    .circle_stroke(p, 6.0, Stroke::new(1.3_f32, INK));
-                line(&[(-6.0, 0.0), (6.0, 0.0)], 1.2_f32);
-                line(&[(-2.5, -5.0), (-2.5, 5.0)], 1.1_f32);
-                line(&[(2.5, -5.0), (2.5, 5.0)], 1.1_f32);
-            }
-            "USDT" => {
-                line(&[(-5.0, -4.3), (5.0, -4.3)], 1.7_f32);
-                line(&[(0.0, -4.3), (0.0, 5.8)], 1.7_f32);
-                line(&[(-5.8, 0.0), (5.8, 0.0)], 1.1_f32);
-            }
-            _ => {
-                let symbol = if asset == "BTC" {
-                    "₿".into()
-                } else {
-                    asset.chars().take(1).collect::<String>()
-                };
-                self.painter.text(
-                    p,
-                    egui::Align2::CENTER_CENTER,
-                    symbol,
-                    egui::FontId::proportional(if asset == "BTC" { 14.5 } else { 11.5 }),
-                    INK,
-                );
-            }
-        }
+        self.coin_sized(asset, x, y, 12.0);
+    }
+
+    fn coin_sized(&self, asset: &str, x: f32, y: f32, radius: f32) {
+        icons::paint(
+            &self.painter,
+            self.pos(x, y),
+            radius,
+            asset,
+            WELL,
+            SUBCARD,
+            INK,
+        );
     }
 }
 
@@ -1808,8 +1722,14 @@ impl Diary {
         };
         canvas.panel(0.0, 0.0, bounds.width(), bounds.height());
         let mut selected = None;
+        let icon_offset = if !self.chart_asset.is_empty() {
+            canvas.coin_sized(&self.chart_asset, 26.0, 23.0, 9.5);
+            26.0
+        } else {
+            0.0
+        };
         ui.scope_builder(
-            egui::UiBuilder::new().max_rect(canvas.rect(16.0, 12.0, 118.0, 24.0)),
+            egui::UiBuilder::new().max_rect(canvas.rect(16.0 + icon_offset, 12.0, 118.0, 24.0)),
             |ui| {
                 egui::ComboBox::from_id_salt("chart coin")
                     .width(104.0)
@@ -1833,13 +1753,13 @@ impl Diary {
             },
         );
         let edit = ui.put(
-            canvas.rect(141.0, 12.0, 123.0, 22.0),
+            canvas.rect(141.0 + icon_offset, 12.0, 118.0, 22.0),
             egui::TextEdit::singleline(&mut self.chart_input)
                 .hint_text("输入币种")
                 .char_limit(25),
         );
         if ui
-            .put(canvas.rect(271.0, 12.0, 47.0, 22.0), action("切换"))
+            .put(canvas.rect(266.0 + icon_offset, 12.0, 47.0, 22.0), action("切换"))
             .clicked()
             || (edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
         {
@@ -2433,8 +2353,9 @@ impl Diary {
         canvas.text(148.0, 59.0, "威科夫", 16.0, ACCENT_LAVENDER);
         canvas.text(197.0, 59.0, "走势", 16.0, INK);
         if !instrument.is_empty() {
+            canvas.coin_sized(&self.chart_asset, 248.0, 68.0, 8.2);
             canvas.pill_tinted(
-                240.0,
+                263.0,
                 58.5,
                 &instrument,
                 INK,
@@ -2447,7 +2368,7 @@ impl Diary {
             let g = canvas
                 .painter
                 .layout_no_wrap(live_text.clone(), egui::FontId::proportional(10.0), DIM);
-            let pill_pos = canvas.pos(340.0, 58.5);
+            let pill_pos = canvas.pos(360.0, 58.5);
             let pill_rect = egui::Rect::from_min_size(pill_pos, Vec2::new(g.size().x + 24.0, 19.0));
             canvas.painter.rect(
                 pill_rect,
@@ -2456,7 +2377,7 @@ impl Diary {
                 Stroke::new(1.0_f32, BORDER_SUBTLE),
                 egui::StrokeKind::Inside,
             );
-            canvas.dot(350.0, 68.0, 2.3, ACCENT_CYAN);
+            canvas.dot(370.0, 68.0, 2.3, ACCENT_CYAN);
             canvas.painter.galley(
                 egui::pos2(pill_rect.left() + 18.0, pill_rect.center().y - g.size().y * 0.5),
                 g,
@@ -3108,8 +3029,9 @@ impl Diary {
                 "实盘回买"
             };
             let accent = coin_accent(asset);
+            canvas.coin_sized(asset, 250.0, 331.5, 7.6);
             canvas.pill_tinted(
-                244.0,
+                264.0,
                 322.0,
                 &format!("{asset} · {kind}"),
                 INK,
