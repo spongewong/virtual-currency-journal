@@ -593,7 +593,10 @@ impl Board {
     }
 
     fn dot(&self, x: f32, y: f32, radius: f32, color: Color32) {
-        let p = self.pos(x, y);
+        self.dot_at(self.pos(x, y), radius, color);
+    }
+
+    fn dot_at(&self, p: egui::Pos2, radius: f32, color: Color32) {
         self.painter
             .circle_filled(p, radius + 3.6, with_alpha(color, 20));
         self.painter
@@ -610,12 +613,23 @@ impl Board {
         fill: Color32,
         border_color: Color32,
     ) {
+        self.pill_at(self.pos(x, y), text, text_color, fill, border_color);
+    }
+
+    fn pill_at(
+        &self,
+        pos: egui::Pos2,
+        text: &str,
+        text_color: Color32,
+        fill: Color32,
+        border_color: Color32,
+    ) -> f32 {
         let galley =
             self.painter
                 .layout_no_wrap(text.into(), egui::FontId::proportional(10.0), text_color);
-        let pos = self.pos(x, y);
         let pad = Vec2::new(8.0, 2.8);
-        let rect = egui::Rect::from_min_size(pos, galley.size() + pad * 2.0);
+        let size = galley.size() + pad * 2.0;
+        let rect = egui::Rect::from_min_size(pos, size);
         self.painter.rect(
             rect,
             99.0,
@@ -624,22 +638,40 @@ impl Board {
             egui::StrokeKind::Inside,
         );
         self.painter.galley(pos + pad, galley, text_color);
+        size.x
     }
 
-    fn equalizer(
+    fn pill_right(
         &self,
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-        levels: &[f32],
-        colors: (Color32, Color32),
-    ) {
+        right_top: egui::Pos2,
+        text: &str,
+        text_color: Color32,
+        fill: Color32,
+        border_color: Color32,
+    ) -> f32 {
+        let galley =
+            self.painter
+                .layout_no_wrap(text.into(), egui::FontId::proportional(10.0), text_color);
+        let pad = Vec2::new(8.0, 2.8);
+        let size = galley.size() + pad * 2.0;
+        let pos = egui::pos2(right_top.x - size.x, right_top.y);
+        let rect = egui::Rect::from_min_size(pos, size);
+        self.painter.rect(
+            rect,
+            99.0,
+            fill,
+            Stroke::new(1.0_f32, border_color),
+            egui::StrokeKind::Inside,
+        );
+        self.painter.galley(pos + pad, galley, text_color);
+        size.x
+    }
+
+    fn equalizer_in(&self, rect: egui::Rect, levels: &[f32], colors: (Color32, Color32)) {
         if levels.is_empty() {
             return;
         }
         let (start, end) = colors;
-        let rect = self.rect(x, y, width, height);
         let count = levels.len();
         let step = rect.width() / count as f32;
         let bar_w = (step * 0.48).clamp(1.6, 3.2);
@@ -756,8 +788,12 @@ impl Board {
     }
 
     fn text(&self, x: f32, y: f32, text: impl ToString, size: f32, color: Color32) {
+        self.text_at(self.pos(x, y), text, size, color);
+    }
+
+    fn text_at(&self, pos: egui::Pos2, text: impl ToString, size: f32, color: Color32) {
         self.painter.text(
-            self.pos(x, y),
+            pos,
             egui::Align2::LEFT_TOP,
             text,
             egui::FontId::proportional(size),
@@ -770,13 +806,17 @@ impl Board {
     }
 
     fn detail_max(&self, x: f32, y: f32, value: impl AsRef<str>, color: Color32, max_w: f32) {
+        self.detail_at(self.pos(x, y), value, color, max_w);
+    }
+
+    fn detail_at(&self, pos: egui::Pos2, value: impl AsRef<str>, color: Color32, max_w: f32) {
         let text = value.as_ref();
         for size in [11.5, 10.5, 9.8] {
             let galley =
                 self.painter
                     .layout_no_wrap(text.to_owned(), egui::FontId::proportional(size), color);
             if galley.size().x <= max_w {
-                self.painter.galley(self.pos(x, y), galley, color);
+                self.painter.galley(pos, galley, color);
                 return;
             }
         }
@@ -792,17 +832,13 @@ impl Board {
             overflow_character: Some('…'),
         };
         let galley = self.painter.layout_job(job);
-        self.painter.galley(self.pos(x, y), galley, color);
+        self.painter.galley(pos, galley, color);
     }
 
     fn line(&self, points: &[(f32, f32)], color: Color32, width: f32) {
         let points = points.iter().map(|&(x, y)| self.pos(x, y)).collect();
         self.painter
             .add(egui::Shape::line(points, Stroke::new(width, color)));
-    }
-
-    fn coin(&self, asset: &str, x: f32, y: f32) {
-        self.coin_sized(asset, x, y, 12.0);
     }
 
     fn coin_sized(&self, asset: &str, x: f32, y: f32, radius: f32) {
@@ -1937,13 +1973,19 @@ impl Diary {
     }
 
     fn account_toolbar(&mut self, ui: &mut egui::Ui, canvas: &Board, ctx: &egui::Context) {
+        let bar = canvas.rect(132.0, 12.0, 708.0, ROW_HEIGHT);
+        let y = bar.top();
+        let mut lx = bar.left();
         let mut view = self.view.clone();
         ui.scope_builder(
-            egui::UiBuilder::new().max_rect(canvas.rect(132.0, 12.0, 100.0, ROW_HEIGHT)),
+            egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                egui::pos2(lx, y),
+                Vec2::new(108.0, ROW_HEIGHT),
+            )),
             |ui| {
                 ui.spacing_mut().interact_size.y = ROW_HEIGHT;
                 egui::ComboBox::from_id_salt("accounts")
-                    .width(100.0)
+                    .width(104.0)
                     .selected_text(account_label(&view))
                     .show_ui(ui, |ui| {
                         for account in std::iter::once("").chain(ACCOUNTS) {
@@ -1959,39 +2001,52 @@ impl Diary {
         if view != self.view {
             self.choose(view);
         }
+        lx += 116.0;
         if ui
             .put(
-                canvas.rect(244.0, 12.0, 108.0, ROW_HEIGHT),
+                egui::Rect::from_min_size(egui::pos2(lx, y), Vec2::new(116.0, ROW_HEIGHT)),
                 action("编辑 / 添加持仓"),
             )
             .clicked()
         {
             self.open_editor();
         }
-        for (x, label, details) in [(364.0, "录入成交", false), (456.0, "成交明细", true)] {
+        lx += 124.0;
+        for (label, details) in [("录入成交", false), ("成交明细", true)] {
             if ui
-                .put(canvas.rect(x, 12.0, 80.0, ROW_HEIGHT), action(label))
+                .put(
+                    egui::Rect::from_min_size(egui::pos2(lx, y), Vec2::new(84.0, ROW_HEIGHT)),
+                    action(label),
+                )
                 .clicked()
             {
                 self.open_purchase(details);
             }
-        }
-        if ui
-            .put(
-                canvas.rect(650.0, 12.0, 104.0, ROW_HEIGHT),
-                action("迷你行情条"),
-            )
-            .clicked()
-        {
-            self.minimize(ctx);
+            lx += 92.0;
         }
         let pin = if self.topmost {
             "取消置顶"
         } else {
             "置顶"
         };
+        let pin_w = 78.0;
+        let mini_w = 98.0;
+        let pin_x = bar.right() - pin_w;
+        let mini_x = pin_x - 8.0 - mini_w;
         if ui
-            .put(canvas.rect(762.0, 12.0, 78.0, ROW_HEIGHT), action(pin))
+            .put(
+                egui::Rect::from_min_size(egui::pos2(mini_x, y), Vec2::new(mini_w, ROW_HEIGHT)),
+                action("迷你行情条"),
+            )
+            .clicked()
+        {
+            self.minimize(ctx);
+        }
+        if ui
+            .put(
+                egui::Rect::from_min_size(egui::pos2(pin_x, y), Vec2::new(pin_w, ROW_HEIGHT)),
+                action(pin),
+            )
             .clicked()
         {
             self.topmost = !self.topmost;
@@ -2004,15 +2059,19 @@ impl Diary {
     }
 
     fn overview(&mut self, ui: &mut egui::Ui, canvas: &Board) {
-        // Card 1: Net Worth hero card (274 x 108) with two-tone heading & segmented allocation bar.
+        // Card 1: Net Worth hero card with native-pixel inner alignment.
+        let c1 = canvas.rect(132.0, 129.0, 274.0, 108.0);
         canvas.panel_styled(132.0, 129.0, 274.0, 108.0, BORDER_SUBTLE, Some(ACCENT_VIOLET));
-        canvas.text(146.0, 139.0, "总资产", 13.0, ACCENT_LAVENDER);
-        canvas.text(191.0, 141.0, "· 四账户估值", 10.5, MUTED);
+        canvas.text_at(egui::pos2(c1.left() + 14.0, c1.top() + 10.0), "总资产", 13.0, ACCENT_LAVENDER);
+        canvas.text_at(egui::pos2(c1.left() + 60.0, c1.top() + 12.0), "· 四账户估值", 10.5, MUTED);
 
         let label = if self.unlocked { "隐藏" } else { "查看" };
         if ui
             .put(
-                canvas.rect(342.0, 138.0, 52.0, 21.0),
+                egui::Rect::from_min_size(
+                    egui::pos2(c1.right() - 14.0 - 52.0, c1.top() + 9.0),
+                    Vec2::new(52.0, 21.0),
+                ),
                 pill_action(label, self.unlocked),
             )
             .clicked()
@@ -2046,7 +2105,7 @@ impl Diary {
                 Some(value) => format!("≈ ¥ {:.2} 万", value / 10_000.0),
                 None => "≈ ¥ — 万".into(),
             };
-            canvas.text(146.0, 161.0, amount, 22.0, INK);
+            canvas.text_at(egui::pos2(c1.left() + 14.0, c1.top() + 32.0), amount, 22.0, INK);
 
             let breakdown = self.cache.portfolio_breakdown(&prices, self.rate);
             let sum: f64 = breakdown.iter().map(|(_, v)| *v).sum();
@@ -2065,22 +2124,22 @@ impl Diary {
                 }
                 canvas.allocation_bar(146.0, 195.0, 246.0, 6.5, &segs);
 
-                let mut lx = 146.0;
-                for (asset, val) in breakdown.iter().take(3) {
+                let mut lx = c1.left() + 14.0;
+                for (asset, val) in breakdown.iter().take(4) {
                     let pct = (val / sum) * 100.0;
                     let c = coin_accent(asset);
-                    canvas.dot(lx + 3.0, 216.0, 2.2, c);
                     let tag = format!("{asset} {pct:.0}%");
                     let w = canvas
                         .painter
                         .layout_no_wrap(tag.clone(), egui::FontId::proportional(10.0), DIM)
                         .size()
                         .x;
-                    canvas.text(lx + 9.0, 209.5, tag, 10.0, DIM);
-                    lx += w + 18.0;
-                    if lx > 372.0 {
+                    if lx + 9.0 + w > c1.right() - 12.0 {
                         break;
                     }
+                    canvas.dot_at(egui::pos2(lx + 3.0, c1.top() + 87.0), 2.2, c);
+                    canvas.text_at(egui::pos2(lx + 9.0, c1.top() + 80.5), tag, 10.0, DIM);
+                    lx += w + 20.0;
                 }
             } else {
                 canvas.allocation_bar(146.0, 195.0, 246.0, 6.5, &[]);
@@ -2097,10 +2156,10 @@ impl Diary {
                 } else {
                     format!("已计入 {count} 个币种")
                 };
-                canvas.text(146.0, 209.0, note, 10.0, MUTED);
+                canvas.text_at(egui::pos2(c1.left() + 14.0, c1.top() + 80.0), note, 10.0, MUTED);
             }
         } else {
-            canvas.text(146.0, 162.0, "• • • • •", 21.0, INK);
+            canvas.text_at(egui::pos2(c1.left() + 14.0, c1.top() + 33.0), "• • • • •", 21.0, INK);
             canvas.allocation_bar(
                 146.0,
                 195.0,
@@ -2113,10 +2172,16 @@ impl Diary {
                     (0.10, with_alpha(GAIN, 90)),
                 ],
             );
-            canvas.text(146.0, 209.0, "输入密码后查看资产分布与估值", 10.0, MUTED);
+            canvas.text_at(
+                egui::pos2(c1.left() + 14.0, c1.top() + 80.0),
+                "输入密码后查看资产分布与估值",
+                10.0,
+                MUTED,
+            );
         }
 
-        // Card 2: USDT / CNY rate pulse card (204 x 108) with recessed grid well & equalizer bars.
+        // Card 2: USDT / CNY rate pulse card with native-pixel inner alignment.
+        let c2 = canvas.rect(412.0, 129.0, 204.0, 108.0);
         canvas.panel_styled(412.0, 129.0, 204.0, 108.0, BORDER_SUBTLE, Some(ACCENT_CYAN));
         let usdt = self
             .quotes
@@ -2126,18 +2191,25 @@ impl Diary {
             .find(|quote| quote.received.elapsed() <= Duration::from_secs(60))
             .map(|quote| quote.price)
             .or(self.rate);
-        canvas.text(426.0, 139.0, "USDT / CNY", 12.0, INK);
+        canvas.text_at(egui::pos2(c2.left() + 14.0, c2.top() + 10.0), "USDT / CNY", 12.0, INK);
         let rate_dot = if usdt.is_some() { ACCENT_CYAN } else { MUTED };
-        canvas.dot(572.0, 145.5, 2.3, rate_dot);
-        canvas.text(
-            580.0,
-            139.5,
-            if usdt.is_some() { "实时" } else { "待定" },
-            10.0,
-            if usdt.is_some() { ACCENT_CYAN } else { MUTED },
-        );
+        let rate_label = if usdt.is_some() { "实时" } else { "待定" };
+        let rl_w = canvas
+            .painter
+            .layout_no_wrap(rate_label.into(), egui::FontId::proportional(10.0), rate_dot)
+            .size()
+            .x;
+        let rl_x = c2.right() - 14.0 - rl_w;
+        canvas.dot_at(egui::pos2(rl_x - 8.0, c2.top() + 16.5), 2.3, rate_dot);
+        canvas.text_at(egui::pos2(rl_x, c2.top() + 10.5), rate_label, 10.0, rate_dot);
         canvas.recessed_grid(424.0, 158.0, 180.0, 67.0, 10.0);
-        canvas.text(434.0, 168.0, price_text("USDT", usdt), 21.0, INK);
+        let well2 = canvas.rect(424.0, 158.0, 180.0, 67.0);
+        canvas.text_at(
+            egui::pos2(well2.left() + 12.0, well2.top() + 10.0),
+            price_text("USDT", usdt),
+            21.0,
+            INK,
+        );
         let active_ratio = (self.quotes.len().min(6) as f32 / 6.0).max(0.25);
         let eq_levels = [
             0.35 * active_ratio,
@@ -2148,17 +2220,30 @@ impl Diary {
             0.95 * active_ratio,
             0.55 * active_ratio,
         ];
-        canvas.equalizer(548.0, 171.0, 46.0, 22.0, &eq_levels, (ACCENT_VIOLET, ACCENT_CYAN));
+        canvas.equalizer_in(
+            egui::Rect::from_min_size(
+                egui::pos2(well2.right() - 12.0 - 46.0, well2.top() + 13.0),
+                Vec2::new(46.0, 22.0),
+            ),
+            &eq_levels,
+            (ACCENT_VIOLET, ACCENT_CYAN),
+        );
         let rate_sub = if self.actual.is_empty() {
             "人民币参考折算".into()
         } else {
             format!("人民币参考 · {}", self.actual)
         };
-        canvas.text(434.0, 202.0, rate_sub, 10.0, MUTED);
+        canvas.text_at(
+            egui::pos2(well2.left() + 12.0, well2.top() + 44.0),
+            rate_sub,
+            10.0,
+            MUTED,
+        );
 
-        // Card 3: Fear & Greed Index card (218 x 108) modeled on reference radial gradient dial.
+        // Card 3: Fear & Greed Index card with native-pixel alignment.
+        let c3 = canvas.rect(622.0, 129.0, 218.0, 108.0);
         canvas.panel_styled(622.0, 129.0, 218.0, 108.0, BORDER_SUBTLE, Some(ACCENT_ROSE));
-        canvas.text(636.0, 139.0, "恐慌贪婪指数", 12.0, INK);
+        canvas.text_at(egui::pos2(c3.left() + 14.0, c3.top() + 10.0), "恐慌贪婪指数", 12.0, INK);
         let (score_opt, caption_text, date_tag, caption_color) =
             if let Some((score, caption, stamp)) = &self.fear {
                 let (label, color) = match caption.as_str() {
@@ -2179,7 +2264,7 @@ impl Diary {
                 (None, "读取中…", "每日".into(), MUTED)
             };
         canvas.painter.text(
-            canvas.pos(826.0, 140.0),
+            egui::pos2(c3.right() - 14.0, c3.top() + 11.0),
             egui::Align2::RIGHT_TOP,
             date_tag,
             egui::FontId::proportional(10.0),
@@ -2191,14 +2276,14 @@ impl Diary {
             .map(|s| s.to_string())
             .unwrap_or_else(|| "—".into());
         canvas.painter.text(
-            canvas.pos(731.0, 198.0),
+            egui::pos2(c3.center().x, c3.top() + 69.0),
             egui::Align2::CENTER_CENTER,
             score_str,
             egui::FontId::proportional(20.0),
             INK,
         );
         canvas.painter.text(
-            canvas.pos(731.0, 215.5),
+            egui::pos2(c3.center().x, c3.top() + 86.5),
             egui::Align2::CENTER_CENTER,
             caption_text,
             egui::FontId::proportional(10.0),
@@ -2213,21 +2298,32 @@ impl Diary {
         } else {
             BORDER_SUBTLE
         };
+        let r = canvas.rect(x, y, 232.0, HOLDING_CARD_HEIGHT);
         canvas.panel_styled(x, y, 232.0, HOLDING_CARD_HEIGHT, border, Some(accent));
-        canvas.coin(asset, x + 26.0, y + 24.0);
+        icons::paint(
+            &canvas.painter,
+            egui::pos2(r.left() + 26.0, r.top() + 24.0),
+            12.0,
+            asset,
+            WELL,
+            SUBCARD,
+            INK,
+        );
         canvas
             .painter
-            .with_clip_rect(canvas.rect(x + 45.0, y + 11.0, 126.0, 24.0))
+            .with_clip_rect(egui::Rect::from_min_size(
+                egui::pos2(r.left() + 46.0, r.top() + 11.0),
+                Vec2::new((r.width() - 60.0).max(60.0), 24.0),
+            ))
             .text(
-                canvas.pos(x + 45.0, y + 13.0),
+                egui::pos2(r.left() + 46.0, r.top() + 13.0),
                 egui::Align2::LEFT_TOP,
                 asset,
                 egui::FontId::proportional(13.0),
                 INK,
             );
-        canvas.text(
-            x + 45.0,
-            y + 27.5,
+        canvas.text_at(
+            egui::pos2(r.left() + 46.0, r.top() + 27.5),
             format!(
                 "{}{}",
                 currency(asset),
@@ -2239,9 +2335,14 @@ impl Diary {
         let position = self.record(asset);
         let quote = self.quotes.get(asset);
         let price = quote.map(|q| q.price);
-        canvas.text(x + 14.0, y + 43.0, price_text(asset, price), 20.5, INK);
+        canvas.text_at(
+            egui::pos2(r.left() + 14.0, r.top() + 43.0),
+            price_text(asset, price),
+            20.5,
+            INK,
+        );
 
-        // 24h change capsule badge (e.g. "+2.45% ↗" / "-1.80% ↘") matching reference cards.
+        // 24h change capsule badge right-aligned to the card edge.
         if let Some(q) = quote.filter(|q| asset != "USDT" && q.change.is_finite()) {
             let (arrow, ch_c) = if q.change >= 0.0 {
                 ("↗", GAIN)
@@ -2251,10 +2352,10 @@ impl Diary {
             let badge = format!("{:+.2}% {arrow}", q.change);
             let g = canvas
                 .painter
-                .layout_no_wrap(badge.clone(), egui::FontId::proportional(9.8), ch_c);
+                .layout_no_wrap(badge, egui::FontId::proportional(9.8), ch_c);
             let pad = Vec2::new(6.0, 2.2);
             let rect = egui::Rect::from_min_size(
-                egui::pos2(canvas.pos(x + 220.0, y + 47.0).x - g.size().x - pad.x * 2.0, canvas.pos(x, y + 46.5).y),
+                egui::pos2(r.right() - 14.0 - g.size().x - pad.x * 2.0, r.top() + 46.5),
                 g.size() + pad * 2.0,
             );
             canvas.painter.rect(
@@ -2267,16 +2368,28 @@ impl Diary {
             canvas.painter.galley(rect.min + pad, g, ch_c);
         }
 
-        // Recessed inner stats well with left semantic accent bar.
-        canvas.recessed(x + 12.0, y + 71.0, 208.0, 60.0, 10.0);
+        // Recessed inner stats well with left semantic accent bar and full native width.
+        let well = egui::Rect::from_min_max(
+            egui::pos2(r.left() + 12.0, r.top() + 71.0),
+            egui::pos2(r.right() - 12.0, r.top() + 131.0),
+        );
+        canvas.painter.rect(
+            well,
+            11.0,
+            WELL,
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
         let pnl_opt = position.pnl(price);
         let bar_c = pnl_opt.map(|(v, _)| money_color(v)).unwrap_or(BORDER_SUBTLE);
         let strip_rect = egui::Rect::from_min_size(
-            canvas.pos(x + 16.0, y + 78.0),
+            egui::pos2(well.left() + 5.0, well.top() + 7.0),
             Vec2::new(2.5, 46.0),
         );
         canvas.painter.rect_filled(strip_rect, 2.0, bar_c);
 
+        let text_x = well.left() + 14.0;
+        let max_w = (well.right() - text_x - 8.0).max(120.0);
         let average = position
             .average
             .map(|v| format!("均价 {v:.4}"))
@@ -2289,7 +2402,7 @@ impl Diary {
         } else {
             average
         };
-        canvas.detail_max(x + 24.0, y + 76.0, info, DIM, 190.0);
+        canvas.detail_at(egui::pos2(text_x, well.top() + 5.0), info, DIM, max_w);
         let (profit, color) = pnl_opt
             .map(|(value, ratio)| {
                 (
@@ -2302,7 +2415,7 @@ impl Diary {
                 )
             })
             .unwrap_or_else(|| ("浮盈亏 —".into(), MUTED));
-        canvas.detail_max(x + 24.0, y + 93.5, profit, color, 190.0);
+        canvas.detail_at(egui::pos2(text_x, well.top() + 22.5), profit, color, max_w);
         let watch = position.watch;
         let reached = watch
             .zip(price)
@@ -2323,10 +2436,15 @@ impl Diary {
             })
             .unwrap_or_else(|| "观察价 —".into());
         if reached {
-            canvas.dot(x + 28.0, y + 117.5, 2.3, ALERT);
-            canvas.detail_max(x + 36.0, y + 111.5, label, ALERT, 178.0);
+            canvas.dot_at(egui::pos2(text_x + 4.0, well.top() + 46.5), 2.3, ALERT);
+            canvas.detail_at(
+                egui::pos2(text_x + 12.0, well.top() + 40.5),
+                label,
+                ALERT,
+                (max_w - 12.0).max(80.0),
+            );
         } else {
-            canvas.detail_max(x + 24.0, y + 111.5, label, MUTED, 190.0);
+            canvas.detail_at(egui::pos2(text_x, well.top() + 40.5), label, MUTED, max_w);
         }
     }
 
@@ -2418,13 +2536,16 @@ impl Diary {
         } else {
             274.0
         };
+        let panel = canvas.rect(132.0, 50.0, 708.0, panel_h);
         canvas.panel_styled(132.0, 50.0, 708.0, panel_h, BORDER_SUBTLE, Some(ACCENT_VIOLET));
 
-        // Top-left mode selector dropdown: switch between "威科夫走势" and "多维度共振验证".
-        let mode_rect = canvas.rect(146.0, 56.0, 146.0, 24.0);
+        // Top header bar: flow left controls in native pixels, pin "趋势总览" to right edge.
+        let mut hx = panel.left() + 14.0;
+        let hy = panel.top() + 6.0;
+        let mode_rect = egui::Rect::from_min_size(egui::pos2(hx, hy), Vec2::new(152.0, 24.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(mode_rect), |ui| {
             egui::ComboBox::from_id_salt("home analysis mode")
-                .width(mode_rect.width().min(168.0))
+                .width(152.0)
                 .selected_text(
                     RichText::new(self.home_analysis_mode.label())
                         .size(13.0)
@@ -2437,17 +2558,27 @@ impl Diary {
                     }
                 });
         });
+        hx += 162.0;
 
         if !instrument.is_empty() {
-            canvas.coin_sized(&self.chart_asset, 306.0, 68.0, 8.0);
-            canvas.pill_tinted(
-                320.0,
-                58.5,
+            icons::paint(
+                &canvas.painter,
+                egui::pos2(hx + 8.0, hy + 12.0),
+                8.0,
+                &self.chart_asset,
+                WELL,
+                SUBCARD,
+                INK,
+            );
+            hx += 21.0;
+            let pill_w = canvas.pill_at(
+                egui::pos2(hx, hy + 2.5),
                 &instrument,
                 INK,
                 with_alpha(chart_accent, 26),
                 with_alpha(chart_accent, 130),
             );
+            hx += pill_w + 10.0;
         }
 
         if self.home_analysis_mode == HomeAnalysisMode::Resonance {
@@ -2474,19 +2605,23 @@ impl Diary {
                 .corner_radius(6.0);
                 if ui
                     .put(
-                        canvas.rect(406.0 + idx as f32 * 31.0, 57.5, 29.0, 20.5),
+                        egui::Rect::from_min_size(egui::pos2(hx, hy + 1.5), Vec2::new(32.0, 21.0)),
                         btn,
                     )
                     .clicked()
                 {
                     self.resonance_period_idx = idx;
                 }
+                hx += 36.0;
             }
+            hx += 6.0;
         }
 
+        let overview_w = 92.0;
+        let overview_x = panel.right() - 14.0 - overview_w;
         if ui
             .put(
-                canvas.rect(726.0, 56.0, 98.0, 25.0),
+                egui::Rect::from_min_size(egui::pos2(overview_x, hy), Vec2::new(overview_w, 25.0)),
                 primary_action("趋势总览"),
             )
             .clicked()
@@ -2505,7 +2640,7 @@ impl Diary {
         let latest_stamp = snapshots.iter().flatten().map(|s| s.updated_stamp).max();
 
         if self.home_analysis_mode == HomeAnalysisMode::Resonance {
-            self.resonance_panel_body(ui, canvas, &snapshots, waiting, live_price);
+            self.resonance_panel_body(ui, canvas, panel, hx, hy + 2.5, &snapshots, waiting, live_price);
             return;
         }
 
@@ -2514,8 +2649,8 @@ impl Diary {
             let g = canvas
                 .painter
                 .layout_no_wrap(live_text, egui::FontId::proportional(10.0), DIM);
-            let pill_pos = canvas.pos(406.0, 58.5);
-            let pill_rect = egui::Rect::from_min_size(pill_pos, Vec2::new(g.size().x + 22.0, 19.0));
+            let pill_pos = egui::pos2(hx, hy + 2.5);
+            let pill_rect = egui::Rect::from_min_size(pill_pos, Vec2::new(g.size().x + 24.0, 19.0));
             canvas.painter.rect(
                 pill_rect,
                 99.0,
@@ -2523,12 +2658,13 @@ impl Diary {
                 Stroke::new(1.0_f32, BORDER_SUBTLE),
                 egui::StrokeKind::Inside,
             );
-            canvas.dot(415.0, 68.0, 2.3, ACCENT_CYAN);
+            canvas.dot_at(egui::pos2(pill_rect.left() + 9.5, pill_rect.center().y), 2.3, ACCENT_CYAN);
             canvas.painter.galley(
-                egui::pos2(pill_rect.left() + 17.0, pill_rect.center().y - g.size().y * 0.5),
+                egui::pos2(pill_rect.left() + 18.0, pill_rect.center().y - g.size().y * 0.5),
                 g,
                 DIM,
             );
+            hx += pill_rect.width() + 8.0;
         }
         // Multi-timeframe (MTF) resonance verdict pill (Day = macro, 4H = swing, 1H = timing).
         let biases = [
@@ -2550,18 +2686,18 @@ impl Diary {
             [Some(_), Some(_), Some(_)] => ("多周期分歧 · 观察结构", ACCENT_LAVENDER),
             _ => ("", MUTED),
         };
-        if !mtf_text.is_empty() {
-            canvas.pill_tinted(
-                512.0,
-                58.5,
+        if !mtf_text.is_empty() && hx + 110.0 < overview_x {
+            canvas.pill_at(
+                egui::pos2(hx, hy + 2.5),
                 mtf_text,
                 mtf_color,
                 with_alpha(mtf_color, 26),
                 with_alpha(mtf_color, 120),
             );
         }
-        canvas.text(152.0, 88.0, "时间周期", 10.5, MUTED);
-        canvas.text(320.0, 88.0, "实时方向判断", 10.5, MUTED);
+        let col_left = panel.left() + 14.0;
+        canvas.text_at(egui::pos2(col_left + 12.0, panel.top() + 38.0), "时间周期", 10.5, MUTED);
+        canvas.text_at(egui::pos2(col_left + 162.0, panel.top() + 38.0), "实时方向判断", 10.5, MUTED);
 
         for (i, (title, period)) in [
             ("未来 24 小时", "1小时K"),
@@ -2572,8 +2708,10 @@ impl Diary {
         .enumerate()
         {
             let y = 109.0 + i as f32 * 28.0;
+            let row = canvas.rect(146.0, y - 3.5, 680.0, 24.0);
             canvas.recessed(146.0, y - 3.5, 680.0, 24.0, 8.0);
-            canvas.text(155.0, y + 1.0, title, 12.0, BUTTON_TEXT);
+            canvas.text_at(egui::pos2(row.left() + 12.0, row.top() + 4.5), title, 12.0, BUTTON_TEXT);
+            let mut right_edge = row.right() - 10.0;
             let (text, color, dot_color, conf_ratio) = if let Some(item) = snapshots[i] {
                 let reading = &item.reading;
                 let color = match reading.bias {
@@ -2620,9 +2758,8 @@ impl Diary {
                         }
                         _ => format!("{period} · {}", item.source),
                     };
-                    canvas.pill_tinted(
-                        674.0,
-                        y - 1.0,
+                    let bw = canvas.pill_right(
+                        egui::pos2(row.right() - 8.0, row.top() + 2.5),
                         &badge,
                         if reading.live { BUTTON_TEXT } else { DIM },
                         if reading.live {
@@ -2636,6 +2773,7 @@ impl Diary {
                             BORDER_SUBTLE
                         },
                     );
+                    right_edge = row.right() - 8.0 - bw - 10.0;
                 }
                 (
                     direction,
@@ -2657,13 +2795,24 @@ impl Diary {
                 0.55 * conf_ratio,
                 0.78 * conf_ratio,
             ];
-            canvas.equalizer(264.0, y + 2.0, 28.0, 12.0, &eq, (ACCENT_VIOLET, dot_color));
-            canvas.dot(324.0, y + 8.5, 2.4, dot_color);
+            canvas.equalizer_in(
+                egui::Rect::from_min_size(
+                    egui::pos2(row.left() + 114.0, row.top() + 5.5),
+                    Vec2::new(28.0, 12.0),
+                ),
+                &eq,
+                (ACCENT_VIOLET, dot_color),
+            );
+            canvas.dot_at(egui::pos2(row.left() + 153.0, row.center().y), 2.4, dot_color);
+            let dir_x = row.left() + 162.0;
             canvas
                 .painter
-                .with_clip_rect(canvas.rect(332.0, y - 1.5, 336.0, 21.0))
+                .with_clip_rect(egui::Rect::from_min_max(
+                    egui::pos2(dir_x, row.top() + 2.0),
+                    egui::pos2(right_edge.max(dir_x + 40.0), row.bottom() - 2.0),
+                ))
                 .text(
-                    canvas.pos(334.0, y + 1.0),
+                    egui::pos2(dir_x, row.top() + 4.5),
                     egui::Align2::LEFT_TOP,
                     text,
                     egui::FontId::proportional(12.0),
@@ -2729,21 +2878,27 @@ impl Diary {
                 ("中期上涨目标", "中期强势延伸目标", primary, ext)
             }
         };
+        let tbox = canvas.rect(146.0, 193.0, 680.0, 48.0);
         canvas.recessed(146.0, 193.0, 680.0, 48.0, 9.0);
-        for (y, label, value) in [
-            (198.5, primary_label, primary_text),
-            (221.5, ext_label, ext_text),
+        for (dy, label, value) in [
+            (5.5, primary_label, primary_text),
+            (28.5, ext_label, ext_text),
         ] {
-            canvas.text(156.0, y, label, 11.5, DIM);
-            canvas.text(
-                320.0,
-                y,
+            canvas.text_at(egui::pos2(tbox.left() + 12.0, tbox.top() + dy), label, 11.5, DIM);
+            canvas.text_at(
+                egui::pos2(tbox.left() + 162.0, tbox.top() + dy),
                 value,
                 11.5,
                 if targets.is_some() { INK } else { MUTED },
             );
         }
-        canvas.line(&[(156.0, 217.5), (816.0, 217.5)], GRID_LINE, 0.8);
+        canvas.painter.line_segment(
+            [
+                egui::pos2(tbox.left() + 12.0, tbox.top() + 24.5),
+                egui::pos2(tbox.right() - 12.0, tbox.top() + 24.5),
+            ],
+            Stroke::new(0.8_f32, GRID_LINE),
+        );
         let levels = [
             (
                 "底部防守",
@@ -2763,6 +2918,7 @@ impl Diary {
         ];
         for (i, (label, level, accent)) in levels.into_iter().enumerate() {
             let bx = 146.0 + i as f32 * 230.0;
+            let b = canvas.rect(bx, 249.0, 220.0, 48.0);
             canvas.recessed(bx, 249.0, 220.0, 48.0, 10.0);
             let delta = level.zip(live_price).filter(|(lv, _)| *lv > 0.0).map(|(lv, p)| {
                 (p / lv - 1.0) * 100.0
@@ -2779,8 +2935,8 @@ impl Diary {
             } else {
                 MUTED
             };
-            canvas.dot(bx + 12.0, 261.0, 2.2, dot_c);
-            canvas.text(bx + 21.0, 254.0, label, 10.5, DIM);
+            canvas.dot_at(egui::pos2(b.left() + 12.0, b.top() + 12.0), 2.2, dot_c);
+            canvas.text_at(egui::pos2(b.left() + 21.0, b.top() + 5.0), label, 10.5, DIM);
             if let Some(d) = delta {
                 let arrow = if d >= 0.0 { "↗" } else { "↘" };
                 let tag = if i == 0 && d <= 0.0 {
@@ -2791,16 +2947,15 @@ impl Diary {
                     format!("{d:+.2}% {arrow}")
                 };
                 canvas.painter.text(
-                    canvas.pos(bx + 210.0, 254.0),
+                    egui::pos2(b.right() - 12.0, b.top() + 5.0),
                     egui::Align2::RIGHT_TOP,
                     tag,
                     egui::FontId::proportional(10.0),
                     if triggered { dot_c } else { DIM },
                 );
             }
-            canvas.text(
-                bx + 12.0,
-                270.0,
+            canvas.text_at(
+                egui::pos2(b.left() + 12.0, b.top() + 21.0),
                 level.map_or_else(|| "—".into(), chart::price),
                 14.5,
                 if level.is_some() { INK } else { MUTED },
@@ -2809,7 +2964,10 @@ impl Diary {
             let bar_frac = delta
                 .map(|d| (1.0 - (d.abs() as f32 / 15.0)).clamp(0.18, 1.0))
                 .unwrap_or(0.15);
-            let track = canvas.rect(bx + 12.0, 291.0, 196.0, 2.5);
+            let track = egui::Rect::from_min_max(
+                egui::pos2(b.left() + 12.0, b.bottom() - 6.0),
+                egui::pos2(b.right() - 12.0, b.bottom() - 3.5),
+            );
             canvas
                 .painter
                 .rect_filled(track, 2.0, Color32::from_rgb(35, 32, 52));
@@ -2834,19 +2992,22 @@ impl Diary {
             .or_else(|| snapshots[1].and_then(|s| s.reading.invalidation))
             .map(|lv| format!(" · 结构失效参考 {}", chart::price(lv)))
             .unwrap_or_default();
-        canvas.text(
-            148.0,
-            303.0,
+        canvas.text_at(
+            egui::pos2(panel.left() + 16.0, panel.top() + 253.0),
             format!("{structure_note}{invalidation_note}"),
             10.0,
             MUTED,
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resonance_panel_body(
         &self,
         ui: &mut egui::Ui,
         canvas: &Board,
+        panel: egui::Rect,
+        verdict_x: f32,
+        verdict_y: f32,
         snapshots: &[Option<&WyckoffSnapshot>; 3],
         waiting: &'static str,
         live_price: Option<f64>,
@@ -2867,7 +3028,7 @@ impl Diary {
             }
         };
 
-        // Top-bar confluence verdict badge.
+        // Top-bar confluence verdict badge positioned in native pixels right after period tabs.
         let (verdict_text, verdict_color) = match report {
             Some(r) => {
                 let c = if r.plan.live_break_pending || r.plan.chase_warning || r.macro_conflict {
@@ -2883,24 +3044,32 @@ impl Diary {
             }
             None => ("等待共振数据", MUTED),
         };
-        canvas.pill_tinted(
-            506.0,
-            58.5,
-            verdict_text,
-            verdict_color,
-            with_alpha(verdict_color, 26),
-            with_alpha(verdict_color, 130),
-        );
+        if verdict_x + 120.0 < panel.right() - 110.0 {
+            canvas.pill_at(
+                egui::pos2(verdict_x, verdict_y),
+                verdict_text,
+                verdict_color,
+                with_alpha(verdict_color, 26),
+                with_alpha(verdict_color, 130),
+            );
+        }
 
-        // Logic chain strip driven by resonance::PILLARS (Single Source of Truth).
-        const CHAIN_X: [f32; 4] = [150.0, 214.0, 278.0, 342.0];
+        // Logic chain strip laid out in crisp native pixels from panel left.
+        let mut sx = panel.left() + 16.0;
+        let sy = panel.top() + 41.0;
         for (i, pillar) in resonance::PILLARS.iter().enumerate() {
-            let nx = CHAIN_X[i];
             let c = report.map_or(MUTED, |r| dim_color(&r.dimensions[i]));
-            canvas.dot(nx + 4.0, 97.5, 2.4, c);
-            canvas.text(nx + 12.0, 91.0, pillar.short, 10.5, if report.is_some() { DIM } else { MUTED });
+            canvas.dot_at(egui::pos2(sx + 4.0, sy + 6.5), 2.4, c);
+            canvas.text_at(
+                egui::pos2(sx + 13.0, sy),
+                pillar.short,
+                10.5,
+                if report.is_some() { DIM } else { MUTED },
+            );
+            sx += 44.0;
             if i < 3 {
-                canvas.text(nx + 46.0, 90.5, "→", 10.5, MUTED);
+                canvas.text_at(egui::pos2(sx, sy - 0.5), "→", 10.5, MUTED);
+                sx += 20.0;
             }
         }
 
@@ -2923,14 +3092,14 @@ impl Diary {
             (None, _) => waiting.into(),
         };
         canvas.painter.text(
-            canvas.pos(824.0, 91.0),
+            egui::pos2(panel.right() - 16.0, sy),
             egui::Align2::RIGHT_TOP,
             right_meta,
             egui::FontId::proportional(10.0),
             MUTED,
         );
 
-        // 2x2 grid of the 4 analysis pillars (334 x 70 each, 10px vertical rhythm).
+        // 2x2 grid of the 4 analysis pillars (native inner padding, responsive outer width).
         for (i, pillar) in resonance::PILLARS.iter().enumerate() {
             let cx = 146.0 + (i % 2) as f32 * 346.0;
             let cy = 114.0 + (i / 2) as f32 * 80.0;
@@ -2941,14 +3110,24 @@ impl Diary {
 
             canvas.painter.rect_filled(
                 egui::Rect::from_min_size(
-                    egui::pos2(card_rect.left() + 3.0, card_rect.top() + 11.0),
+                    egui::pos2(card_rect.left() + 4.0, card_rect.top() + 11.0),
                     Vec2::new(2.6, 48.0),
                 ),
                 2.0,
                 with_alpha(accent, 210),
             );
-            canvas.text(cx + 12.0, cy + 9.5, pillar.code, 10.5, ACCENT_LAVENDER);
-            canvas.text(cx + 28.0, cy + 9.0, pillar.name, 11.5, INK);
+            canvas.text_at(
+                egui::pos2(card_rect.left() + 14.0, card_rect.top() + 9.5),
+                pillar.code,
+                10.5,
+                ACCENT_LAVENDER,
+            );
+            canvas.text_at(
+                egui::pos2(card_rect.left() + 34.0, card_rect.top() + 9.0),
+                pillar.name,
+                11.5,
+                INK,
+            );
 
             let tag_str = dim.map_or("待数据", |d| d.tag.as_str());
             let tag_galley = canvas.painter.layout_no_wrap(
@@ -2958,7 +3137,7 @@ impl Diary {
             );
             let tag_pad = Vec2::new(7.0, 2.5);
             let tag_size = tag_galley.size() + tag_pad * 2.0;
-            let tag_pos = egui::pos2(card_rect.right() - tag_size.x - 9.0, card_rect.top() + 7.5);
+            let tag_pos = egui::pos2(card_rect.right() - tag_size.x - 10.0, card_rect.top() + 7.5);
             canvas.painter.rect(
                 egui::Rect::from_min_size(tag_pos, tag_size),
                 99.0,
@@ -2968,17 +3147,16 @@ impl Diary {
             );
             canvas.painter.galley(tag_pos + tag_pad, tag_galley, accent);
 
-            let text_max_w = (card_rect.right() - canvas.pos(cx + 12.0, 0.0).x - 10.0).max(160.0);
-            canvas.detail_max(
-                cx + 12.0,
-                cy + 30.0,
+            let text_x = card_rect.left() + 14.0;
+            let text_max_w = (card_rect.right() - text_x - 12.0).max(160.0);
+            canvas.detail_at(
+                egui::pos2(text_x, card_rect.top() + 30.0),
                 dim.map_or(waiting, |d| d.summary.as_str()),
                 if dim.is_some() { BUTTON_TEXT } else { MUTED },
                 text_max_w,
             );
-            canvas.detail_max(
-                cx + 12.0,
-                cy + 49.0,
+            canvas.detail_at(
+                egui::pos2(text_x, card_rect.top() + 49.0),
                 dim.map_or(pillar.role, |d| d.detail.as_str()),
                 MUTED,
                 text_max_w,
@@ -3011,10 +3189,11 @@ impl Diary {
             }
         }
 
-        // Dual-scenario execution panel (Scenario A primary / Scenario B alternative).
+        // Dual-scenario execution panel with fixed native label column.
         canvas.recessed(146.0, 274.0, 680.0, 60.0, 10.0);
         let plan_rect = canvas.rect(146.0, 274.0, 680.0, 60.0);
-        let scenario_text_w = (canvas.pos(816.0, 0.0).x - canvas.pos(274.0, 0.0).x).max(200.0);
+        let text_start_x = plan_rect.left() + 132.0;
+        let scenario_text_w = (plan_rect.right() - text_start_x - 12.0).max(200.0);
         let (a_label, a_text, a_color, b_label, b_text, b_color) = match report {
             Some(r) => {
                 let ac = match r.bias {
@@ -3045,13 +3224,29 @@ impl Diary {
                 MUTED,
             ),
         };
-        canvas.dot(157.0, 289.0, 2.2, a_color);
-        canvas.text(165.0, 282.5, a_label, 11.0, a_color);
-        canvas.detail_max(274.0, 282.5, a_text, if report.is_some() { INK } else { MUTED }, scenario_text_w);
-        canvas.line(&[(156.0, 304.0), (816.0, 304.0)], GRID_LINE, 0.8);
-        canvas.dot(157.0, 319.0, 2.2, b_color);
-        canvas.text(165.0, 312.5, b_label, 11.0, b_color);
-        canvas.detail_max(274.0, 312.5, b_text, if report.is_some() { DIM } else { MUTED }, scenario_text_w);
+        canvas.dot_at(egui::pos2(plan_rect.left() + 12.0, plan_rect.top() + 15.0), 2.2, a_color);
+        canvas.text_at(egui::pos2(plan_rect.left() + 21.0, plan_rect.top() + 8.5), a_label, 11.0, a_color);
+        canvas.detail_at(
+            egui::pos2(text_start_x, plan_rect.top() + 8.5),
+            a_text,
+            if report.is_some() { INK } else { MUTED },
+            scenario_text_w,
+        );
+        canvas.painter.line_segment(
+            [
+                egui::pos2(plan_rect.left() + 12.0, plan_rect.top() + 30.0),
+                egui::pos2(plan_rect.right() - 12.0, plan_rect.top() + 30.0),
+            ],
+            Stroke::new(0.8_f32, GRID_LINE),
+        );
+        canvas.dot_at(egui::pos2(plan_rect.left() + 12.0, plan_rect.top() + 45.0), 2.2, b_color);
+        canvas.text_at(egui::pos2(plan_rect.left() + 21.0, plan_rect.top() + 38.5), b_label, 11.0, b_color);
+        canvas.detail_at(
+            egui::pos2(text_start_x, plan_rect.top() + 38.5),
+            b_text,
+            if report.is_some() { DIM } else { MUTED },
+            scenario_text_w,
+        );
 
         let plan_resp = ui.interact(
             plan_rect,
@@ -3066,7 +3261,7 @@ impl Diary {
             });
         }
 
-        // Bottom 3 key structural & risk reference cards.
+        // Bottom 3 key structural & risk reference cards with native-pixel inner alignment.
         let key_levels = [
             ("下方支撑", report.and_then(|r| r.plan.support), GAIN),
             ("止损 / 认错位", report.and_then(|r| r.plan.invalidation), ALERT),
@@ -3074,23 +3269,23 @@ impl Diary {
         ];
         for (i, (label, level, accent)) in key_levels.into_iter().enumerate() {
             let bx = 146.0 + i as f32 * 230.0;
+            let b = canvas.rect(bx, 344.0, 220.0, 42.0);
             canvas.recessed(bx, 344.0, 220.0, 42.0, 10.0);
             let dot_c = if level.is_some() { accent } else { MUTED };
-            canvas.dot(bx + 12.0, 356.5, 2.1, dot_c);
-            canvas.text(bx + 20.0, 350.0, label, 10.0, DIM);
+            canvas.dot_at(egui::pos2(b.left() + 12.0, b.top() + 12.5), 2.1, dot_c);
+            canvas.text_at(egui::pos2(b.left() + 21.0, b.top() + 6.0), label, 10.0, DIM);
             if let Some(d) = level.zip(live_price).filter(|(lv, _)| *lv > 0.0).map(|(lv, p)| (p / lv - 1.0) * 100.0) {
                 let arrow = if d >= 0.0 { "↗" } else { "↘" };
                 canvas.painter.text(
-                    canvas.pos(bx + 210.0, 350.0),
+                    egui::pos2(b.right() - 12.0, b.top() + 6.0),
                     egui::Align2::RIGHT_TOP,
                     format!("{d:+.2}% {arrow}"),
                     egui::FontId::proportional(9.8),
                     DIM,
                 );
             }
-            canvas.text(
-                bx + 12.0,
-                366.0,
+            canvas.text_at(
+                egui::pos2(b.left() + 12.0, b.top() + 22.0),
                 level.map_or_else(|| "—".into(), chart::price),
                 13.0,
                 if level.is_some() { INK } else { MUTED },
@@ -3099,7 +3294,7 @@ impl Diary {
                 if i == 1 {
                     if let Some(rr) = r.plan.rr_ratio {
                         canvas.painter.text(
-                            canvas.pos(bx + 210.0, 368.0),
+                            egui::pos2(b.right() - 12.0, b.top() + 24.0),
                             egui::Align2::RIGHT_TOP,
                             format!("盈亏比 {rr:.1}:1"),
                             egui::FontId::proportional(9.8),
@@ -3117,7 +3312,7 @@ impl Diary {
                             "中位"
                         };
                         canvas.painter.text(
-                            canvas.pos(bx + 210.0, 368.0),
+                            egui::pos2(b.right() - 12.0, b.top() + 24.0),
                             egui::Align2::RIGHT_TOP,
                             format!("{zone} {pct:.0}%"),
                             egui::FontId::proportional(9.8),
