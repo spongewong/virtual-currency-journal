@@ -42,7 +42,6 @@ const DIALOG_TITLE_SIZE: f32 = 16.0;
 const SECTION_GAP: f32 = 12.0;
 const DASHBOARD_SIZE: [f32; 2] = [856.0, 680.0];
 const DASHBOARD_MIN_SIZE: [f32; 2] = [1200.0, 680.0];
-const DASHBOARD_MAX_WIDTH: f32 = 1440.0;
 const DASHBOARD_GUTTER: f32 = 130.0;
 const DASHBOARD_BODY_TOP: f32 = 47.0;
 const DASHBOARD_BODY_HEIGHT: f32 = 795.0;
@@ -3132,19 +3131,13 @@ impl Diary {
 
     fn dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let window = ui.max_rect();
-        let frame_width = window.width().min(DASHBOARD_MAX_WIDTH);
-        let frame_x = window.left() + ((window.width() - frame_width) * 0.5).max(0.0);
-        let frame = egui::Rect::from_min_size(
-            egui::pos2(frame_x, window.top()),
-            Vec2::new(frame_width, window.height()),
-        );
-        self.titlebar(ui, ctx, frame);
+        self.titlebar(ui, ctx, window);
         let base_content = DASHBOARD_SIZE[0] - DASHBOARD_GUTTER;
-        let content_scale_x = ((frame.width() - DASHBOARD_GUTTER) / base_content).clamp(1.0, 2.0);
+        let content_scale_x = ((window.width() - DASHBOARD_GUTTER) / base_content).max(1.0);
         let layout_width = DASHBOARD_GUTTER + base_content * content_scale_x;
-        let origin = frame.min
+        let origin = window.min
             + Vec2::new(
-                ((frame.width() - layout_width) / 2.0).max(0.0),
+                ((window.width() - layout_width) / 2.0).max(0.0),
                 TITLE_HEIGHT,
             );
         let canvas = Board {
@@ -4740,7 +4733,6 @@ mod popup_tests {
         assert_eq!(fit_zoom(Vec2::new(2560.0, 1440.0), false), 1.0);
         assert!(fit_zoom(Vec2::new(800.0, 1000.0), true) < 1.0);
         assert_eq!(DASHBOARD_MIN_SIZE[0], 1200.0);
-        assert_eq!(DASHBOARD_MAX_WIDTH, 1440.0);
 
         let ctx = egui::Context::default();
         let board = Board {
