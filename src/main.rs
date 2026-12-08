@@ -40,6 +40,8 @@ const DIALOG_HEADER_HEIGHT: f32 = 38.0;
 const DIALOG_TITLE_SIZE: f32 = 16.0;
 const SECTION_GAP: f32 = 12.0;
 const DASHBOARD_SIZE: [f32; 2] = [856.0, 680.0];
+const DASHBOARD_MIN_SIZE: [f32; 2] = [1200.0, 680.0];
+const DASHBOARD_MAX_WIDTH: f32 = 1440.0;
 const DASHBOARD_GUTTER: f32 = 130.0;
 const DASHBOARD_BODY_TOP: f32 = 47.0;
 const DASHBOARD_BODY_HEIGHT: f32 = 795.0;
@@ -90,8 +92,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title(NAME)
             .with_icon(icon)
-            .with_inner_size(DASHBOARD_SIZE)
-            .with_min_inner_size(DASHBOARD_SIZE)
+            .with_inner_size(DASHBOARD_MIN_SIZE)
+            .with_min_inner_size(DASHBOARD_MIN_SIZE)
             .with_transparent(true)
             .with_decorations(false)
             .with_always_on_top(),
@@ -210,9 +212,11 @@ fn fit_zoom(window: Vec2, chart_fullscreen: bool) -> f32 {
         DASHBOARD_SCALE_HEIGHT
     };
     let by_height = (window.y / base_height).max(1.0);
-    let factor = by_width.min(by_height).clamp(0.7, 2.0);
+    // Keep text and controls at native 1.0x size when maximized or fullscreen;
+    // only scale down when the viewport is narrower than the minimum dashboard width.
+    let factor = by_width.min(by_height).clamp(0.7, 1.0);
     // Quantize subpixel changes so resizing doesn't repeatedly rebuild fonts.
-    ((factor * 100.0 + 0.001).floor() / 100.0).max(0.7)
+    ((factor * 100.0 + 0.001).floor() / 100.0).clamp(0.7, 1.0)
 }
 
 fn close_control(ui: &mut egui::Ui, rect: egui::Rect) -> bool {
@@ -1484,7 +1488,7 @@ impl Diary {
         });
         self.compact = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
-            Vec2::from(DASHBOARD_SIZE) / scale,
+            Vec2::from(DASHBOARD_MIN_SIZE) / scale,
         ));
         if let Some((position, size)) = self.normal {
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
@@ -2714,13 +2718,19 @@ impl Diary {
 
     fn dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let window = ui.max_rect();
-        self.titlebar(ui, ctx, window);
+        let frame_width = window.width().min(DASHBOARD_MAX_WIDTH);
+        let frame_x = window.left() + ((window.width() - frame_width) * 0.5).max(0.0);
+        let frame = egui::Rect::from_min_size(
+            egui::pos2(frame_x, window.top()),
+            Vec2::new(frame_width, window.height()),
+        );
+        self.titlebar(ui, ctx, frame);
         let base_content = DASHBOARD_SIZE[0] - DASHBOARD_GUTTER;
-        let content_scale_x = ((window.width() - DASHBOARD_GUTTER) / base_content).clamp(1.0, 2.0);
+        let content_scale_x = ((frame.width() - DASHBOARD_GUTTER) / base_content).clamp(1.0, 2.0);
         let layout_width = DASHBOARD_GUTTER + base_content * content_scale_x;
-        let origin = window.min
+        let origin = frame.min
             + Vec2::new(
-                ((window.width() - layout_width) / 2.0).max(0.0),
+                ((frame.width() - layout_width) / 2.0).max(0.0),
                 TITLE_HEIGHT,
             );
         let canvas = Board {
@@ -4306,12 +4316,12 @@ mod popup_tests {
     fn responsive_zoom_preserves_workspace_and_native_geometry() {
         assert_eq!(fit_zoom(Vec2::from(DASHBOARD_SIZE), false), 1.0);
         let wide = Vec2::new(1920.0, 1080.0);
-        let dashboard = fit_zoom(wide, false);
-        let chart = fit_zoom(wide, true);
-        assert!(chart > dashboard && dashboard > 1.0);
+        assert_eq!(fit_zoom(wide, false), 1.0);
+        assert_eq!(fit_zoom(wide, true), 1.0);
+        assert_eq!(fit_zoom(Vec2::new(2560.0, 1440.0), false), 1.0);
         assert!(fit_zoom(Vec2::new(800.0, 1000.0), true) < 1.0);
-        assert!(wide.x / chart >= DASHBOARD_SIZE[0]);
-        assert_eq!(fit_zoom((wide / dashboard) * dashboard, false), dashboard);
+        assert_eq!(DASHBOARD_MIN_SIZE[0], 1200.0);
+        assert_eq!(DASHBOARD_MAX_WIDTH, 1440.0);
 
         let ctx = egui::Context::default();
         let board = Board {
