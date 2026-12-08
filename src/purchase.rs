@@ -126,6 +126,7 @@ pub struct Dialog {
     unknown_fee_currency: bool,
     cost: String,
     cost_per_coin: bool,
+    pending_image: Option<(bool, u8)>,
     image_job: Option<mpsc::Receiver<Result<Option<crate::purchase_ocr::Import>, &'static str>>>,
     image_note: String,
     imported: bool,
@@ -371,6 +372,7 @@ impl Dialog {
             unknown_fee_currency: false,
             cost: String::new(),
             cost_per_coin: false,
+            pending_image: None,
             image_job: None,
             image_note: String::new(),
             imported: false,
@@ -379,6 +381,10 @@ impl Dialog {
             confirmed_spot: false,
             error: String::new(),
         }
+    }
+
+    pub fn image_busy(&self) -> bool {
+        self.image_job.is_some() || self.pending_image.is_some()
     }
 
     pub fn from_record(
@@ -474,7 +480,7 @@ impl Dialog {
             ui.add_space(SECTION_GAP / 2.0);
             if !self.image_rows.is_empty() {
                 self.show_import(ui);
-                return self.image_job.is_none()
+                return !self.image_busy()
                     && (!self.card_import || self.confirmed_spot)
                     && self.image_rows.iter().any(|row| row.selected);
             }
@@ -541,7 +547,7 @@ impl Dialog {
         if !self.error.is_empty() {
             ui.colored_label(ALERT, &self.error);
         }
-        self.image_job.is_none()
+        !self.image_busy()
     }
 
     fn show_form(&mut self, ui: &mut egui::Ui, unit: &str) {
@@ -647,22 +653,34 @@ impl Dialog {
     }
 
     fn image_controls(&mut self, ui: &mut egui::Ui) {
+        if let Some((from_screen, delay)) = self.pending_image {
+            if delay > 0 {
+                self.pending_image = Some((from_screen, delay - 1));
+                ui.ctx().request_repaint();
+            } else {
+                self.pending_image = None;
+                let task = crate::purchase_ocr::prepare_capture(from_screen);
+                let (send, receive) = mpsc::channel();
+                let ctx = ui.ctx().clone();
+                self.image_job = Some(receive);
+                std::thread::spawn(move || {
+                    let _ = send.send(crate::purchase_ocr::run_capture(task));
+                    ctx.request_repaint();
+                });
+            }
+        }
         ui.horizontal_wrapped(|ui| {
-            let ready = self.image_job.is_none();
+            let ready = !self.image_busy();
             let from_file = ui.add_enabled(ready, action("导入图片")).clicked();
             let from_screen = ui.add_enabled(ready, action("截图识别")).clicked();
             if from_file || from_screen {
                 self.error.clear();
                 self.image_note.clear();
-                let (send, receive) = mpsc::channel();
-                let ctx = ui.ctx().clone();
-                self.image_job = Some(receive);
-                std::thread::spawn(move || {
-                    let _ = send.send(crate::purchase_ocr::capture(from_screen));
-                    ctx.request_repaint();
-                });
+                // Wait 2 frames so main.rs can lower AlwaysOnTop before opening the OS file picker / screenshot tool.
+                self.pending_image = Some((from_screen, 2));
+                ui.ctx().request_repaint();
             }
-            if self.image_job.is_some() {
+            if self.image_busy() {
                 ui.spinner();
                 ui.label("等待图片或正在识别…");
             } else {
@@ -696,7 +714,7 @@ impl Dialog {
         self.confirmed_spot = false;
         if import.is_list {
             self.image_note = format!(
-                "识别到 {} 笔成交，跳过 {} 笔。请核对后保存。",
+                "识别到 {} 笔成交，跳过 {} 笔。各项均可在下表直接修改补全后保存。",
                 import.receipts.len(),
                 import.skipped
             );
@@ -733,7 +751,21 @@ impl Dialog {
         self.cost = receipt.total.unwrap_or_default();
         self.original_stamp = None;
         self.cost_per_coin = false;
-        self.image_note = "已填写识别项，请核对并补齐空白。".into();
+        let mut missing = Vec::new();
+        if self.date.is_empty() {
+            missing.push("成交时间");
+        }
+        if self.quantity.is_empty() {
+            missing.push("成交数量");
+        }
+        if self.price.is_empty() {
+            missing.push("成交单价");
+        }
+        self.image_note = if missing.is_empty() {
+            "已填写识别项，请核对后保存。".into()
+        } else {
+            format!("已填写部分识别项，未识别到：{}，请手动补全。", missing.join("、"))
+        };
         if receipt.account.is_none() {
             self.image_note.push_str(" 请核对账户。");
         }
@@ -762,7 +794,8 @@ impl Dialog {
                 "我已核对，所选记录属于此账户的现货成交",
             );
             ui.label(
-                RichText::new("截图仅显示月日时，年份按最近日期推算。可直接修改时间。").color(DIM),
+                RichText::new("截图仅显示月日时，年份按最近日期推算。各项均可在下表直接编辑核对。")
+                    .color(DIM),
             );
         }
         ui.add_space(SECTION_GAP / 2.0);
@@ -784,7 +817,7 @@ impl Dialog {
         egui::ScrollArea::both().max_height(315.0).show(ui, |ui| {
             egui::Grid::new("spot import rows")
                 .striped(true)
-                .spacing([12.0, 8.0])
+                .spacing([10.0, 8.0])
                 .show(ui, |ui| {
                     for heading in [
                         "导入",
@@ -803,22 +836,60 @@ impl Dialog {
                     ui.end_row();
                     for (index, row) in self.image_rows.iter_mut().enumerate() {
                         let r = &mut row.receipt;
-                        ui.push_id(index, |ui| ui.checkbox(&mut row.selected, ""));
-                        ui.add_sized(
-                            [145.0, ROW_HEIGHT - 8.0],
-                            egui::TextEdit::singleline(r.date.get_or_insert_with(String::new)),
-                        );
+                        ui.push_id((index, "sel"), |ui| ui.checkbox(&mut row.selected, ""));
+                        ui.push_id((index, "date"), |ui| {
+                            ui.add_sized(
+                                [148.0, ROW_HEIGHT - 8.0],
+                                egui::TextEdit::singleline(r.date.get_or_insert_with(String::new))
+                                    .hint_text("YYYY-MM-DD HH:MM"),
+                            );
+                        });
                         ui.label(format!("{}/{}", r.asset, currency(&r.asset)));
-                        ui.label(r.side.label());
-                        ui.label(r.quantity.as_deref().unwrap_or("—"));
-                        ui.label(r.price.as_deref().unwrap_or("—"));
+                        ui.push_id((index, "side"), |ui| {
+                            let color = if r.side == model::Side::Buy {
+                                crate::GAIN
+                            } else {
+                                crate::LOSS
+                            };
+                            if ui
+                                .add_sized(
+                                    [46.0, ROW_HEIGHT - 8.0],
+                                    egui::Button::new(RichText::new(r.side.label()).color(color)),
+                                )
+                                .on_hover_text("点击切换买入 / 卖出")
+                                .clicked()
+                            {
+                                r.side = match r.side {
+                                    model::Side::Buy => model::Side::Sell,
+                                    model::Side::Sell => model::Side::Buy,
+                                };
+                            }
+                        });
+                        ui.push_id((index, "qty"), |ui| {
+                            ui.add_sized(
+                                [92.0, ROW_HEIGHT - 8.0],
+                                egui::TextEdit::singleline(
+                                    r.quantity.get_or_insert_with(String::new),
+                                )
+                                .hint_text("必填"),
+                            );
+                        });
+                        ui.push_id((index, "price"), |ui| {
+                            ui.add_sized(
+                                [96.0, ROW_HEIGHT - 8.0],
+                                egui::TextEdit::singleline(
+                                    r.price.get_or_insert_with(String::new),
+                                )
+                                .hint_text("必填"),
+                            );
+                        });
                         let auto_base = self.account == "OKX"
                             && r.side == model::Side::Buy
                             && !r.other_fee_currency;
-                        ui.push_id(index, |ui| {
+                        ui.push_id((index, "fee"), |ui| {
                             ui.horizontal(|ui| {
                                 ui.add_sized(
-                                    [88.0, ROW_HEIGHT - 8.0],
+                                    [84.0, ROW_HEIGHT - 8.0],
                                     egui::TextEdit::singleline(&mut row.fee).hint_text(
                                         if r.other_fee_currency {
                                             "核对"
@@ -839,25 +910,37 @@ impl Dialog {
                             })
                         });
                         if show_total {
-                            ui.label(r.total.as_deref().unwrap_or("—"));
+                            ui.push_id((index, "total"), |ui| {
+                                ui.add_sized(
+                                    [92.0, ROW_HEIGHT - 8.0],
+                                    egui::TextEdit::singleline(
+                                        r.total.get_or_insert_with(String::new),
+                                    )
+                                    .hint_text("选填"),
+                                );
+                            });
                         }
                         ui.end_row();
                     }
                 });
         });
         let mut totals: BTreeMap<&str, TradeTotals> = BTreeMap::new();
-        let mut invalid = false;
+        let mut first_error: Option<String> = None;
         for row in self.image_rows.iter().filter(|row| row.selected) {
             match row.trade(&self.account) {
                 Ok(trade) => totals
                     .entry(&row.receipt.asset)
                     .or_default()
                     .include(&trade),
-                Err(_) => invalid = true,
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
             }
         }
-        if invalid {
-            ui.colored_label(ALERT, "勾选的记录里有无效的时间或金额，请核对。");
+        if let Some(err) = first_error {
+            ui.colored_label(ALERT, format!("核对提示：{err}"));
         } else if !totals.is_empty() {
             ui.add_space(SECTION_GAP / 2.0);
             let height = totals.len() as f32 * (ROW_HEIGHT + 10.0);

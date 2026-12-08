@@ -41,7 +41,7 @@ const DIALOG_HEADER_HEIGHT: f32 = 38.0;
 const DIALOG_TITLE_SIZE: f32 = 16.0;
 const SECTION_GAP: f32 = 12.0;
 const DASHBOARD_SIZE: [f32; 2] = [856.0, 680.0];
-const DASHBOARD_MIN_SIZE: [f32; 2] = [1200.0, 680.0];
+const DASHBOARD_MIN_SIZE: [f32; 2] = [1000.0, 680.0];
 const DASHBOARD_GUTTER: f32 = 130.0;
 const DASHBOARD_BODY_TOP: f32 = 47.0;
 const DASHBOARD_BODY_HEIGHT: f32 = 795.0;
@@ -1109,6 +1109,7 @@ struct Diary {
     bad_password: bool,
     compact: bool,
     topmost: bool,
+    topmost_suspended: bool,
     zoomed: bool,
     normal: Option<(egui::Pos2, Vec2)>,
     compact_position: Option<egui::Pos2>,
@@ -1268,6 +1269,7 @@ impl Diary {
             bad_password: false,
             compact: false,
             topmost: true,
+            topmost_suspended: false,
             zoomed: false,
             normal: None,
             compact_position: None,
@@ -4585,6 +4587,29 @@ impl Diary {
         self.purchase = Some(draft);
     }
 
+    fn sync_topmost_for_image(&mut self, ctx: &egui::Context) {
+        let busy = self
+            .purchase
+            .as_ref()
+            .is_some_and(purchase::Dialog::image_busy);
+        if busy {
+            if self.topmost && !self.topmost_suspended {
+                self.topmost_suspended = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::Normal,
+                ));
+                ctx.request_repaint();
+            }
+        } else if self.topmost_suspended {
+            self.topmost_suspended = false;
+            if self.topmost && !self.compact {
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::AlwaysOnTop,
+                ));
+            }
+        }
+    }
+
     fn settings(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.editor.take() else {
             return;
@@ -4911,6 +4936,7 @@ impl eframe::App for Diary {
             self.password_dialog(ctx);
             self.purchase_dialog(ctx);
         }
+        self.sync_topmost_for_image(ctx);
         ctx.request_repaint_after(Duration::from_secs(1));
     }
 }
@@ -4927,7 +4953,7 @@ mod popup_tests {
         assert_eq!(fit_zoom(wide, true), 1.0);
         assert_eq!(fit_zoom(Vec2::new(2560.0, 1440.0), false), 1.0);
         assert!(fit_zoom(Vec2::new(800.0, 1000.0), true) < 1.0);
-        assert_eq!(DASHBOARD_MIN_SIZE[0], 1200.0);
+        assert_eq!(DASHBOARD_MIN_SIZE[0], 1000.0);
 
         let ctx = egui::Context::default();
         let board = Board {

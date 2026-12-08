@@ -32,6 +32,9 @@ cat > "$app/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundleVersion</key><string>${VERSION}</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>NSDesktopFolderUsageDescription</key><string>虚拟日记需要访问桌面文件夹以导入您选择的成交截图。</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>虚拟日记需要访问文稿文件夹以导入您选择的成交截图。</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>虚拟日记需要访问下载文件夹以导入您选择的成交截图。</string>
 </dict></plist>
 PLIST
 codesign --force --sign - "$stage/虚拟日记.app"

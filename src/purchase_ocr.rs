@@ -25,6 +25,14 @@ pub struct Import {
     pub card_layout: bool,
 }
 
+pub enum CaptureTask {
+    Screen,
+    #[cfg(target_os = "macos")]
+    MacFile(std::pin::Pin<Box<dyn std::future::Future<Output = Option<rfd::FileHandle>> + Send>>),
+    #[cfg(not(target_os = "macos"))]
+    File,
+}
+
 // Unified spot/status word lists shared across cards, tables, and single-order detail views.
 const DERIVATIVE_TERMS: &[&str] = &[
     "合约", "合約", "永续", "永續", "杠杆", "槓桿", "平仓", "平倉", "开仓", "開倉", "FUTURES",
@@ -39,11 +47,12 @@ const COMPLETED_EXACT: &[&str] = &[
 ];
 const QUANTITY: &[&str] = &[
     "实际成交数量", "已成交数量", "成交数量", "已成交量", "成交量", "成交數量", "已成交數量",
-    "EXECUTED QUANTITY", "EXECUTED QTY", "FILLED QUANTITY", "FILLED QTY", "FILLED AMOUNT",
+    "已成交", "EXECUTED QUANTITY", "EXECUTED QTY", "FILLED QUANTITY", "FILLED QTY",
+    "FILLED AMOUNT",
 ];
 const PRICE: &[&str] = &[
     "实际成交单价", "成交单价", "成交單價", "平均成交价格", "平均成交价", "成交均价", "成交价格",
-    "成交價", "成交均價", "成交价", "AVERAGE FILLED PRICE", "AVERAGE EXECUTION PRICE",
+    "成交價", "成交均價", "成交价", "均价", "AVERAGE FILLED PRICE", "AVERAGE EXECUTION PRICE",
     "AVERAGE PRICE", "AVG PRICE", "EXECUTION PRICE", "FILLED PRICE", "FILL PRICE",
 ];
 const FEE: &[&str] = &["成交手续费", "交易手续费", "手續費", "手续费", "TRADING FEE", "FEE"];
@@ -58,9 +67,37 @@ const DATE: &[&str] = &[
     "成交时间", "完成时间", "交易时间", "成交時間", "交易時間", "FILLED AT",
     "EXECUTION TIME", "TRADE TIME", "FILL TIME", "COMPLETED AT",
 ];
+const FALLBACK_DATE: &[&str] = &[
+    "更新时间", "更新時間", "创建时间", "創建時間", "下单时间", "下單時間", "委托时间", "委託時間",
+    "UPDATED AT", "CREATED AT", "ORDER TIME",
+];
 
-pub fn capture(screen: bool) -> Result<Option<Import>, &'static str> {
-    let Some(output) = native_ocr(screen)? else {
+#[cfg(target_os = "macos")]
+const MAX_IMAGE_BYTES: u64 = 30 * 1024 * 1024;
+
+/// Prepare a file-picker or screen-capture task on the UI (main) thread.
+/// On macOS, opening `rfd::AsyncFileDialog` on the main thread presents the native
+/// `NSOpenPanel` inside the main app process so Desktop/Documents/Downloads remain accessible.
+pub fn prepare_capture(screen: bool) -> CaptureTask {
+    if screen {
+        return CaptureTask::Screen;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let future = rfd::AsyncFileDialog::new()
+            .set_title("选择现货成交截图")
+            .add_filter("图片", &["png", "jpg", "jpeg", "bmp", "tif", "tiff", "heic"])
+            .pick_file();
+        CaptureTask::MacFile(Box::pin(future))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        CaptureTask::File
+    }
+}
+
+pub fn run_capture(task: CaptureTask) -> Result<Option<Import>, &'static str> {
+    let Some(output) = native_ocr(task)? else {
         return Ok(None);
     };
     match output.status.code() {
@@ -74,7 +111,7 @@ pub fn capture(screen: bool) -> Result<Option<Import>, &'static str> {
         }
         Some(3) => Err("系统缺少 OCR 语言。请在 Windows 语言设置中安装截图对应的文字识别语言。"),
         Some(5) => Err("图片超过 30 MB，请先裁剪订单详情。"),
-        Some(6) => Err("图片没有识别到文字，请选择清晰的订单截图。"),
+        Some(6) => Err("图片没有识别到文字，请选择清晰的订单截图。若使用截屏识别，请确认已在系统设置中授予屏幕录制权限。"),
         Some(7) => Err("未收到截图。可重新框选，或保存截图后选择导入图片。"),
         Some(8) => Err("无法启动系统截图，请检查系统的截图功能和权限。"),
         _ => Err("本机无法读取这张图片，请尝试 PNG 或 JPG。"),
@@ -96,6 +133,31 @@ fn parse_fee_cell(raw: &str, asset: &str, quote: &str) -> (Option<String>, bool,
     let fee = parsed.map(|(value, _)| value);
     let other_currency = !raw.trim().is_empty() && fee.is_none();
     (fee, fee_in_base, other_currency)
+}
+
+fn merge_receipt_missing(mut primary: Receipt, alternate: Receipt) -> Receipt {
+    if primary.account.is_none() {
+        primary.account = alternate.account;
+    }
+    if primary.date.is_none() {
+        primary.date = alternate.date;
+        primary.assumed_beijing = alternate.assumed_beijing;
+    }
+    if primary.quantity.is_none() {
+        primary.quantity = alternate.quantity;
+    }
+    if primary.price.is_none() {
+        primary.price = alternate.price;
+    }
+    if primary.fee.is_none() && alternate.fee.is_some() {
+        primary.fee = alternate.fee;
+        primary.fee_in_base = alternate.fee_in_base;
+        primary.other_fee_currency = alternate.other_fee_currency;
+    }
+    if primary.total.is_none() {
+        primary.total = alternate.total;
+    }
+    primary
 }
 
 fn extract_image_text(text: &str) -> Result<Import, &'static str> {
@@ -123,6 +185,7 @@ fn extract_image_text(text: &str) -> Result<Import, &'static str> {
                     {
                         None
                     }
+                    (Some(a), Some(b)) => Some(merge_receipt_missing(a, b)),
                     (first, second) => first.or(second),
                 })
                 .collect(),
@@ -139,7 +202,7 @@ fn extract_image_text(text: &str) -> Result<Import, &'static str> {
             })
         };
     }
-    if let Some(result) = extract_order_detail(&table, &alternate) {
+    if let Some(result) = extract_order_detail(&table, &alternate, today) {
         return result.map(|receipt| Import {
             receipts: vec![receipt],
             skipped: 0,
@@ -149,27 +212,51 @@ fn extract_image_text(text: &str) -> Result<Import, &'static str> {
     }
     match extract_table(&table) {
         Some(result) => result,
-        None => extract(detail).map(|receipt| Import {
-            receipts: vec![receipt],
-            skipped: 0,
-            is_list: false,
-            card_layout: false,
-        }),
+        None => {
+            let primary = extract_detail_with_date(detail, false, today);
+            match primary {
+                Ok(receipt) => Ok(Import {
+                    receipts: vec![receipt],
+                    skipped: 0,
+                    is_list: false,
+                    card_layout: false,
+                }),
+                Err(error) if !alternate.trim().is_empty() => {
+                    extract_detail_with_date(&alternate, false, today)
+                        .map(|receipt| Import {
+                            receipts: vec![receipt],
+                            skipped: 0,
+                            is_list: false,
+                            card_layout: false,
+                        })
+                        .map_err(|_| error)
+                }
+                Err(error) => Err(error),
+            }
+        }
     }
 }
 
-fn extract_order_detail(text: &str, alternate: &str) -> Option<Result<Receipt, &'static str>> {
+fn extract_order_detail(
+    text: &str,
+    alternate: &str,
+    today: NaiveDate,
+) -> Option<Result<Receipt, &'static str>> {
     let compact: String = text.split_whitespace().collect();
-    if !compact.contains("订单详情")
-        || !compact.contains("订单状态")
-        || !compact.contains("已成交量")
-    {
+    let has_title = contains_any(&compact, &["订单详情", "訂單詳情", "委托详情", "委託詳情"]);
+    let has_status = contains_any(&compact, &["订单状态", "訂單狀態", "状态", "狀態"]);
+    let has_qty = contains_any(
+        &compact,
+        &["已成交量", "已成交数量", "成交数量", "成交量", "已成交數量", "成交數量"],
+    );
+    if !has_title || !has_status || !has_qty {
         return None;
     }
     let lines: Vec<_> = text.lines().collect();
-    let split = lines
-        .iter()
-        .position(|line| line.split_whitespace().collect::<String>() == "成交明细");
+    let split = lines.iter().position(|line| {
+        let c: String = line.split_whitespace().collect();
+        c == "成交明细" || c == "成交明細"
+    });
     let (head, fills) = split.map_or((lines.as_slice(), &[][..]), |i| {
         (&lines[..i], &lines[i + 1..])
     });
@@ -208,7 +295,7 @@ fn extract_order_detail(text: &str, alternate: &str) -> Option<Result<Receipt, &
             if assumed { "" } else { " 北京时间" }
         ));
     }
-    Some(extract_detail(&order, true))
+    Some(extract_detail_with_date(&order, true, today))
 }
 
 #[cfg(windows)]
@@ -260,8 +347,9 @@ fn choose_image() -> Result<Option<std::ffi::OsString>, &'static str> {
 }
 
 #[cfg(windows)]
-fn native_ocr(screen: bool) -> Result<Option<std::process::Output>, &'static str> {
+fn native_ocr(task: CaptureTask) -> Result<Option<std::process::Output>, &'static str> {
     use std::os::windows::process::CommandExt;
+    let screen = matches!(task, CaptureTask::Screen);
     let root = std::env::var_os("SystemRoot").ok_or("找不到 Windows 图片识别组件")?;
     let shell =
         std::path::PathBuf::from(root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
@@ -293,14 +381,80 @@ fn native_ocr(screen: bool) -> Result<Option<std::process::Output>, &'static str
 }
 
 #[cfg(target_os = "macos")]
-fn native_ocr(screen: bool) -> Result<Option<std::process::Output>, &'static str> {
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    use std::{
+        sync::Arc,
+        task::{Context, Poll, Wake, Waker},
+        thread::{self, Thread},
+    };
+    struct ThreadWaker(Thread);
+    impl Wake for ThreadWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn stage_selected_image(path: &std::path::Path) -> Result<tempfile::NamedTempFile, &'static str> {
+    let meta = std::fs::metadata(path).map_err(|_| "本机无法读取这张图片，请尝试 PNG 或 JPG。")?;
+    if meta.len() > MAX_IMAGE_BYTES {
+        return Err("图片超过 30 MB，请先裁剪订单详情。");
+    }
+    let suffix = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .filter(|ext| ext.len() <= 8 && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(|ext| format!(".{ext}"))
+        .unwrap_or_else(|| ".img".into());
+    let mut staged = tempfile::Builder::new()
+        .prefix("diary-import-")
+        .suffix(&suffix)
+        .tempfile()
+        .map_err(|_| "本机无法读取这张图片，请尝试 PNG 或 JPG。")?;
+    let mut source =
+        std::fs::File::open(path).map_err(|_| "本机无法读取这张图片，请尝试 PNG 或 JPG。")?;
+    std::io::copy(&mut source, &mut staged)
+        .map_err(|_| "本机无法读取这张图片，请尝试 PNG 或 JPG。")?;
+    staged
+        .as_file()
+        .sync_all()
+        .map_err(|_| "本机无法读取这张图片，请尝试 PNG 或 JPG。")?;
+    Ok(staged)
+}
+
+#[cfg(target_os = "macos")]
+fn native_ocr(task: CaptureTask) -> Result<Option<std::process::Output>, &'static str> {
     let helper = std::env::current_exe()
         .map_err(|_| "找不到 macOS 图片识别组件")?
         .with_file_name("purchase-ocr");
     let mut command = Command::new(helper);
-    if screen {
-        command.arg("--capture");
-    }
+    let _staged = match task {
+        CaptureTask::Screen => {
+            command.arg("--capture");
+            None
+        }
+        CaptureTask::MacFile(future) => {
+            let Some(handle) = block_on(future) else {
+                return Ok(None);
+            };
+            let staged = stage_selected_image(handle.path())?;
+            command.arg("--file").arg(staged.path());
+            Some(staged)
+        }
+    };
     command
         .output()
         .map(Some)
@@ -308,7 +462,7 @@ fn native_ocr(screen: bool) -> Result<Option<std::process::Output>, &'static str
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn native_ocr(_screen: bool) -> Result<Option<std::process::Output>, &'static str> {
+fn native_ocr(_task: CaptureTask) -> Result<Option<std::process::Output>, &'static str> {
     Err("图片识别适用于 Windows 和 macOS。")
 }
 
@@ -341,32 +495,140 @@ fn side(text: &str) -> Option<Side> {
     }
 }
 
+fn is_clock_token(text: &str) -> bool {
+    let trimmed = text.trim();
+    let Some((hour, rest)) = trimmed.split_once(':') else {
+        return false;
+    };
+    if hour.is_empty() || hour.len() > 2 || !hour.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let digits = rest
+        .trim_end_matches(|c: char| !c.is_ascii_digit())
+        .split(':')
+        .collect::<Vec<_>>();
+    (1..=2).contains(&digits.len())
+        && digits
+            .iter()
+            .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn looks_like_bare_date(text: &str) -> bool {
+    let trimmed = text.trim();
+    !trimmed.contains(':')
+        && trimmed.chars().any(|c| c.is_ascii_digit())
+        && trimmed
+            .chars()
+            .any(|c| matches!(c, '-' | '/' | '.' | '年' | '月' | '一' | '—' | '−'))
+}
+
+fn is_standalone_unit(text: &str) -> bool {
+    let trimmed = text.trim();
+    (2..=8).contains(&trimmed.len())
+        && trimmed.bytes().all(|b| b.is_ascii_uppercase())
+        && !matches!(
+            trimmed,
+            "BUY" | "SELL" | "BOUGHT" | "SOLD" | "SPOT" | "FILLED" | "COMPLETED" | "LIMIT" | "MARKET"
+        )
+}
+
+fn repair_header_cells(cells: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(cells.len());
+    for raw in cells {
+        let cell = raw.trim();
+        if cell.is_empty() {
+            continue;
+        }
+        if cell.starts_with('(') && cell.ends_with(')') {
+            if let Some(prev) = out.last_mut() {
+                prev.push(' ');
+                prev.push_str(cell);
+                continue;
+            }
+        }
+        out.push(cell.to_owned());
+    }
+    out
+}
+
+fn repair_value_cells(cells: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(cells.len());
+    for raw in cells {
+        let cell = raw.trim();
+        if cell.is_empty() {
+            continue;
+        }
+        if let Some(prev) = out.last_mut() {
+            if is_clock_token(cell) && looks_like_bare_date(prev) {
+                prev.push(' ');
+                prev.push_str(cell);
+                continue;
+            }
+            if is_standalone_unit(cell)
+                && prev
+                    .trim_end()
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_ascii_digit())
+            {
+                prev.push(' ');
+                prev.push_str(cell);
+                continue;
+            }
+        }
+        out.push(cell.to_owned());
+    }
+    out
+}
+
+fn first_slash_value(raw: &str) -> String {
+    let Some((left, right)) = raw.split_once('/') else {
+        return raw.trim().to_owned();
+    };
+    let left = left.trim();
+    let right_unit = right
+        .split_whitespace()
+        .last()
+        .filter(|tok| is_standalone_unit(tok));
+    if let Some(unit) = right_unit {
+        if !left.ends_with(unit) {
+            return format!("{left} {unit}");
+        }
+    }
+    left.to_owned()
+}
+
 fn extract_cards(text: &str, today: NaiveDate) -> Option<Vec<Option<Receipt>>> {
     let rows: Vec<_> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let account = identify_account(text);
-    let metric_label = |cell: &str, labels: &[&str]| {
+    let metric_label = |cell: &str, labels: &[&str]| -> Option<(Option<String>, bool)> {
         let compact: String = cell.split_whitespace().collect();
         let (name, unit) = compact
             .split_once('(')
             .map_or((compact.as_str(), None), |(name, unit)| {
                 (name, unit.strip_suffix(')'))
             });
-        labels
-            .iter()
-            .any(|label| name == label.replace(' ', ""))
-            .then(|| unit.map(str::to_owned))
+        if labels.iter().any(|label| name == label.replace(' ', "")) {
+            return Some((unit.map(str::to_owned), false));
+        }
+        if let Some((first, _)) = name.split_once('/') {
+            if labels.iter().any(|label| first == label.replace(' ', "")) {
+                return Some((unit.map(str::to_owned), true));
+            }
+        }
+        None
     };
     let mut cards = Vec::new();
     let mut start = 0;
     for (index, line) in rows.iter().enumerate() {
-        let headers: Vec<_> = line.split(['\t', '|']).collect();
+        let raw_headers: Vec<_> = line.split(['\t', '|']).collect();
+        let headers = repair_header_cells(&raw_headers);
         let find_col = |labels| {
-            headers
-                .iter()
-                .enumerate()
-                .find_map(|(col, lbl)| metric_label(lbl, labels).map(|unit| (col, unit)))
+            headers.iter().enumerate().find_map(|(col, lbl)| {
+                metric_label(lbl, labels).map(|(unit, combined)| (col, unit, combined))
+            })
         };
-        let (Some((qty_col, qty_unit)), Some((price_col, price_unit))) =
+        let (Some((qty_col, qty_unit, qty_combined)), Some((price_col, price_unit, price_combined))) =
             (find_col(QUANTITY), find_col(PRICE))
         else {
             continue;
@@ -374,12 +636,15 @@ fn extract_cards(text: &str, today: NaiveDate) -> Option<Vec<Option<Receipt>>> {
         let header = rows[start..index].join("\n");
         let potential_values = rows.get(index + 1).copied();
         start = index + 1
-            + usize::from(
-                potential_values
-                    .is_some_and(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit())),
-            );
+            + usize::from(potential_values.is_some_and(|l| {
+                l.trim_start().starts_with(|c: char| {
+                    c.is_ascii_digit()
+                        || matches!(c, '-' | '−' | '–' | '—' | '+' | '≈' | '~' | '$' | '¥')
+                })
+            }));
         let receipt = (|| {
-            let values: Vec<_> = potential_values?.split(['\t', '|']).collect();
+            let raw_values: Vec<_> = potential_values?.split(['\t', '|']).collect();
+            let values = repair_value_cells(&raw_values);
             if values.len() != headers.len() {
                 return None;
             }
@@ -402,13 +667,23 @@ fn extract_cards(text: &str, today: NaiveDate) -> Option<Vec<Option<Receipt>>> {
                 .collect();
             let date = unique(dates.iter().map(|(d, _)| d.clone())).ok()??;
             let assumed_beijing = dates.iter().any(|(_, assumed)| *assumed);
-            let quantity = numeric(values[qty_col], Some(&asset), true).filter(|v| v != "0")?;
-            let price = numeric(values[price_col], Some(&quote), true).filter(|v| v != "0")?;
+            let qty_cell = if qty_combined {
+                first_slash_value(&values[qty_col])
+            } else {
+                values[qty_col].clone()
+            };
+            let price_cell = if price_combined {
+                first_slash_value(&values[price_col])
+            } else {
+                values[price_col].clone()
+            };
+            let quantity = numeric(&qty_cell, Some(&asset), true).filter(|v| v != "0")?;
+            let price = numeric(&price_cell, Some(&quote), true).filter(|v| v != "0")?;
             let (fee, fee_in_base, other_fee_currency) = headers
                 .iter()
                 .position(|lbl| metric_label(lbl, FEE).is_some())
                 .map_or((None, false, false), |col| {
-                    parse_fee_cell(values[col], &asset, &quote)
+                    parse_fee_cell(&values[col], &asset, &quote)
                 });
             let total_labels = if direction == Side::Buy {
                 BUY_TOTAL
@@ -418,7 +693,7 @@ fn extract_cards(text: &str, today: NaiveDate) -> Option<Vec<Option<Receipt>>> {
             let total = headers
                 .iter()
                 .position(|lbl| metric_label(lbl, total_labels).is_some())
-                .and_then(|col| numeric(values[col], Some(&quote), true));
+                .and_then(|col| numeric(&values[col], Some(&quote), true));
             Some(Receipt {
                 asset,
                 side: direction,
@@ -441,40 +716,127 @@ fn extract_cards(text: &str, today: NaiveDate) -> Option<Vec<Option<Receipt>>> {
     .then_some(cards)
 }
 
+fn split_day_and_clock(time: &str) -> Vec<(String, String)> {
+    let mut cleaned = String::with_capacity(time.len());
+    let chars: Vec<char> = time.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == 'T' || c == '日' {
+            if !cleaned.ends_with(' ') {
+                cleaned.push(' ');
+            }
+            continue;
+        }
+        if c.is_whitespace() {
+            let prev_colon = cleaned.ends_with(':');
+            let next_colon = chars[i + 1..]
+                .iter()
+                .find(|ch| !ch.is_whitespace())
+                .is_some_and(|ch| *ch == ':');
+            if prev_colon || next_colon {
+                continue;
+            }
+            if !cleaned.ends_with(' ') {
+                cleaned.push(' ');
+            }
+            continue;
+        }
+        cleaned.push(c);
+    }
+    let Some(colon) = cleaned.find(':') else {
+        return Vec::new();
+    };
+    let before = &cleaned[..colon];
+    let digit_run = before
+        .bytes()
+        .rev()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    let mut results = Vec::new();
+    if (1..=2).contains(&digit_run)
+        && before[..before.len() - digit_run]
+            .chars()
+            .last()
+            .is_none_or(|c| !c.is_ascii_digit())
+    {
+        let start = colon - digit_run;
+        let day: String = cleaned[..start]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let clock: String = cleaned[start..]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        results.push((day, clock));
+    }
+    let compact: String = cleaned.chars().filter(|c| !c.is_whitespace()).collect();
+    if let Some(c_idx) = compact.find(':') {
+        for hour_digits in [2_usize, 1] {
+            if let Some(boundary) = c_idx.checked_sub(hour_digits) {
+                if let Some((day, clock)) = compact.split_at_checked(boundary) {
+                    let candidate = (day.to_owned(), clock.to_owned());
+                    if !results.contains(&candidate) {
+                        results.push(candidate);
+                    }
+                }
+            }
+        }
+    }
+    results
+}
+
 fn card_date(text: &str, today: NaiveDate) -> Option<(String, bool)> {
     let start = text.find(|c: char| c.is_ascii_digit())?;
     let time = text.get(start..)?;
     if let Some(date) = read_date(time) {
         return Some(date);
     }
-    let compact: String = time.split_whitespace().collect();
-    let day_end = compact.find(':')?.checked_sub(2)?;
-    let (day, clock) = compact.split_at_checked(day_end)?;
-    let (month, day) = day.split_once('/')?;
-    if month.len() > 2 || day.len() > 2 {
-        return None;
+    for (raw_day, clock) in split_day_and_clock(time) {
+        let day_norm: String = raw_day
+            .chars()
+            .map(|c| match c {
+                '月' | '-' | '一' | '—' | '−' | 'ー' | '.' => '/',
+                _ => c,
+            })
+            .collect();
+        let day_norm = day_norm.trim_end_matches('/');
+        let Some((month, day)) = day_norm.split_once('/') else {
+            continue;
+        };
+        if month.is_empty() || month.len() > 2 || day.is_empty() || day.len() > 2 {
+            continue;
+        }
+        let (Ok(month), Ok(day)) = (month.parse::<u32>(), day.parse::<u32>()) else {
+            continue;
+        };
+        // Search up to 4 years back so 02/29 leap dates also resolve cleanly in non-leap years.
+        if let Some(resolved) = (0..=4).find_map(|back| {
+            let date = NaiveDate::from_ymd_opt(today.year() - back, month, day)?;
+            (date <= today)
+                .then(|| read_date(&format!("{date} {clock}")))
+                .flatten()
+        }) {
+            return Some(resolved);
+        }
     }
-    let month: u32 = month.parse().ok()?;
-    let day: u32 = day.parse().ok()?;
-    // Search up to 4 years back so 02/29 leap dates also resolve cleanly in non-leap years.
-    (0..=4).find_map(|back| {
-        let date = NaiveDate::from_ymd_opt(today.year() - back, month, day)?;
-        (date <= today)
-            .then(|| read_date(&format!("{date} {clock}")))
-            .flatten()
-    })
+    None
 }
 
 fn extract_table(text: &str) -> Option<Result<Import, &'static str>> {
-    let rows: Vec<Vec<_>> = text
+    let raw_rows: Vec<Vec<&str>> = text
         .lines()
         .map(|line| line.split(['\t', '|']).map(str::trim).collect())
         .collect();
     let matches = |cell: &str, labels: &[&str]| {
         let compact: String = cell.split_whitespace().collect();
-        labels.iter().any(|label| compact == label.replace(' ', ""))
+        let name = compact.split_once('(').map_or(compact.as_str(), |(n, _)| n);
+        labels.iter().any(|label| {
+            let target = label.replace(' ', "");
+            name == target || name.split_once('/').is_some_and(|(first, _)| first == target)
+        })
     };
-    let (header_index, header, columns) = rows.iter().enumerate().find_map(|(index, header)| {
+    let (header_index, header, columns) = raw_rows.iter().enumerate().find_map(|(index, raw)| {
+        let header = repair_header_cells(raw);
         let col = |labels: &[&str]| header.iter().position(|cell| matches(cell, labels));
         let direction = col(&[
             "方向", "买卖方向", "買賣方向", "买卖", "買賣", "SIDE", "DIRECTION",
@@ -483,17 +845,14 @@ fn extract_table(text: &str) -> Option<Result<Import, &'static str>> {
             "交易对", "交对", "交易對", "币对", "幣對", "交易品种", "PAIR", "SYMBOL",
             "TRADING PAIR", "INSTRUMENT",
         ])?;
-        Some((
-            index,
-            header,
-            [
-                col(DATE).or_else(|| col(&["时间", "時間", "TIME", "DATE"]))?,
-                pair_col,
-                direction,
-                col(QUANTITY)?,
-                col(PRICE)?,
-            ],
-        ))
+        let cols = [
+            col(DATE).or_else(|| col(&["时间", "時間", "TIME", "DATE"]))?,
+            pair_col,
+            direction,
+            col(QUANTITY)?,
+            col(PRICE)?,
+        ];
+        Some((index, header, cols))
     })?;
     let [date_index, pair_index, side_index, quantity_index, price_index] = columns;
     let col = |labels: &[&str]| header.iter().position(|cell| matches(cell, labels));
@@ -504,6 +863,8 @@ fn extract_table(text: &str) -> Option<Result<Import, &'static str>> {
     let fee_index = col(FEE);
     let buy_total = col(BUY_TOTAL);
     let sell_total = col(SELL_TOTAL);
+    let qty_combined = header[quantity_index].contains('/');
+    let price_combined = header[price_index].contains('/');
     let compact: String = text.split_whitespace().collect();
     let spot = contains_any(&compact, &["现货", "現貨", "SPOT"]);
     let derivative = contains_any(&compact, DERIVATIVE_TERMS);
@@ -527,8 +888,9 @@ fn extract_table(text: &str) -> Option<Result<Import, &'static str>> {
     let account = identify_account(&heading);
     let mut receipts = Vec::new();
     let mut skipped = 0;
-    for cells in rows.iter().skip(header_index + 1).take(250) {
-        let cell = |index| cells.get(index).copied().unwrap_or("");
+    for raw_cells in raw_rows.iter().skip(header_index + 1).take(250) {
+        let cells = repair_value_cells(raw_cells);
+        let cell = |index: usize| cells.get(index).map_or("", String::as_str);
         let direction = side(cell(side_index));
         let date = read_date(cell(date_index));
         if direction.is_none() && date.is_none() {
@@ -544,8 +906,18 @@ fn extract_table(text: &str) -> Option<Result<Import, &'static str>> {
             let side = direction?;
             let (asset, quote) = pair(cell(pair_index)).ok()?;
             let (date, assumed_beijing) = date?;
-            let quantity = numeric(cell(quantity_index), Some(&asset), true).filter(|n| n != "0")?;
-            let price = numeric(cell(price_index), Some(&quote), true).filter(|n| n != "0")?;
+            let qty_raw = if qty_combined {
+                first_slash_value(cell(quantity_index))
+            } else {
+                cell(quantity_index).to_owned()
+            };
+            let price_raw = if price_combined {
+                first_slash_value(cell(price_index))
+            } else {
+                cell(price_index).to_owned()
+            };
+            let quantity = numeric(&qty_raw, Some(&asset), true).filter(|n| n != "0")?;
+            let price = numeric(&price_raw, Some(&quote), true).filter(|n| n != "0")?;
             let (fee, fee_in_base, other_fee_currency) =
                 parse_fee_cell(fee_index.map(cell).unwrap_or(""), &asset, &quote);
             let total = match side {
@@ -585,11 +957,17 @@ fn extract_table(text: &str) -> Option<Result<Import, &'static str>> {
     })
 }
 
+#[cfg(test)]
 fn extract(text: &str) -> Result<Receipt, &'static str> {
-    extract_detail(text, false)
+    let today = (Utc::now() + Duration::hours(8)).date_naive();
+    extract_detail_with_date(text, false, today)
 }
 
-fn extract_detail(text: &str, confirm_spot: bool) -> Result<Receipt, &'static str> {
+fn extract_detail_with_date(
+    text: &str,
+    confirm_spot: bool,
+    today: NaiveDate,
+) -> Result<Receipt, &'static str> {
     let normalized = normalize(text);
     let lines: Vec<_> = normalized
         .lines()
@@ -658,7 +1036,14 @@ fn extract_detail(text: &str, confirm_spot: bool) -> Result<Receipt, &'static st
             .filter_map(|value| numeric(value, Some(&quote), true))
             .filter(positive),
     )?;
-    let dates: Vec<_> = labeled_values(&lines, DATE).filter_map(read_date).collect();
+    let mut dates: Vec<_> = labeled_values(&lines, DATE)
+        .filter_map(|v| read_date(v).or_else(|| card_date(v, today)))
+        .collect();
+    if dates.is_empty() {
+        dates = labeled_values(&lines, FALLBACK_DATE)
+            .filter_map(|v| read_date(v).or_else(|| card_date(v, today)))
+            .collect();
+    }
     let date = unique(dates.iter().map(|(date, _)| date.clone()))?;
     let account = identify_account(&normalized);
     Ok(Receipt {
@@ -790,18 +1175,22 @@ fn after_label<'a>(line: &'a str, label: &str) -> Option<&'a str> {
 }
 
 fn numeric(text: &str, unit: Option<&str>, allow_no_unit: bool) -> Option<String> {
-    let mut text = text.trim();
+    let mut text = text
+        .trim()
+        .trim_start_matches(['+', '≈', '~', '$', '¥'])
+        .trim_start();
     let mut explicit_unit = false;
     if let Some((prefix, rest)) = text.strip_prefix('(').and_then(|v| v.split_once(')')) {
         if unit != Some(prefix.trim()) {
             return None;
         }
-        text = rest.trim_start_matches([' ', '\t', ':', '=']);
+        text = rest
+            .trim_start_matches([' ', '\t', ':', '=', '+', '≈', '~', '$', '¥']);
         explicit_unit = true;
     }
     let length: usize = text
         .chars()
-        .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '·' | '・' | ',' | ' ' | '\t'))
+        .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '·' | '・' | '。' | ',' | ' ' | '\t'))
         .map(char::len_utf8)
         .sum();
     let (raw, suffix) = text.split_at(length);
@@ -815,7 +1204,12 @@ fn numeric(text: &str, unit: Option<&str>, allow_no_unit: bool) -> Option<String
     {
         return None;
     }
-    let suffix = suffix.trim();
+    let mut suffix = suffix.trim();
+    if let Some((head, tail)) = suffix.split_once('(') {
+        if tail.trim_end().ends_with(')') {
+            suffix = head.trim();
+        }
+    }
     if let Some(unit) = unit {
         if (suffix.is_empty() && !allow_no_unit && !explicit_unit)
             || (!suffix.is_empty() && suffix != unit)
@@ -828,7 +1222,7 @@ fn numeric(text: &str, unit: Option<&str>, allow_no_unit: bool) -> Option<String
     let number: String = raw
         .chars()
         .filter(|c| !c.is_whitespace())
-        .map(|c| if matches!(c, '·' | '・') { '.' } else { c })
+        .map(|c| if matches!(c, '·' | '・' | '。') { '.' } else { c })
         .collect();
     let int = number.split('.').next()?;
     if int.contains(',') {
@@ -846,44 +1240,50 @@ fn numeric(text: &str, unit: Option<&str>, allow_no_unit: bool) -> Option<String
 }
 
 fn read_date(value: &str) -> Option<(String, bool)> {
-    let compact: String = value.chars().filter(|c| !c.is_whitespace()).collect();
-    let value = compact.as_str();
-    let (time, offset, assumed) = if let Some(time) = value
-        .strip_suffix("UTC+8")
-        .or_else(|| value.strip_suffix("UTC+08:00"))
-        .or_else(|| value.strip_suffix("北京时间"))
-        .or_else(|| value.strip_suffix("北京時間"))
+    fn strip_tz<'a>(s: &'a str, tz: &str) -> Option<&'a str> {
+        let s = s.trim_end();
+        s.strip_suffix(&format!("({tz})"))
+            .or_else(|| s.strip_suffix(tz))
+            .map(str::trim_end)
+    }
+    let trimmed = value.trim();
+    let (time, offset, assumed) = if let Some(time) = strip_tz(trimmed, "UTC+8")
+        .or_else(|| strip_tz(trimmed, "UTC+08:00"))
+        .or_else(|| strip_tz(trimmed, "北京时间"))
+        .or_else(|| strip_tz(trimmed, "北京時間"))
     {
         (time, 0, false)
-    } else if let Some(time) = value
-        .strip_suffix("UTC")
-        .or_else(|| value.strip_suffix('Z'))
-    {
+    } else if let Some(time) = strip_tz(trimmed, "UTC").or_else(|| strip_tz(trimmed, "Z")) {
         (time, 8, false)
     } else {
-        (value, 0, true)
+        (trimmed, 0, true)
     };
-    let compact: String = time
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != 'T')
-        .map(|c| match c {
-            '/' | '一' | '—' | '−' | 'ー' => '-',
-            _ => c,
-        })
-        .collect();
-    let boundary = compact.find(':')?.checked_sub(2)?;
-    let (day, clock) = compact.split_at_checked(boundary)?;
-    let time = format!("{day} {clock}");
-    let parsed = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"]
-        .into_iter()
-        .find_map(|fmt| NaiveDateTime::parse_from_str(&time, fmt).ok())?;
-    let local = parsed.checked_add_signed(Duration::hours(offset))?;
-    let fmt = if clock.matches(':').count() > 1 {
-        "%Y-%m-%d %H:%M:%S"
-    } else {
-        "%Y-%m-%d %H:%M"
-    };
-    Some((local.format(fmt).to_string(), assumed))
+    let start = time.find(|c: char| c.is_ascii_digit())?;
+    let time = &time[start..];
+    for (raw_day, clock) in split_day_and_clock(time) {
+        let day: String = raw_day
+            .chars()
+            .map(|c| match c {
+                '/' | '.' | '年' | '月' | '一' | '—' | '−' | 'ー' => '-',
+                _ => c,
+            })
+            .collect();
+        let day = day.trim_end_matches('-');
+        let candidate = format!("{day} {clock}");
+        if let Some(parsed) = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"]
+            .into_iter()
+            .find_map(|fmt| NaiveDateTime::parse_from_str(&candidate, fmt).ok())
+        {
+            let local = parsed.checked_add_signed(Duration::hours(offset))?;
+            let fmt = if clock.matches(':').count() > 1 {
+                "%Y-%m-%d %H:%M:%S"
+            } else {
+                "%Y-%m-%d %H:%M"
+            };
+            return Some((local.format(fmt).to_string(), assumed));
+        }
+    }
+    None
 }
 
 fn unique(mut values: impl Iterator<Item = String>) -> Result<Option<String>, &'static str> {
@@ -1010,5 +1410,42 @@ mod tests {
         );
         assert_eq!(import.receipts[1].account, Some("OKX"));
         assert!(import.receipts[1].other_fee_currency);
+    }
+
+    #[test]
+    fn repairs_split_cells_combined_columns_and_diverse_dates() {
+        // Simulates macOS Vision splitting unit tokens and date/clock across tabs.
+        let split_table = "OKX 成交历史\n成交时间\t交易对\t方向\t交易类型\t成交均价/委托价\t(USDT)\t已成交/委托\t(BTC)\t手续费\t状态\n2026.12.03\t9:15:01\tBTC/USDT\t买入\t现货\t58,000 / 57,900\tUSDT\t0.125 / 0.125\tBTC\t0.0001\tBTC\t已成交";
+        let import = extract_table(&normalize(split_table)).unwrap().unwrap();
+        assert_eq!(import.skipped, 0);
+        assert_eq!(import.receipts.len(), 1);
+        let r = &import.receipts[0];
+        assert_eq!(r.asset, "BTC");
+        assert_eq!(r.side, Side::Buy);
+        assert_eq!(r.date.as_deref(), Some("2026-12-03 09:15:01"));
+        assert_eq!(r.price.as_deref(), Some("58000"));
+        assert_eq!(r.quantity.as_deref(), Some("0.125"));
+        assert_eq!(r.fee.as_deref(), Some("0.0001"));
+        assert!(r.fee_in_base);
+
+        // Order detail cropped before 成交明细 falls back to 委托时间 (MM-DD format).
+        let cropped_detail = "订单详情\nBTC/USDT\n买入\n订单状态\t完全成交\n已成交量\t0.05 BTC\n成交均价\t60,000 USDT\n委托时间\t11-20 9:54:41";
+        let today = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        let detail_receipt = extract_order_detail(&normalize(cropped_detail), "", today)
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail_receipt.date.as_deref(), Some("2026-11-20 09:54:41"));
+        assert_eq!(detail_receipt.quantity.as_deref(), Some("0.05"));
+        assert_eq!(detail_receipt.price.as_deref(), Some("60000"));
+
+        // Chinese date + parenthesized timezone + approximate numeric values.
+        assert_eq!(
+            read_date("2026年12月03日 9:15:30 (UTC+8)"),
+            Some(("2026-12-03 09:15:30".into(), false))
+        );
+        assert_eq!(
+            numeric("≈ 58,123。5 USDT (市价)", Some("USDT"), true).as_deref(),
+            Some("58123.5")
+        );
     }
 }
