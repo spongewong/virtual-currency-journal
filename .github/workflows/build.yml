@@ -4,9 +4,34 @@ on:
   push:
     tags: ["v*"]
 permissions:
-  contents: read
+  contents: write
 jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            TITLE="${TAG}"
+            EXTRA=""
+          else
+            TAG="latest"
+            TITLE="最新构建 (main)"
+            EXTRA="--prerelease"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if ! gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" --title "$TITLE" --notes "自动构建安装包（提交 ${GITHUB_SHA::7}）" $EXTRA
+          else
+            gh release edit "$TAG" -R "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" --title "$TITLE" --notes "自动构建安装包（提交 ${GITHUB_SHA::7}）"
+          fi
   windows:
+    needs: prepare-release
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,18 +49,23 @@ jobs:
           $dist = (New-Item -ItemType Directory -Force -Path dist).FullName
           & $iss "/DBuildExe=$exe" "/DReleaseDirectory=$dist" packaging/windows.iss
           if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: virtual-diary-windows-x64
-          path: dist/*.exe
+      - shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          $files = (Get-Item dist\*.exe).FullName
+          gh release upload $env:TAG $files -R "${{ github.repository }}" --clobber
   macos:
+    needs: prepare-release
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - run: rustup update stable
       - run: cargo test --locked
       - run: bash packaging/macos.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: virtual-diary-macos-universal
-          path: dist/*.pkg
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare-release.outputs.tag }}
+        run: |
+          gh release upload "$TAG" dist/*.pkg -R "${{ github.repository }}" --clobber
