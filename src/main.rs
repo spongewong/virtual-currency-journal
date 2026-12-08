@@ -2414,7 +2414,12 @@ impl Diary {
         } else {
             coin_accent(&self.chart_asset)
         };
-        canvas.panel_styled(132.0, 50.0, 708.0, 274.0, BORDER_SUBTLE, Some(ACCENT_VIOLET));
+        let panel_h = if self.home_analysis_mode == HomeAnalysisMode::Resonance {
+            342.0
+        } else {
+            274.0
+        };
+        canvas.panel_styled(132.0, 50.0, 708.0, panel_h, BORDER_SUBTLE, Some(ACCENT_VIOLET));
 
         // Top-left mode selector dropdown: switch between "威科夫走势" and "多维度共振验证".
         let mode_rect = canvas.rect(146.0, 56.0, 146.0, 24.0);
@@ -2889,14 +2894,14 @@ impl Diary {
         );
 
         // Logic chain strip driven by resonance::PILLARS (Single Source of Truth).
-        const CHAIN_X: [f32; 4] = [150.0, 242.0, 346.0, 450.0];
+        const CHAIN_X: [f32; 4] = [150.0, 214.0, 278.0, 342.0];
         for (i, pillar) in resonance::PILLARS.iter().enumerate() {
             let nx = CHAIN_X[i];
             let c = report.map_or(MUTED, |r| dim_color(&r.dimensions[i]));
-            canvas.dot(nx + 4.0, 91.5, 2.2, c);
-            canvas.text(nx + 12.0, 85.0, pillar.short, 10.2, if report.is_some() { DIM } else { MUTED });
+            canvas.dot(nx + 4.0, 97.5, 2.4, c);
+            canvas.text(nx + 12.0, 91.0, pillar.short, 10.5, if report.is_some() { DIM } else { MUTED });
             if i < 3 {
-                canvas.text(nx + if i == 0 { 76.0 } else { 88.0 }, 84.5, "→", 10.5, MUTED);
+                canvas.text(nx + 46.0, 90.5, "→", 10.5, MUTED);
             }
         }
 
@@ -2908,43 +2913,43 @@ impl Diary {
                     format!(" · {}", snap.source)
                 };
                 format!(
-                    "实时 {} · 共振 {}/{} · 强度 {}{src}",
-                    beijing(snap.updated_stamp, "%H:%M:%S"),
+                    "{}/{} 项一致 · 信号{} · {}{src}",
                     r.aligned,
                     r.total,
-                    r.strength.label()
+                    r.strength.label(),
+                    beijing(snap.updated_stamp, "%H:%M:%S"),
                 )
             }
-            (Some(snap), None) => format!("实时 {} · 至少需 24 根 K 线", beijing(snap.updated_stamp, "%H:%M:%S")),
+            (Some(snap), None) => format!("更新 {} · 至少需 24 根 K 线", beijing(snap.updated_stamp, "%H:%M:%S")),
             (None, _) => waiting.into(),
         };
         canvas.painter.text(
-            canvas.pos(824.0, 85.0),
+            canvas.pos(824.0, 91.0),
             egui::Align2::RIGHT_TOP,
             right_meta,
             egui::FontId::proportional(10.0),
             MUTED,
         );
 
-        // 2x2 grid of the 4 analysis pillars (334 x 55 each).
+        // 2x2 grid of the 4 analysis pillars (334 x 70 each, 10px vertical rhythm).
         for (i, pillar) in resonance::PILLARS.iter().enumerate() {
             let cx = 146.0 + (i % 2) as f32 * 346.0;
-            let cy = 104.0 + (i / 2) as f32 * 61.0;
-            canvas.recessed(cx, cy, 334.0, 55.0, 9.0);
-            let card_rect = canvas.rect(cx, cy, 334.0, 55.0);
+            let cy = 114.0 + (i / 2) as f32 * 80.0;
+            canvas.recessed(cx, cy, 334.0, 70.0, 10.0);
+            let card_rect = canvas.rect(cx, cy, 334.0, 70.0);
             let dim = report.map(|r| &r.dimensions[i]);
             let accent = dim.map_or(MUTED, dim_color);
 
             canvas.painter.rect_filled(
                 egui::Rect::from_min_size(
-                    egui::pos2(card_rect.left() + 3.0, card_rect.top() + 9.0),
-                    Vec2::new(2.6, 37.0),
+                    egui::pos2(card_rect.left() + 3.0, card_rect.top() + 11.0),
+                    Vec2::new(2.6, 48.0),
                 ),
                 2.0,
                 with_alpha(accent, 210),
             );
-            canvas.text(cx + 12.0, cy + 6.5, pillar.code, 10.5, ACCENT_LAVENDER);
-            canvas.text(cx + 28.0, cy + 6.0, pillar.name, 11.2, INK);
+            canvas.text(cx + 12.0, cy + 9.5, pillar.code, 10.5, ACCENT_LAVENDER);
+            canvas.text(cx + 28.0, cy + 9.0, pillar.name, 11.5, INK);
 
             let tag_str = dim.map_or("待数据", |d| d.tag.as_str());
             let tag_galley = canvas.painter.layout_no_wrap(
@@ -2952,9 +2957,9 @@ impl Diary {
                 egui::FontId::proportional(9.8),
                 accent,
             );
-            let tag_pad = Vec2::new(6.5, 2.0);
+            let tag_pad = Vec2::new(7.0, 2.5);
             let tag_size = tag_galley.size() + tag_pad * 2.0;
-            let tag_pos = egui::pos2(card_rect.right() - tag_size.x - 8.0, card_rect.top() + 5.0);
+            let tag_pos = egui::pos2(card_rect.right() - tag_size.x - 9.0, card_rect.top() + 7.5);
             canvas.painter.rect(
                 egui::Rect::from_min_size(tag_pos, tag_size),
                 99.0,
@@ -2967,14 +2972,14 @@ impl Diary {
             let text_max_w = (card_rect.right() - canvas.pos(cx + 12.0, 0.0).x - 10.0).max(160.0);
             canvas.detail_max(
                 cx + 12.0,
-                cy + 23.5,
+                cy + 30.0,
                 dim.map_or(waiting, |d| d.summary.as_str()),
                 if dim.is_some() { BUTTON_TEXT } else { MUTED },
                 text_max_w,
             );
             canvas.detail_max(
                 cx + 12.0,
-                cy + 39.0,
+                cy + 49.0,
                 dim.map_or(pillar.role, |d| d.detail.as_str()),
                 MUTED,
                 text_max_w,
@@ -2989,9 +2994,9 @@ impl Diary {
             if let Some(d) = dim {
                 resp.on_hover_ui(|ui| {
                     let state = if i == 3 {
-                        if d.caution { "闸门预警" } else if d.bias == wyckoff::Bias::Neutral { "观望" } else { "闸门放行" }
+                        if d.caution { "先别急着动手" } else if d.bias == wyckoff::Bias::Neutral { "继续观望" } else { "时机成熟" }
                     } else if d.caution {
-                        "预警"
+                        "注意风险"
                     } else {
                         d.bias.label()
                     };
@@ -3002,14 +3007,14 @@ impl Diary {
                     );
                     ui.label(&d.summary);
                     ui.label(RichText::new(&d.detail).small().color(DIM));
-                    ui.label(RichText::new(pillar.role).small().color(MUTED));
+                    ui.label(RichText::new(format!("说明：{}", pillar.role)).small().color(MUTED));
                 });
             }
         }
 
         // Dual-scenario execution panel (Scenario A primary / Scenario B alternative).
-        canvas.recessed(146.0, 226.0, 680.0, 48.0, 9.0);
-        let plan_rect = canvas.rect(146.0, 226.0, 680.0, 48.0);
+        canvas.recessed(146.0, 274.0, 680.0, 60.0, 10.0);
+        let plan_rect = canvas.rect(146.0, 274.0, 680.0, 60.0);
         let scenario_text_w = (canvas.pos(816.0, 0.0).x - canvas.pos(274.0, 0.0).x).max(200.0);
         let (a_label, a_text, a_color, b_label, b_text, b_color) = match report {
             Some(r) => {
@@ -3033,21 +3038,21 @@ impl Diary {
                 )
             }
             None => (
-                "情景 A · 主剧本",
+                "顺势怎么做",
                 waiting,
                 MUTED,
-                "情景 B · 备选剧本",
-                "需要至少 24 根有效 K 线构建形态与流动性结构",
+                "走反怎么办",
+                "需要至少 24 根有效 K 线才能给出操作建议",
                 MUTED,
             ),
         };
-        canvas.dot(157.0, 238.5, 2.2, a_color);
-        canvas.text(165.0, 232.0, a_label, 11.0, a_color);
-        canvas.detail_max(274.0, 232.0, a_text, if report.is_some() { INK } else { MUTED }, scenario_text_w);
-        canvas.line(&[(156.0, 250.0), (816.0, 250.0)], GRID_LINE, 0.8);
-        canvas.dot(157.0, 262.0, 2.2, b_color);
-        canvas.text(165.0, 255.5, b_label, 11.0, b_color);
-        canvas.detail_max(274.0, 255.5, b_text, if report.is_some() { DIM } else { MUTED }, scenario_text_w);
+        canvas.dot(157.0, 289.0, 2.2, a_color);
+        canvas.text(165.0, 282.5, a_label, 11.0, a_color);
+        canvas.detail_max(274.0, 282.5, a_text, if report.is_some() { INK } else { MUTED }, scenario_text_w);
+        canvas.line(&[(156.0, 304.0), (816.0, 304.0)], GRID_LINE, 0.8);
+        canvas.dot(157.0, 319.0, 2.2, b_color);
+        canvas.text(165.0, 312.5, b_label, 11.0, b_color);
+        canvas.detail_max(274.0, 312.5, b_text, if report.is_some() { DIM } else { MUTED }, scenario_text_w);
 
         let plan_resp = ui.interact(
             plan_rect,
@@ -3064,20 +3069,20 @@ impl Diary {
 
         // Bottom 3 key structural & risk reference cards.
         let key_levels = [
-            ("关键支撑 / 下轨", report.and_then(|r| r.plan.support), GAIN),
-            ("结构失效 / 止损参考", report.and_then(|r| r.plan.invalidation), ALERT),
-            ("关键阻力 / 上轨", report.and_then(|r| r.plan.resistance), ACCENT_CYAN),
+            ("下方支撑", report.and_then(|r| r.plan.support), GAIN),
+            ("止损 / 认错位", report.and_then(|r| r.plan.invalidation), ALERT),
+            ("上方阻力", report.and_then(|r| r.plan.resistance), ACCENT_CYAN),
         ];
         for (i, (label, level, accent)) in key_levels.into_iter().enumerate() {
             let bx = 146.0 + i as f32 * 230.0;
-            canvas.recessed(bx, 280.0, 220.0, 36.0, 9.0);
+            canvas.recessed(bx, 344.0, 220.0, 42.0, 10.0);
             let dot_c = if level.is_some() { accent } else { MUTED };
-            canvas.dot(bx + 12.0, 290.5, 2.1, dot_c);
-            canvas.text(bx + 20.0, 284.0, label, 10.0, DIM);
+            canvas.dot(bx + 12.0, 356.5, 2.1, dot_c);
+            canvas.text(bx + 20.0, 350.0, label, 10.0, DIM);
             if let Some(d) = level.zip(live_price).filter(|(lv, _)| *lv > 0.0).map(|(lv, p)| (p / lv - 1.0) * 100.0) {
                 let arrow = if d >= 0.0 { "↗" } else { "↘" };
                 canvas.painter.text(
-                    canvas.pos(bx + 210.0, 284.0),
+                    canvas.pos(bx + 210.0, 350.0),
                     egui::Align2::RIGHT_TOP,
                     format!("{d:+.2}% {arrow}"),
                     egui::FontId::proportional(9.8),
@@ -3086,28 +3091,36 @@ impl Diary {
             }
             canvas.text(
                 bx + 12.0,
-                297.5,
+                366.0,
                 level.map_or_else(|| "—".into(), chart::price),
-                12.8,
+                13.0,
                 if level.is_some() { INK } else { MUTED },
             );
             if let Some(r) = report {
                 if i == 1 {
                     if let Some(rr) = r.plan.rr_ratio {
                         canvas.painter.text(
-                            canvas.pos(bx + 210.0, 299.0),
+                            canvas.pos(bx + 210.0, 368.0),
                             egui::Align2::RIGHT_TOP,
-                            format!("参考 {rr:.1}R"),
+                            format!("盈亏比 {rr:.1}:1"),
                             egui::FontId::proportional(9.8),
                             if rr >= 1.5 { GAIN } else { ACCENT_AMBER },
                         );
                     }
                 } else if i == 0 {
                     if let Some(pos) = r.plan.range_position {
+                        let pct = pos * 100.0;
+                        let zone = if pct <= 28.0 {
+                            "偏低"
+                        } else if pct >= 72.0 {
+                            "偏高"
+                        } else {
+                            "中位"
+                        };
                         canvas.painter.text(
-                            canvas.pos(bx + 210.0, 299.0),
+                            canvas.pos(bx + 210.0, 368.0),
                             egui::Align2::RIGHT_TOP,
-                            format!("区间位 {:.0}%", pos * 100.0),
+                            format!("{zone} {pct:.0}%"),
                             egui::FontId::proportional(9.8),
                             MUTED,
                         );
@@ -3194,7 +3207,12 @@ impl Diary {
             base_content,
             (window.bottom() - origin.y - DASHBOARD_BODY_TOP - 6.0).max(0.0),
         );
-        let sections_y = 207.0;
+        let extra_h = if self.home_analysis_mode == HomeAnalysisMode::Resonance {
+            68.0
+        } else {
+            0.0
+        };
+        let sections_y = 207.0 + extra_h;
         let chart_start = sections_y + 312.0 - DASHBOARD_BODY_TOP;
         let chart_height = (area.height() - chart_start - 10.0).max(291.0);
         let (holding_page, pages) = self.page_assets();
@@ -3211,7 +3229,7 @@ impl Diary {
                                 + holding_cards_bottom(holding_page.len())
                                 + if pages > 1 { 40.0 } else { SECTION_GAP }
                         }
-                        DashboardTab::Rebuy => DASHBOARD_BODY_HEIGHT,
+                        DashboardTab::Rebuy => DASHBOARD_BODY_HEIGHT + extra_h,
                     };
                     let (content, _) = ui.allocate_exact_size(
                         Vec2::new(710.0 * content_scale_x, content_height),

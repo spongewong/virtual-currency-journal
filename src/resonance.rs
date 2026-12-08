@@ -12,27 +12,27 @@ pub struct PillarMeta {
 pub const PILLARS: [PillarMeta; 4] = [
     PillarMeta {
         code: "01",
-        short: "价格行为",
-        name: "价格行为 · 形态",
-        role: "职责：识别主趋势、自适应旗形/通道、动能衰减与实体破位",
+        short: "走势",
+        name: "走势形态",
+        role: "看大方向是上涨、下跌还是横盘，有没有真正突破或跌破区间边界",
     },
     PillarMeta {
         code: "02",
-        short: "威科夫量价",
-        name: "威科夫 · 量价",
-        role: "职责：透视供需强弱、恐慌/高潮巨量(SC/BC)、无需求/无供应与量价背离",
+        short: "量能",
+        name: "量价配合",
+        role: "看涨跌时有没有真金白银放量跟进，识别虚涨（无量反弹）与健康回调（缩量洗盘）",
     },
     PillarMeta {
         code: "03",
-        short: "流动性估算",
-        name: "流动性 · 估算",
-        role: "职责：基于 K 线量价与高低点簇估算热力密集区、扫损反转与主动买卖盘（非真实清算数据）",
+        short: "买压",
+        name: "买卖盘力",
+        role: "基于 K 线量价估算买方与卖方谁更主动，以及上下方筹码密集区（非真实清算数据）",
     },
     PillarMeta {
         code: "04",
-        short: "右侧风控",
-        name: "右侧确认 · 风控闸门",
-        role: "职责：不参与方向投票，仅作执行闸门——区分盘中刺破与实体确认、防追单与止损锚定",
+        short: "时机",
+        name: "操作时机",
+        role: "只看现在适不适合出手：等收盘确认防假破位、离边界太近不追单，并给出止损参考",
     },
 ];
 
@@ -102,11 +102,11 @@ enum Pattern {
 impl Pattern {
     fn label(self) -> &'static str {
         match self {
-            Self::BearFlag => "熊旗中继",
-            Self::BullFlag => "牛旗中继",
-            Self::Rising => "上升通道",
-            Self::Falling => "下降通道",
-            Self::Box => "横向箱体",
+            Self::BearFlag => "下跌中继",
+            Self::BullFlag => "上涨中继",
+            Self::Rising => "震荡上行",
+            Self::Falling => "震荡下行",
+            Self::Box => "横盘震荡",
         }
     }
 }
@@ -247,23 +247,23 @@ pub fn analyze(
         plan.chase_warning,
         macro_conflict,
     ) {
-        (Bias::Down, 3, true, _, _, false) => "3/3 三维共振偏空 · 右侧确认",
-        (Bias::Up, 3, true, _, _, false) => "3/3 三维共振偏多 · 右侧确认",
-        (Bias::Down, a, _, true, _, _) if a >= 2 => "共振偏空 · 盘中破轨待收线",
-        (Bias::Up, a, _, true, _, _) if a >= 2 => "共振偏多 · 盘中破轨待收线",
-        (Bias::Down, _, _, _, true, _) => "结构偏空 · 贴下轨忌追空",
-        (Bias::Up, _, _, _, true, _) => "结构偏多 · 贴上轨忌追多",
-        (Bias::Down, 3, _, _, _, true) => "3/3 偏空 · 逆大周期降级",
-        (Bias::Up, 3, _, _, _, true) => "3/3 偏多 · 逆大周期降级",
-        (Bias::Down, 3, false, _, _, false) => "3/3 三维共振偏空 · 等破位",
-        (Bias::Up, 3, false, _, _, false) => "3/3 三维共振偏多 · 等突破",
-        (Bias::Down, 2, _, _, _, true) => "2/3 偏空 · 逆大周期谨慎",
-        (Bias::Up, 2, _, _, _, true) => "2/3 偏多 · 逆大周期谨慎",
-        (Bias::Down, 2, true, _, _, false) => "2/3 偏空 · 右侧下破确认",
-        (Bias::Up, 2, true, _, _, false) => "2/3 偏多 · 右侧上破确认",
-        (Bias::Down, 2, false, _, _, false) => "2/3 偏空占优 · 等右侧确认",
-        (Bias::Up, 2, false, _, _, false) => "2/3 偏多占优 · 等右侧确认",
-        _ => "双边震荡 · 等待边界选择",
+        (Bias::Down, 3, true, _, _, false) => "强烈看空 · 已跌破注意防守",
+        (Bias::Up, 3, true, _, _, false) => "强烈看多 · 已突破可顺势看涨",
+        (Bias::Down, a, _, true, _, _) if a >= 2 => "偏空 · 刚跌破，等收盘确认",
+        (Bias::Up, a, _, true, _, _) if a >= 2 => "偏多 · 刚突破，等收盘确认",
+        (Bias::Down, _, _, _, true, _) => "偏空但位置低 · 别追空等反抽",
+        (Bias::Up, _, _, _, true, _) => "偏多但位置高 · 别追高等回踩",
+        (Bias::Down, 3, _, _, _, true) => "短线看空 · 逆大趋势需谨慎",
+        (Bias::Up, 3, _, _, _, true) => "短线看多 · 逆大趋势别重仓",
+        (Bias::Down, 3, false, _, _, false) => "三项看空 · 警惕跌破下方支撑",
+        (Bias::Up, 3, false, _, _, false) => "三项看多 · 关注突破上方阻力",
+        (Bias::Down, 2, _, _, _, true) => "短线偏空 · 大周期仍偏多",
+        (Bias::Up, 2, _, _, _, true) => "短线偏多 · 大周期仍偏空",
+        (Bias::Down, 2, true, _, _, false) => "偏空占优 · 已收破下方支撑",
+        (Bias::Up, 2, true, _, _, false) => "偏多占优 · 已收破上方阻力",
+        (Bias::Down, 2, false, _, _, false) => "偏空占优 · 等待跌破确认",
+        (Bias::Up, 2, false, _, _, false) => "偏多占优 · 等待突破确认",
+        _ => "多空胶着 · 先观望别急着动",
     }
     .into();
     let macro_note = if macro_conflict {
@@ -458,16 +458,16 @@ fn eval_price_action(
 
     let (pl, bg) = (
         pattern.label(),
-        if down_pole { "急跌大势后" } else if up_pole { "急涨大势后" } else { "震荡背景中" },
+        if down_pole { "大跌后" } else if up_pole { "大涨后" } else { "震荡中" },
     );
     let (tag, summary) = match (closed_break, live_break, failed_upper, failed_lower) {
-        (Bias::Down, _, _, _) => (format!("{pl}·下破确认"), format!("{bg}{pl}实体收破下轨 {}，趋势延续向下", chart::price(lower_c))),
-        (Bias::Up, _, _, _) => (format!("{pl}·上破确认"), format!("{bg}{pl}实体收破上轨 {}，多头打开空间", chart::price(upper_c))),
-        (_, Bias::Down, _, _) => (format!("{pl}·盘中破下轨"), format!("{bg}{pl}盘中跌破下轨 {}，待收盘实体确认", chart::price(lower))),
-        (_, Bias::Up, _, _) => (format!("{pl}·盘中破上轨"), format!("{bg}{pl}盘中突破上轨 {}，待收盘实体确认", chart::price(upper))),
-        (_, _, true, _) => (format!("{pl}·未触上轨"), format!("{bg}{pl}未触上轨即拐头，动能衰减回测 {}", chart::price(lower))),
-        (_, _, _, true) => (format!("{pl}·未触下轨"), format!("{bg}{pl}未触下轨即止跌，承接测试上轨 {}", chart::price(upper))),
-        _ => (pl.into(), format!("{bg}运行于{pl}，通道 {}–{}", chart::price(lower), chart::price(upper))),
+        (Bias::Down, _, _, _) => (format!("{pl}·已跌破"), format!("{bg}已收盘跌破下沿 {}，下跌延续", chart::price(lower_c))),
+        (Bias::Up, _, _, _) => (format!("{pl}·已突破"), format!("{bg}已收盘站上上沿 {}，上涨空间打开", chart::price(upper_c))),
+        (_, Bias::Down, _, _) => ("刚破下沿·待收盘".into(), format!("{bg}盘中刚跌破 {}，等收盘确认防假跌", chart::price(lower))),
+        (_, Bias::Up, _, _) => ("刚破上沿·待收盘".into(), format!("{bg}盘中刚冲破 {}，等收盘确认防假涨", chart::price(upper))),
+        (_, _, true, _) => ("冲高乏力".into(), format!("{bg}还没摸到上沿就拐头，可能回踩 {}", chart::price(lower))),
+        (_, _, _, true) => ("跌不动了".into(), format!("{bg}还没摸到下沿就止跌，有望反抽 {}", chart::price(upper))),
+        _ => (pl.into(), format!("{bg}处于{pl}，区间 {}–{}", chart::price(lower), chart::price(upper))),
     };
 
     PriceAction {
@@ -477,7 +477,7 @@ fn eval_price_action(
             tag,
             summary,
             detail: format!(
-                "自适应 {chan_len} 根通道 {}–{} · S/R {} / {}",
+                "近 {chan_len} 根区间 {}–{} · 支撑 {} / 阻力 {}",
                 chart::price(lower),
                 chart::price(upper),
                 chart::price(sr_sup),
@@ -556,32 +556,30 @@ fn eval_wyckoff_vsa(
     }
 
     let tag = match (wy.event_tag, bear_vsa, bull_vsa) {
-        (t, true, _) if !t.is_empty() => format!("{t}·价涨量缩"),
-        (t, _, true) if !t.is_empty() => format!("{t}·放量承接"),
-        (_, true, _) if no_demand => "熊旗·无需求弱反弹".into(),
-        (_, _, true) if no_supply => "牛旗·无供应回调".into(),
-        (_, true, _) => "价涨量缩·抛压抬头".into(),
-        (_, _, true) => "放量拉升·需求占优".into(),
-        (t, _, _) if !t.is_empty() => format!("威科夫 {t}"),
-        _ if has_sc => "SC 恐慌出清".into(),
-        _ if has_bc => "BC 放量滞涨".into(),
+        (_, true, _) if no_demand => "反弹没量·偏弱".into(),
+        (_, _, true) if no_supply => "回调缩量·健康".into(),
+        (_, true, _) => "涨缩跌放·抛压重".into(),
+        (_, _, true) => "放量上涨·买盘强".into(),
+        _ if has_sc => "恐慌放量·注意止跌".into(),
+        _ if has_bc => "高位放量·警惕滞涨".into(),
+        (t, _, _) if !t.is_empty() => format!("量价信号 {t}"),
         _ => wy.phase.into(),
     };
     let summary = if no_demand {
-        format!("熊旗反弹量能仅均量 {:.0}%，典型无需求弱反抽", 100.0 * up_avg / avg_vol.max(1e-9))
+        format!("反弹成交量只有平时 {:.0}%，缺乏资金追买", 100.0 * up_avg / avg_vol.max(1e-9))
     } else if no_supply {
-        format!("牛旗回调量能仅均量 {:.0}%，筹码锁定无供应抛压", 100.0 * dn_avg / avg_vol.max(1e-9))
+        format!("回调成交量缩至平时 {:.0}%，筹码稳固抛压轻", 100.0 * dn_avg / avg_vol.max(1e-9))
     } else if bear_vsa {
-        format!("拉升缩量、回落放量（阴/阳量比 {:.1}×），供应压制需求", dn_avg / up_avg.max(1e-9))
+        format!("上涨没量、下跌放量（卖量是买量 {:.1} 倍），卖方占优", dn_avg / up_avg.max(1e-9))
     } else if bull_vsa {
-        format!("上涨放量、回调缩量（阳/阴量比 {:.1}×），主动需求占优", up_avg / dn_avg.max(1e-9))
+        format!("上涨放量、回调缩量（买量是卖量 {:.1} 倍），资金承接强", up_avg / dn_avg.max(1e-9))
     } else if !has_vol {
-        "缺少现货成交量数据，按结构阶段降权观察".into()
+        "缺少成交量数据，暂以价格结构为主观察".into()
     } else {
         format!("{} · {}", wy.phase, wy.evidence)
     };
-    let vol_s = wy.volume_ratio.filter(|v| v.is_finite()).map_or_else(|| "量比 —".into(), |r| format!("量比 {r:.1}×"));
-    let climax = if has_sc { " · 见恐慌巨量(SC)" } else if has_bc { " · 见高潮巨量(BC)" } else { "" };
+    let vol_s = wy.volume_ratio.filter(|v| v.is_finite()).map_or_else(|| "量能 —".into(), |r| format!("当前量能 {r:.1} 倍均量"));
+    let climax = if has_sc { " · 出现恐慌大成交" } else if has_bc { " · 出现高位大成交" } else { "" };
 
     Dimension {
         bias: to_bias(vote, 16),
@@ -689,12 +687,12 @@ fn eval_liquidity(closed: &[Bar], live: Bar, pa: &PriceAction, avg_vol: f64) -> 
         lower_pool.map_or_else(|| "—".into(), chart::price),
     );
     let (tag, summary) = if let Some(s) = bear_sweep {
-        ("扫顶反转·燃料耗尽", format!("上方 {} 估算流动性已扫并回落，短期逼空燃料耗尽", chart::price(s)))
+        ("冲高回落·买力竭", format!("冲过 {} 后迅速回落，上方套牢抛压重", chart::price(s)))
     } else if let Some(s) = bull_sweep {
-        ("扫底回收·需求吸筹", format!("下方 {} 估算流动性扫损后快速收回，买盘承接显著", chart::price(s)))
+        ("探底拉回·买盘强", format!("跌破 {} 后快速收回，下方抄底接盘明显", chart::price(s)))
     } else {
-        let t = if buy_pct <= 44.0 { "主动卖盘主导" } else if buy_pct >= 56.0 { "主动买盘主导" } else { "估算流动性均衡" };
-        (t, format!("上方估算池 {up_s} / 下方估算池 {lo_s} · 买盘占比 {buy_pct:.0}%"))
+        let t = if buy_pct <= 44.0 { "卖盘更主动" } else if buy_pct >= 56.0 { "买盘更主动" } else { "买卖力量均衡" };
+        (t, format!("主动买盘约 {buy_pct:.0}% · 密集区 下 {lo_s} / 上 {up_s}"))
     };
 
     (
@@ -703,7 +701,7 @@ fn eval_liquidity(closed: &[Bar], live: Bar, pa: &PriceAction, avg_vol: f64) -> 
             caution: false,
             tag: tag.into(),
             summary,
-            detail: format!("{} {buy_pct:.0}% · 估算密集区 下 {lo_s} / 上 {up_s}", if exact { "主动买量" } else { "估算买压" }),
+            detail: format!("{} {buy_pct:.0}% · 筹码密集 下 {lo_s} / 上 {up_s}", if exact { "主动买量" } else { "估算买盘" }),
         },
         upper_pool,
         lower_pool,
@@ -733,15 +731,15 @@ fn eval_execution(
             Dimension {
                 bias: Bias::Neutral,
                 caution: false,
-                tag: "双边观望·等边界".into(),
-                summary: format!("三维尚未共振，关注向上突破 {} 或向下跌破 {}", chart::price(chan_res), chart::price(chan_sup)),
-                detail: format!("区间位置 {:.0}% · 双边边界 {}–{}", pos * 100.0, chart::price(chan_sup), chart::price(chan_res)),
+                tag: "先观望·等方向".into(),
+                summary: format!("多空还没分出胜负，等站上 {} 或跌破 {} 再动", chart::price(chan_res), chart::price(chan_sup)),
+                detail: format!("当前在区间 {:.0}% 位置 · 上下边界 {}–{}", pos * 100.0, chart::price(chan_sup), chart::price(chan_res)),
             },
             ExecutionPlan {
-                scenario_a_label: "情景 A · 向上破位".into(),
-                scenario_a_text: format!("{period} 实体放量站上 {} → 转为偏多，上看 {}", chart::price(chan_res), chart::price(chan_res + 1.5 * atr)),
-                scenario_b_label: "情景 B · 向下破位".into(),
-                scenario_b_text: format!("{period} 实体放量跌破 {} → 转为偏空，下看 {}", chart::price(chan_sup), chart::price((chan_sup - 1.5 * atr).max(0.0))),
+                scenario_a_label: "向上怎么看".into(),
+                scenario_a_text: format!("{period} 收盘放量站上 {} → 转强看涨，上看 {}", chart::price(chan_res), chart::price(chan_res + 1.5 * atr)),
+                scenario_b_label: "向下怎么看".into(),
+                scenario_b_text: format!("{period} 收盘放量跌破 {} → 转弱防跌，下看 {}", chart::price(chan_sup), chart::price((chan_sup - 1.5 * atr).max(0.0))),
                 support: Some(chan_sup),
                 resistance: Some(chan_res.max(chan_sup * 1.001)),
                 invalidation: None,
@@ -781,26 +779,26 @@ fn eval_execution(
         res = recent_hi.max(price * 1.01);
     }
 
-    let (dir_w, brk_w, rail_w, chase_w) = if bear { ("偏空", "下破", "下轨", "追空") } else { ("偏多", "上破", "上轨", "追多") };
+    let (dir_w, brk_w, rail_w, chase_w) = if bear { ("偏空", "跌破", "下沿", "追空") } else { ("偏多", "突破", "上沿", "追高") };
     let (exec_bias, caution, tag, summary) = if confirmed {
-        (consensus, false, format!("右侧{brk_w}已确认"), format!("{period} 实体收破 {}，顺势看 {}（失效 {}）", chart::price(boundary), chart::price(target_1), chart::price(invalidation)))
+        (consensus, false, format!("已{brk_w}·信号确认"), format!("{period} 已收盘{brk_w} {}，顺势目标 {}（认错位 {}）", chart::price(boundary), chart::price(target_1), chart::price(invalidation)))
     } else if live_pending {
-        (Bias::Neutral, true, format!("盘中破{rail_w}·待收线"), format!("盘中已刺破 {}，等待 {period} 实体收盘确认防假突破", chart::price(boundary)))
+        (Bias::Neutral, true, format!("刚破{rail_w}·等收盘"), format!("盘中刚穿破 {}，先等这根 {period} 收盘防假动作", chart::price(boundary)))
     } else if chase_warning {
-        (Bias::Neutral, true, format!("贴{rail_w}·忌{chase_w}"), format!("方向{dir_w}但现价贴近{rail_w} {}，等实体破位或反抽回踩", chart::price(boundary)))
+        (Bias::Neutral, true, format!("离{rail_w}太近·别{chase_w}"), format!("虽然{dir_w}但现价离{rail_w} {} 太近，别{chase_w}，等回踩或确认", chart::price(boundary)))
     } else {
-        (consensus, false, format!("等右侧{brk_w}确认"), format!("关注 {period} 实体{brk_w} {}，参考盈亏比 {rr:.1}R", chart::price(trigger)))
+        (consensus, false, format!("等{brk_w}再出手"), format!("等 {period} 收盘{brk_w} {} 再跟进，盈亏比约 {rr:.1}:1", chart::price(trigger)))
     };
 
     let scenario_a_text = if confirmed {
-        format!("已实体{brk_w}{rail_w}（S/R 互换）→ 第一目标 {}，延伸 {}（失效 {}）", chart::price(target_1), chart::price(target_2), chart::price(invalidation))
+        format!("已确认{brk_w}{rail_w} → 第一目标 {}，延伸看 {}（跌/涨破 {} 认错）", chart::price(target_1), chart::price(target_2), chart::price(invalidation))
     } else {
-        format!("{period} 实体放量{brk_w} {} 确认 → 看 {} → {}", chart::price(trigger), chart::price(target_1), chart::price(target_2))
+        format!("{period} 放量收盘{brk_w} {} 再顺势跟进 → 看 {} → {}", chart::price(trigger), chart::price(target_1), chart::price(target_2))
     };
     let (scenario_b_label, scenario_b_text) = if bear {
-        ("情景 B · 下轨企稳".into(), format!("守住 {} 并放量站回 {} → 化解破位，阻力看 {}", chart::price(pa.lower), chart::price(reclaim), chart::price(recent_hi.max(chan_res))))
+        ("走反怎么办".into(), format!("如果守住 {} 并站回 {} → 跌不动了，反弹先看 {}", chart::price(pa.lower), chart::price(reclaim), chart::price(recent_hi.max(chan_res))))
     } else {
-        ("情景 B · 上轨受阻".into(), format!("冲高回落失守 {} → 防诱多回踩支撑 {}", chart::price(reclaim), chart::price(recent_lo.min(chan_sup))))
+        ("走反怎么办".into(), format!("如果冲高回落跌破 {} → 防假突破，退守支撑 {}", chart::price(reclaim), chart::price(recent_lo.min(chan_sup))))
     };
 
     (
@@ -809,10 +807,10 @@ fn eval_execution(
             caution,
             tag,
             summary,
-            detail: format!("通道位置 {:.0}% · 失效位 {} · 参考 {rr:.1}R", pos * 100.0, chart::price(invalidation)),
+            detail: format!("区间 {:.0}% 处 · 止损参考 {} · 盈亏比 {rr:.1}:1", pos * 100.0, chart::price(invalidation)),
         },
         ExecutionPlan {
-            scenario_a_label: format!("情景 A · {dir_w}主线"),
+            scenario_a_label: format!("顺势怎么做({dir_w})"),
             scenario_a_text,
             scenario_b_label,
             scenario_b_text,
