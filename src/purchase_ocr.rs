@@ -1,5 +1,6 @@
 use crate::model::Side;
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Utc};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::process::Command;
 
 #[derive(Debug)]

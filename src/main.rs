@@ -10,6 +10,7 @@ mod patterns;
 mod purchase;
 mod purchase_ocr;
 mod rebuy;
+mod resonance;
 mod wyckoff;
 
 use chrono::{DateTime, FixedOffset};
@@ -765,15 +766,16 @@ impl Board {
         );
     }
 
-    fn detail(&self, x: f32, y: f32, value: String, color: Color32) {
+    fn detail(&self, x: f32, y: f32, value: impl AsRef<str>, color: Color32) {
         self.detail_max(x, y, value, color, 204.0);
     }
 
-    fn detail_max(&self, x: f32, y: f32, value: String, color: Color32, max_w: f32) {
+    fn detail_max(&self, x: f32, y: f32, value: impl AsRef<str>, color: Color32, max_w: f32) {
+        let text = value.as_ref();
         for size in [11.5, 10.5, 9.8] {
             let galley =
                 self.painter
-                    .layout_no_wrap(value.clone(), egui::FontId::proportional(size), color);
+                    .layout_no_wrap(text.to_owned(), egui::FontId::proportional(size), color);
             if galley.size().x <= max_w {
                 self.painter.galley(self.pos(x, y), galley, color);
                 return;
@@ -781,7 +783,7 @@ impl Board {
         }
         // Single-pass native ellipsis truncation instead of O(L^2) char-by-char re-layout.
         let mut job = egui::text::LayoutJob::single_section(
-            value,
+            text.to_owned(),
             egui::TextFormat::simple(egui::FontId::proportional(9.8), color),
         );
         job.wrap = egui::text::TextWrapping {
@@ -1001,6 +1003,24 @@ fn holding_cards_bottom(count: usize) -> f32 {
     HOLDING_TOP + rows as f32 * HOLDING_CARD_HEIGHT + (rows - 1) as f32 * SECTION_GAP
 }
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum HomeAnalysisMode {
+    #[default]
+    Wyckoff,
+    Resonance,
+}
+
+impl HomeAnalysisMode {
+    const ALL: [Self; 2] = [Self::Wyckoff, Self::Resonance];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Wyckoff => "威科夫走势",
+            Self::Resonance => "多维度共振验证",
+        }
+    }
+}
+
 struct WyckoffSnapshot {
     asset: String,
     requested: String,
@@ -1008,6 +1028,7 @@ struct WyckoffSnapshot {
     source: String,
     bars: Vec<market::Candle>,
     reading: wyckoff::Reading,
+    resonance: Option<resonance::Report>,
     received: Instant,
     updated_stamp: i64,
 }
@@ -1015,6 +1036,8 @@ struct WyckoffSnapshot {
 struct Diary {
     purchase: Option<purchase::Dialog>,
     wyckoff: [Option<WyckoffSnapshot>; 3],
+    home_analysis_mode: HomeAnalysisMode,
+    resonance_period_idx: usize,
     dashboard_tab: DashboardTab,
     holding_asset: Option<String>,
     holding_notice: String,
@@ -1172,6 +1195,8 @@ impl Diary {
         Self {
             purchase: None,
             wyckoff: [None, None, None],
+            home_analysis_mode: HomeAnalysisMode::Wyckoff,
+            resonance_period_idx: 0,
             dashboard_tab: DashboardTab::Holdings,
             holding_asset: None,
             holding_notice: String::new(),
@@ -1296,9 +1321,11 @@ impl Diary {
                     source,
                     bars,
                     reading,
+                    resonance: None,
                     received: Instant::now(),
                     updated_stamp: now_ms,
                 });
+                self.recompute_resonance();
             }
             Event::Chart {
                 revision,
@@ -2317,30 +2344,60 @@ impl Diary {
             return;
         };
         let live_price = quote.price;
+        if !live_price.is_finite() || live_price <= 0.0 {
+            return;
+        }
         let now_ms = chrono::Utc::now().timestamp_millis();
         let market = self.wyckoff_market().to_owned();
+        let mut updated = false;
         for item in self.wyckoff.iter_mut().flatten() {
             if item.asset != self.chart_asset || item.requested != market || item.bars.is_empty() {
                 continue;
             }
+            let period_ms = item.period.duration_ms();
             if let Some(last) = item.bars.last_mut() {
+                let is_forming = now_ms >= last.stamp && now_ms < last.stamp + period_ms;
+                if !is_forming {
+                    if item.resonance.is_none() {
+                        updated = true;
+                    }
+                    continue;
+                }
+                let price_changed = (last.close - live_price).abs() > 1e-12;
+                if !price_changed && item.resonance.is_some() {
+                    continue;
+                }
                 last.close = live_price;
                 last.high = last.high.max(live_price);
                 last.low = last.low.min(live_price);
             }
-            item.reading = wyckoff::read_live(&item.bars, item.period.duration_ms(), now_ms);
+            item.reading = wyckoff::read_live(&item.bars, period_ms, now_ms);
             item.updated_stamp = now_ms;
+            updated = true;
+        }
+        if updated {
+            self.recompute_resonance();
+        }
+    }
+
+    fn recompute_resonance(&mut self) {
+        let market = self.wyckoff_market().to_owned();
+        let matches = |s: &&WyckoffSnapshot| s.asset == self.chart_asset && s.requested == market;
+        let daily_bias = self.wyckoff[2].as_ref().filter(matches).map(|s| s.reading.bias);
+        let h4_bias = self.wyckoff[1].as_ref().filter(matches).map(|s| s.reading.bias);
+        let macro_for = [h4_bias.or(daily_bias), daily_bias, None];
+        let labels = ["1H", "4H", "日K"];
+        for i in 0..3 {
+            if let Some(item) = self.wyckoff[i].as_mut() {
+                if item.asset == self.chart_asset && item.requested == market {
+                    item.resonance =
+                        resonance::analyze(&item.bars, &item.reading, macro_for[i], labels[i]);
+                }
+            }
         }
     }
 
     fn wyckoff_panel(&mut self, ui: &mut egui::Ui, canvas: &Board) {
-        let snapshots = self.wyckoff.each_ref().map(|item| {
-            item.as_ref().filter(|item| {
-                item.asset == self.chart_asset
-                    && item.requested == self.wyckoff_market()
-                    && item.received.elapsed() <= Duration::from_secs(45)
-            })
-        });
         let waiting = match self.chart_asset.as_str() {
             "" => "请在 K 线中选择币种",
             "USDT" => "折算行情缺少对应现货成交量",
@@ -2351,7 +2408,6 @@ impl Diary {
         } else {
             format!("{} / {}", self.chart_asset, currency(&self.chart_asset))
         };
-        let latest_stamp = snapshots.iter().flatten().map(|s| s.updated_stamp).max();
         let live_price = self.quotes.get(&self.chart_asset).map(|q| q.price);
         let chart_accent = if self.chart_asset.is_empty() {
             ACCENT_VIOLET
@@ -2359,12 +2415,29 @@ impl Diary {
             coin_accent(&self.chart_asset)
         };
         canvas.panel_styled(132.0, 50.0, 708.0, 274.0, BORDER_SUBTLE, Some(ACCENT_VIOLET));
-        canvas.text(148.0, 59.0, "威科夫", 16.0, ACCENT_LAVENDER);
-        canvas.text(197.0, 59.0, "走势", 16.0, INK);
+
+        // Top-left mode selector dropdown: switch between "威科夫走势" and "多维度共振验证".
+        let mode_rect = canvas.rect(146.0, 56.0, 146.0, 24.0);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(mode_rect), |ui| {
+            egui::ComboBox::from_id_salt("home analysis mode")
+                .width(mode_rect.width().min(168.0))
+                .selected_text(
+                    RichText::new(self.home_analysis_mode.label())
+                        .size(13.0)
+                        .strong()
+                        .color(ACCENT_LAVENDER),
+                )
+                .show_ui(ui, |ui| {
+                    for option in HomeAnalysisMode::ALL {
+                        ui.selectable_value(&mut self.home_analysis_mode, option, option.label());
+                    }
+                });
+        });
+
         if !instrument.is_empty() {
-            canvas.coin_sized(&self.chart_asset, 248.0, 68.0, 8.2);
+            canvas.coin_sized(&self.chart_asset, 306.0, 68.0, 8.0);
             canvas.pill_tinted(
-                263.0,
+                320.0,
                 58.5,
                 &instrument,
                 INK,
@@ -2372,13 +2445,73 @@ impl Diary {
                 with_alpha(chart_accent, 130),
             );
         }
+
+        if self.home_analysis_mode == HomeAnalysisMode::Resonance {
+            for (idx, label) in ["1H", "4H", "日K"].into_iter().enumerate() {
+                let active = self.resonance_period_idx == idx;
+                let btn = egui::Button::new(
+                    RichText::new(label)
+                        .size(10.5)
+                        .color(if active { INK } else { DIM }),
+                )
+                .fill(if active {
+                    with_alpha(ACCENT_VIOLET, 52)
+                } else {
+                    WELL
+                })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if active {
+                        with_alpha(ACCENT_VIOLET, 180)
+                    } else {
+                        BORDER_SUBTLE
+                    },
+                ))
+                .corner_radius(6.0);
+                if ui
+                    .put(
+                        canvas.rect(406.0 + idx as f32 * 31.0, 57.5, 29.0, 20.5),
+                        btn,
+                    )
+                    .clicked()
+                {
+                    self.resonance_period_idx = idx;
+                }
+            }
+        }
+
+        if ui
+            .put(
+                canvas.rect(726.0, 56.0, 98.0, 25.0),
+                primary_action("趋势总览"),
+            )
+            .clicked()
+        {
+            self.analysis.method = analysis::Method::Synthesis;
+            self.analysis.open = true;
+        }
+
+        let snapshots = self.wyckoff.each_ref().map(|item| {
+            item.as_ref().filter(|item| {
+                item.asset == self.chart_asset
+                    && item.requested == self.wyckoff_market()
+                    && item.received.elapsed() <= Duration::from_secs(45)
+            })
+        });
+        let latest_stamp = snapshots.iter().flatten().map(|s| s.updated_stamp).max();
+
+        if self.home_analysis_mode == HomeAnalysisMode::Resonance {
+            self.resonance_panel_body(ui, canvas, &snapshots, waiting, live_price);
+            return;
+        }
+
         if let Some(stamp) = latest_stamp {
-            let live_text = format!("盘面实时 · {}", beijing(stamp, "%H:%M:%S"));
+            let live_text = format!("实时 · {}", beijing(stamp, "%H:%M:%S"));
             let g = canvas
                 .painter
-                .layout_no_wrap(live_text.clone(), egui::FontId::proportional(10.0), DIM);
-            let pill_pos = canvas.pos(360.0, 58.5);
-            let pill_rect = egui::Rect::from_min_size(pill_pos, Vec2::new(g.size().x + 24.0, 19.0));
+                .layout_no_wrap(live_text, egui::FontId::proportional(10.0), DIM);
+            let pill_pos = canvas.pos(406.0, 58.5);
+            let pill_rect = egui::Rect::from_min_size(pill_pos, Vec2::new(g.size().x + 22.0, 19.0));
             canvas.painter.rect(
                 pill_rect,
                 99.0,
@@ -2386,9 +2519,9 @@ impl Diary {
                 Stroke::new(1.0_f32, BORDER_SUBTLE),
                 egui::StrokeKind::Inside,
             );
-            canvas.dot(370.0, 68.0, 2.3, ACCENT_CYAN);
+            canvas.dot(415.0, 68.0, 2.3, ACCENT_CYAN);
             canvas.painter.galley(
-                egui::pos2(pill_rect.left() + 18.0, pill_rect.center().y - g.size().y * 0.5),
+                egui::pos2(pill_rect.left() + 17.0, pill_rect.center().y - g.size().y * 0.5),
                 g,
                 DIM,
             );
@@ -2415,23 +2548,13 @@ impl Diary {
         };
         if !mtf_text.is_empty() {
             canvas.pill_tinted(
-                524.0,
+                512.0,
                 58.5,
                 mtf_text,
                 mtf_color,
                 with_alpha(mtf_color, 26),
                 with_alpha(mtf_color, 120),
             );
-        }
-        if ui
-            .put(
-                canvas.rect(726.0, 56.0, 98.0, 25.0),
-                primary_action("趋势总览"),
-            )
-            .clicked()
-        {
-            self.analysis.method = analysis::Method::Synthesis;
-            self.analysis.open = true;
         }
         canvas.text(152.0, 88.0, "时间周期", 10.5, MUTED);
         canvas.text(320.0, 88.0, "实时方向判断", 10.5, MUTED);
@@ -2716,6 +2839,284 @@ impl Diary {
         );
     }
 
+    fn resonance_panel_body(
+        &self,
+        ui: &mut egui::Ui,
+        canvas: &Board,
+        snapshots: &[Option<&WyckoffSnapshot>; 3],
+        waiting: &'static str,
+        live_price: Option<f64>,
+    ) {
+        let idx = self.resonance_period_idx.min(2);
+        let active = snapshots[idx];
+        let report = active.and_then(|s| s.resonance.as_ref());
+
+        let dim_color = |dim: &resonance::Dimension| -> Color32 {
+            if dim.caution {
+                ACCENT_AMBER
+            } else {
+                match dim.bias {
+                    wyckoff::Bias::Up => GAIN,
+                    wyckoff::Bias::Down => LOSS,
+                    wyckoff::Bias::Neutral => MUTED,
+                }
+            }
+        };
+
+        // Top-bar confluence verdict badge.
+        let (verdict_text, verdict_color) = match report {
+            Some(r) => {
+                let c = if r.plan.live_break_pending || r.plan.chase_warning || r.macro_conflict {
+                    ACCENT_AMBER
+                } else {
+                    match r.bias {
+                        wyckoff::Bias::Up => GAIN,
+                        wyckoff::Bias::Down => LOSS,
+                        wyckoff::Bias::Neutral => ACCENT_LAVENDER,
+                    }
+                };
+                (r.verdict_badge.as_str(), c)
+            }
+            None => ("等待共振数据", MUTED),
+        };
+        canvas.pill_tinted(
+            506.0,
+            58.5,
+            verdict_text,
+            verdict_color,
+            with_alpha(verdict_color, 26),
+            with_alpha(verdict_color, 130),
+        );
+
+        // Logic chain strip driven by resonance::PILLARS (Single Source of Truth).
+        const CHAIN_X: [f32; 4] = [150.0, 242.0, 346.0, 450.0];
+        for (i, pillar) in resonance::PILLARS.iter().enumerate() {
+            let nx = CHAIN_X[i];
+            let c = report.map_or(MUTED, |r| dim_color(&r.dimensions[i]));
+            canvas.dot(nx + 4.0, 91.5, 2.2, c);
+            canvas.text(nx + 12.0, 85.0, pillar.short, 10.2, if report.is_some() { DIM } else { MUTED });
+            if i < 3 {
+                canvas.text(nx + if i == 0 { 76.0 } else { 88.0 }, 84.5, "→", 10.5, MUTED);
+            }
+        }
+
+        let right_meta = match (active, report) {
+            (Some(snap), Some(r)) => {
+                let src = if snap.source.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", snap.source)
+                };
+                format!(
+                    "实时 {} · 共振 {}/{} · 强度 {}{src}",
+                    beijing(snap.updated_stamp, "%H:%M:%S"),
+                    r.aligned,
+                    r.total,
+                    r.strength.label()
+                )
+            }
+            (Some(snap), None) => format!("实时 {} · 至少需 24 根 K 线", beijing(snap.updated_stamp, "%H:%M:%S")),
+            (None, _) => waiting.into(),
+        };
+        canvas.painter.text(
+            canvas.pos(824.0, 85.0),
+            egui::Align2::RIGHT_TOP,
+            right_meta,
+            egui::FontId::proportional(10.0),
+            MUTED,
+        );
+
+        // 2x2 grid of the 4 analysis pillars (334 x 55 each).
+        for (i, pillar) in resonance::PILLARS.iter().enumerate() {
+            let cx = 146.0 + (i % 2) as f32 * 346.0;
+            let cy = 104.0 + (i / 2) as f32 * 61.0;
+            canvas.recessed(cx, cy, 334.0, 55.0, 9.0);
+            let card_rect = canvas.rect(cx, cy, 334.0, 55.0);
+            let dim = report.map(|r| &r.dimensions[i]);
+            let accent = dim.map_or(MUTED, dim_color);
+
+            canvas.painter.rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(card_rect.left() + 3.0, card_rect.top() + 9.0),
+                    Vec2::new(2.6, 37.0),
+                ),
+                2.0,
+                with_alpha(accent, 210),
+            );
+            canvas.text(cx + 12.0, cy + 6.5, pillar.code, 10.5, ACCENT_LAVENDER);
+            canvas.text(cx + 28.0, cy + 6.0, pillar.name, 11.2, INK);
+
+            let tag_str = dim.map_or("待数据", |d| d.tag.as_str());
+            let tag_galley = canvas.painter.layout_no_wrap(
+                tag_str.to_owned(),
+                egui::FontId::proportional(9.8),
+                accent,
+            );
+            let tag_pad = Vec2::new(6.5, 2.0);
+            let tag_size = tag_galley.size() + tag_pad * 2.0;
+            let tag_pos = egui::pos2(card_rect.right() - tag_size.x - 8.0, card_rect.top() + 5.0);
+            canvas.painter.rect(
+                egui::Rect::from_min_size(tag_pos, tag_size),
+                99.0,
+                with_alpha(accent, 26),
+                Stroke::new(1.0_f32, with_alpha(accent, 120)),
+                egui::StrokeKind::Inside,
+            );
+            canvas.painter.galley(tag_pos + tag_pad, tag_galley, accent);
+
+            let text_max_w = (card_rect.right() - canvas.pos(cx + 12.0, 0.0).x - 10.0).max(160.0);
+            canvas.detail_max(
+                cx + 12.0,
+                cy + 23.5,
+                dim.map_or(waiting, |d| d.summary.as_str()),
+                if dim.is_some() { BUTTON_TEXT } else { MUTED },
+                text_max_w,
+            );
+            canvas.detail_max(
+                cx + 12.0,
+                cy + 39.0,
+                dim.map_or(pillar.role, |d| d.detail.as_str()),
+                MUTED,
+                text_max_w,
+            );
+
+            // Lazy hover UI: zero string formatting unless the pointer actually hovers this card.
+            let resp = ui.interact(
+                card_rect,
+                ui.id().with(("resonance dim", idx, i)),
+                egui::Sense::hover(),
+            );
+            if let Some(d) = dim {
+                resp.on_hover_ui(|ui| {
+                    let state = if i == 3 {
+                        if d.caution { "闸门预警" } else if d.bias == wyckoff::Bias::Neutral { "观望" } else { "闸门放行" }
+                    } else if d.caution {
+                        "预警"
+                    } else {
+                        d.bias.label()
+                    };
+                    ui.label(
+                        RichText::new(format!("{} {}（{}）", pillar.code, pillar.name, state))
+                            .strong()
+                            .color(accent),
+                    );
+                    ui.label(&d.summary);
+                    ui.label(RichText::new(&d.detail).small().color(DIM));
+                    ui.label(RichText::new(pillar.role).small().color(MUTED));
+                });
+            }
+        }
+
+        // Dual-scenario execution panel (Scenario A primary / Scenario B alternative).
+        canvas.recessed(146.0, 226.0, 680.0, 48.0, 9.0);
+        let plan_rect = canvas.rect(146.0, 226.0, 680.0, 48.0);
+        let scenario_text_w = (canvas.pos(816.0, 0.0).x - canvas.pos(274.0, 0.0).x).max(200.0);
+        let (a_label, a_text, a_color, b_label, b_text, b_color) = match report {
+            Some(r) => {
+                let ac = match r.bias {
+                    wyckoff::Bias::Up => GAIN,
+                    wyckoff::Bias::Down => LOSS,
+                    wyckoff::Bias::Neutral => ACCENT_LAVENDER,
+                };
+                let bc = if r.plan.chase_warning || r.plan.live_break_pending {
+                    ACCENT_AMBER
+                } else {
+                    DIM
+                };
+                (
+                    r.plan.scenario_a_label.as_str(),
+                    r.plan.scenario_a_text.as_str(),
+                    ac,
+                    r.plan.scenario_b_label.as_str(),
+                    r.plan.scenario_b_text.as_str(),
+                    bc,
+                )
+            }
+            None => (
+                "情景 A · 主剧本",
+                waiting,
+                MUTED,
+                "情景 B · 备选剧本",
+                "需要至少 24 根有效 K 线构建形态与流动性结构",
+                MUTED,
+            ),
+        };
+        canvas.dot(157.0, 238.5, 2.2, a_color);
+        canvas.text(165.0, 232.0, a_label, 11.0, a_color);
+        canvas.detail_max(274.0, 232.0, a_text, if report.is_some() { INK } else { MUTED }, scenario_text_w);
+        canvas.line(&[(156.0, 250.0), (816.0, 250.0)], GRID_LINE, 0.8);
+        canvas.dot(157.0, 262.0, 2.2, b_color);
+        canvas.text(165.0, 255.5, b_label, 11.0, b_color);
+        canvas.detail_max(274.0, 255.5, b_text, if report.is_some() { DIM } else { MUTED }, scenario_text_w);
+
+        let plan_resp = ui.interact(
+            plan_rect,
+            ui.id().with(("resonance plan", idx)),
+            egui::Sense::hover(),
+        );
+        if let Some(r) = report {
+            plan_resp.on_hover_ui(|ui| {
+                ui.label(RichText::new(format!("逻辑链：{}", r.chain_note)).small().color(ACCENT_LAVENDER));
+                ui.label(format!("{}：{}", r.plan.scenario_a_label, r.plan.scenario_a_text));
+                ui.label(format!("{}：{}", r.plan.scenario_b_label, r.plan.scenario_b_text));
+            });
+        }
+
+        // Bottom 3 key structural & risk reference cards.
+        let key_levels = [
+            ("关键支撑 / 下轨", report.and_then(|r| r.plan.support), GAIN),
+            ("结构失效 / 止损参考", report.and_then(|r| r.plan.invalidation), ALERT),
+            ("关键阻力 / 上轨", report.and_then(|r| r.plan.resistance), ACCENT_CYAN),
+        ];
+        for (i, (label, level, accent)) in key_levels.into_iter().enumerate() {
+            let bx = 146.0 + i as f32 * 230.0;
+            canvas.recessed(bx, 280.0, 220.0, 36.0, 9.0);
+            let dot_c = if level.is_some() { accent } else { MUTED };
+            canvas.dot(bx + 12.0, 290.5, 2.1, dot_c);
+            canvas.text(bx + 20.0, 284.0, label, 10.0, DIM);
+            if let Some(d) = level.zip(live_price).filter(|(lv, _)| *lv > 0.0).map(|(lv, p)| (p / lv - 1.0) * 100.0) {
+                let arrow = if d >= 0.0 { "↗" } else { "↘" };
+                canvas.painter.text(
+                    canvas.pos(bx + 210.0, 284.0),
+                    egui::Align2::RIGHT_TOP,
+                    format!("{d:+.2}% {arrow}"),
+                    egui::FontId::proportional(9.8),
+                    DIM,
+                );
+            }
+            canvas.text(
+                bx + 12.0,
+                297.5,
+                level.map_or_else(|| "—".into(), chart::price),
+                12.8,
+                if level.is_some() { INK } else { MUTED },
+            );
+            if let Some(r) = report {
+                if i == 1 {
+                    if let Some(rr) = r.plan.rr_ratio {
+                        canvas.painter.text(
+                            canvas.pos(bx + 210.0, 299.0),
+                            egui::Align2::RIGHT_TOP,
+                            format!("参考 {rr:.1}R"),
+                            egui::FontId::proportional(9.8),
+                            if rr >= 1.5 { GAIN } else { ACCENT_AMBER },
+                        );
+                    }
+                } else if i == 0 {
+                    if let Some(pos) = r.plan.range_position {
+                        canvas.painter.text(
+                            canvas.pos(bx + 210.0, 299.0),
+                            egui::Align2::RIGHT_TOP,
+                            format!("区间位 {:.0}%", pos * 100.0),
+                            egui::FontId::proportional(9.8),
+                            MUTED,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let window = ui.max_rect();
         let frame_width = window.width().min(DASHBOARD_MAX_WIDTH);
@@ -2862,7 +3263,7 @@ impl Diary {
             2.3,
             if self.actual.is_empty() { MUTED } else { ACCENT_CYAN },
         );
-        canvas.detail(149.0, 245.5, self.status.clone(), MUTED);
+        canvas.detail(149.0, 245.5, &self.status, MUTED);
         // Segmented Plum-Obsidian Bento tab track.
         canvas.recessed(132.0, 264.0, 708.0, 38.0, 12.0);
         for (index, tab) in DashboardTab::ALL.into_iter().enumerate() {
@@ -2915,7 +3316,7 @@ impl Diary {
                     ui.id().with(("holding chart", asset)),
                     egui::Sense::click(),
                 )
-                .on_hover_text("查看 K 线与威科夫走势")
+                .on_hover_text("查看 K 线、威科夫与多维度共振验证")
                 .clicked()
             {
                 self.chart_input.clone_from(asset);
