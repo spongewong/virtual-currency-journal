@@ -612,13 +612,7 @@ fn build_ai_agent(host: &str) -> ureq::Agent {
         .timeout(Duration::from_secs(30))
         .redirects(0)
         .https_only(true);
-    let proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
-        .into_iter()
-        .find_map(|key| {
-            std::env::var(key)
-                .ok()
-                .and_then(|url| ureq::Proxy::new(&url).ok())
-        });
+    let proxy = crate::market::system_proxy();
     #[cfg(windows)]
     let proxy = proxy.or_else(|| windows_proxy_for(host));
     #[cfg(not(windows))]

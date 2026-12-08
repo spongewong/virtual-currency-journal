@@ -6,6 +6,83 @@ use std::sync::{Arc, Mutex};
 
 const DOWNSAMPLE: i32 = 4;
 
+/// Enables native behind-window Gaussian backdrop blur on macOS so translucent
+/// frosted glass cards reveal a softly blurred view of the desktop underneath.
+#[cfg(target_os = "macos")]
+pub fn enable_window_blur(radius: i64) -> bool {
+    use std::ffi::{c_char, c_void};
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGSMainConnectionID() -> *mut c_void;
+        fn CGSSetWindowBackgroundBlurRadius(
+            connection_id: *mut c_void,
+            window_id: isize,
+            radius: i64,
+        ) -> i32;
+    }
+
+    unsafe {
+        type MsgSendPtr = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+        type MsgSendUsize = unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize;
+        type MsgSendIdx = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void;
+        type MsgSendIsize = unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize;
+        type MsgSendBool = unsafe extern "C" fn(*mut c_void, *mut c_void, i8);
+
+        let send_ptr: MsgSendPtr = std::mem::transmute(objc_msgSend as *const ());
+        let send_usize: MsgSendUsize = std::mem::transmute(objc_msgSend as *const ());
+        let send_idx: MsgSendIdx = std::mem::transmute(objc_msgSend as *const ());
+        let send_isize: MsgSendIsize = std::mem::transmute(objc_msgSend as *const ());
+        let send_bool: MsgSendBool = std::mem::transmute(objc_msgSend as *const ());
+
+        let ns_app_cls = objc_getClass(c"NSApplication".as_ptr());
+        if ns_app_cls.is_null() {
+            return false;
+        }
+        let app = send_ptr(ns_app_cls, sel_registerName(c"sharedApplication".as_ptr()));
+        if app.is_null() {
+            return false;
+        }
+        let windows = send_ptr(app, sel_registerName(c"windows".as_ptr()));
+        if windows.is_null() {
+            return false;
+        }
+        let count = send_usize(windows, sel_registerName(c"count".as_ptr()));
+        let conn = CGSMainConnectionID();
+        let sel_at = sel_registerName(c"objectAtIndex:".as_ptr());
+        let sel_win_num = sel_registerName(c"windowNumber".as_ptr());
+        let sel_has_shadow = sel_registerName(c"setHasShadow:".as_ptr());
+        let sel_inv_shadow = sel_registerName(c"invalidateShadow".as_ptr());
+        let mut applied = false;
+        for i in 0..count {
+            let win = send_idx(windows, sel_at, i);
+            if win.is_null() {
+                continue;
+            }
+            let win_num = send_isize(win, sel_win_num);
+            if win_num > 0 {
+                let _ = CGSSetWindowBackgroundBlurRadius(conn, win_num, radius);
+                send_bool(win, sel_has_shadow, 0);
+                let _ = send_ptr(win, sel_inv_shadow);
+                applied = true;
+            }
+        }
+        applied
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn enable_window_blur(_radius: i64) -> bool {
+    true
+}
+
 #[derive(Default)]
 pub struct Glass {
     tried: bool,

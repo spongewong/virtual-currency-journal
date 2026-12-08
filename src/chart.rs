@@ -7,14 +7,14 @@ use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Stroke
 use std::collections::HashMap;
 
 const EMA_STYLES: [(usize, Color32, f32); 4] = [
-    (144, Color32::from_rgb(255, 210, 66), 1.0),
-    (166, Color32::from_rgb(255, 94, 156), 1.0),
-    (200, Color32::from_rgb(75, 137, 255), 1.0),
-    (360, Color32::WHITE, 2.2),
+    (144, Color32::from_rgb(245, 196, 108), 1.0),
+    (166, Color32::from_rgb(236, 140, 198), 1.0),
+    (200, Color32::from_rgb(138, 118, 252), 1.1),
+    (360, Color32::from_rgb(245, 244, 252), 2.0),
 ];
-const SUPPORT: Color32 = Color32::from_rgb(92, 224, 168);
-const RESISTANCE: Color32 = Color32::from_rgb(255, 136, 136);
-const VOL_MA_COLOR: Color32 = Color32::from_rgb(230, 190, 110);
+const SUPPORT: Color32 = Color32::from_rgb(90, 229, 176);
+const RESISTANCE: Color32 = Color32::from_rgb(244, 116, 158);
+const VOL_MA_COLOR: Color32 = Color32::from_rgb(192, 174, 255);
 const MIN_BARS: usize = 12;
 const MAX_BARS: usize = 240;
 const DEFAULT_BARS: usize = 60;
@@ -296,7 +296,7 @@ impl Chart {
         if visible.is_empty() {
             canvas.painter.rect(
                 plot,
-                10.0,
+                13.0,
                 crate::WELL,
                 Stroke::new(1.0_f32, crate::BORDER_SUBTLE),
                 egui::StrokeKind::Inside,
@@ -361,15 +361,15 @@ impl Chart {
             candle_rect.bottom() - ((value - low) / (high - low)) as f32 * candle_rect.height()
         };
 
-        // Recessed obsidian chart container.
+        // Recessed frosted-glass chart container with smooth concentric corners.
         canvas.painter.rect(
             plot,
-            10.0,
+            13.0,
             crate::WELL,
             Stroke::new(1.0_f32, crate::BORDER_SUBTLE),
             egui::StrokeKind::Inside,
         );
-        let painter = canvas.painter.with_clip_rect(plot.shrink(1.0));
+        let painter = canvas.painter.with_clip_rect(plot.shrink(3.0));
 
         // 4 horizontal price gridlines + right price axis.
         for i in 0..=4 {
@@ -378,7 +378,7 @@ impl Chart {
             painter.hline(
                 plot.x_range(),
                 level_y,
-                Stroke::new(0.6_f32, Color32::from_rgb(35, 38, 52)),
+                Stroke::new(0.6_f32, crate::GRID_LINE),
             );
             canvas.painter.text(
                 pos2(plot.right() + 6.0, level_y),
@@ -398,7 +398,7 @@ impl Chart {
                 painter.vline(
                     tx,
                     plot.y_range(),
-                    Stroke::new(0.5_f32, Color32::from_rgb(31, 34, 47)),
+                    Stroke::new(0.5_f32, Color32::from_rgb(29, 26, 44)),
                 );
             }
             let align = if t == 0 {
@@ -431,6 +431,30 @@ impl Chart {
             );
         }
 
+        // Subtle translucent violet-rose gradient area sheen under closing price (echoes reference area charts).
+        if visible.len() > 1 {
+            let mut mesh = egui::epaint::Mesh::default();
+            let bottom_y = candle_rect.bottom();
+            let top_a = Color32::from_rgba_unmultiplied(138, 118, 252, 26);
+            let top_b = Color32::from_rgba_unmultiplied(236, 140, 198, 24);
+            let bot_c = Color32::from_rgba_unmultiplied(138, 118, 252, 0);
+            let denom = (visible.len() - 1).max(1) as f32;
+            for (i, bar) in visible.iter().enumerate() {
+                let cx = x(i);
+                let cy = y(bar.close).clamp(candle_rect.top(), bottom_y);
+                let t = i as f32 / denom;
+                let top_c = crate::lerp_color(top_a, top_b, t);
+                let base = mesh.vertices.len() as u32;
+                mesh.colored_vertex(pos2(cx, cy), top_c);
+                mesh.colored_vertex(pos2(cx, bottom_y), bot_c);
+                if i > 0 {
+                    mesh.add_triangle(base - 2, base - 1, base);
+                    mesh.add_triangle(base - 1, base + 1, base);
+                }
+            }
+            painter.add(egui::Shape::mesh(mesh));
+        }
+
         // Candlesticks.
         let body_width = (width * 0.68).clamp(1.0, 15.0);
         for (i, bar) in visible.iter().enumerate() {
@@ -448,7 +472,7 @@ impl Chart {
                     pos2(cx - body_width / 2.0, top),
                     pos2(cx + body_width / 2.0, bottom),
                 ),
-                0.8,
+                1.2,
                 color,
             );
         }
@@ -579,7 +603,7 @@ impl Chart {
             painter.hline(
                 plot.x_range(),
                 vr.top() - 1.5,
-                Stroke::new(0.8_f32, Color32::from_rgb(40, 43, 58)),
+                Stroke::new(0.8_f32, crate::BORDER_SUBTLE),
             );
             let max_vol = visible
                 .iter()
@@ -595,7 +619,7 @@ impl Chart {
                         base_c.r(),
                         base_c.g(),
                         base_c.b(),
-                        120,
+                        128,
                     );
                     let cx = x(i);
                     painter.rect_filled(
@@ -603,7 +627,7 @@ impl Chart {
                             pos2(cx - body_width / 2.0, vr.bottom() - h),
                             pos2(cx + body_width / 2.0, vr.bottom()),
                         ),
-                        0.6,
+                        1.4,
                         fill,
                     );
                     // MA20 rolling volume curve using full history prefix.
@@ -679,13 +703,13 @@ impl Chart {
                     .painter
                     .galley(cp_rect.min + vec2(4.0, 2.0), cp_galley, INK);
             }
-            // Luminous focus dot on hovered candle close.
+            // Luminous lavender focus dot on hovered candle close.
             painter.circle_filled(
                 pos2(cx, cy),
-                6.0,
-                Color32::from_rgba_unmultiplied(242, 244, 250, 38),
+                7.5,
+                crate::with_alpha(crate::ACCENT_VIOLET, 48),
             );
-            painter.circle_filled(pos2(cx, cy), 3.0, INK);
+            painter.circle_filled(pos2(cx, cy), 3.2, INK);
 
             let pct = if bar.open > 0.0 {
                 (bar.close / bar.open - 1.0) * 100.0
@@ -701,6 +725,7 @@ impl Chart {
                 .volume
                 .map(|v| format!("  量 {}", compact_volume(v)))
                 .unwrap_or_default();
+            let dir_c = if bar.close >= bar.open { GAIN } else { LOSS };
             let details = format!(
                 "{}  ·  开 {}  高 {}  低 {}  收 {}  ({pct:+.2}% / 振 {amp:.2}%){vol_str}",
                 beijing(bar.stamp, time_format),
@@ -711,20 +736,23 @@ impl Chart {
             );
             let label = painter.layout_no_wrap(details, FontId::proportional(9.6), INK);
             let tip_pos = plot.min + vec2(8.0, 7.0);
-            let tip_rect = Rect::from_min_size(tip_pos, label.size() + vec2(14.0, 6.0));
+            let tip_rect = Rect::from_min_size(tip_pos, label.size() + vec2(24.0, 8.0));
             painter.rect_filled(
-                tip_rect.translate(vec2(0.0, 2.0)),
-                99.0,
-                Color32::from_black_alpha(95),
+                tip_rect.translate(vec2(0.0, 3.0)),
+                10.0,
+                Color32::from_black_alpha(115),
             );
             painter.rect(
                 tip_rect,
-                99.0,
-                crate::ELEVATED,
+                11.0,
+                Color32::from_rgba_premultiplied(24, 21, 38, 226),
                 Stroke::new(1.0_f32, crate::PANEL_BORDER),
                 egui::StrokeKind::Inside,
             );
-            painter.galley(tip_pos + vec2(7.0, 3.0), label, INK);
+            let dot_p = pos2(tip_rect.left() + 10.0, tip_rect.center().y);
+            painter.circle_filled(dot_p, 4.5, crate::with_alpha(dir_c, 40));
+            painter.circle_filled(dot_p, 2.4, dir_c);
+            painter.galley(pos2(tip_rect.left() + 18.0, tip_rect.top() + 4.0), label, INK);
         }
 
         // Indicator pill when panned back into history.

@@ -827,6 +827,61 @@ impl PortfolioCache {
         }
         ((valued != 0).then_some(total), valued, missing)
     }
+
+    /// Returns `(asset, cny_value)` pairs for priced holdings with positive value, sorted descending.
+    pub fn portfolio_breakdown(
+        &self,
+        prices: &HashMap<String, f64>,
+        rate: Option<f64>,
+    ) -> Vec<(String, f64)> {
+        let rate = rate.or_else(|| prices.get("USDT").copied());
+        let usdt_entry = self.entries.get("USDT");
+        let covered = usdt_entry.map(|e| e.has_account_qty).unwrap_or([false; 4]);
+        let has_covered = covered.iter().any(|&v| v);
+        let extra_usdt: f64 = if usdt_entry.and_then(|e| e.all.quantity).is_none() || has_covered {
+            self.legacy_balances
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !covered[*i])
+                .filter_map(|(_, v)| *v)
+                .sum()
+        } else {
+            0.0
+        };
+        let mut items = Vec::with_capacity(self.assets.len() + 1);
+        let mut usdt_counted = false;
+        let mut push_asset = |asset: &str, qty: f64| {
+            if qty <= 0.0 {
+                return;
+            }
+            let unit = if asset == "USDT" {
+                prices.get("USDT").copied().or(rate)
+            } else {
+                prices.get(asset).zip(rate).map(|(p, r)| p * r)
+            };
+            if let Some(val) = unit.map(|u| qty * u).filter(|v| v.is_finite() && *v > 0.0) {
+                items.push((asset.to_owned(), val));
+            }
+        };
+        for asset in &self.assets {
+            let Some(entry) = self.entries.get(asset) else {
+                continue;
+            };
+            if asset == "USDT" {
+                if let Some(qty) = entry.all.quantity {
+                    push_asset("USDT", qty + extra_usdt);
+                    usdt_counted = true;
+                }
+            } else if let Some(qty) = entry.all.quantity {
+                push_asset(asset, qty);
+            }
+        }
+        if !usdt_counted && extra_usdt > 0.0 {
+            push_asset("USDT", extra_usdt);
+        }
+        items.sort_by(|a, b| b.1.total_cmp(&a.1));
+        items
+    }
 }
 
 #[cfg(test)]

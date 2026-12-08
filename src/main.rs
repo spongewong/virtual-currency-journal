@@ -41,30 +41,39 @@ const SECTION_GAP: f32 = 12.0;
 const DASHBOARD_SIZE: [f32; 2] = [856.0, 680.0];
 const DASHBOARD_GUTTER: f32 = 130.0;
 const DASHBOARD_BODY_TOP: f32 = 47.0;
-const DASHBOARD_BODY_HEIGHT: f32 = 745.0;
-const HOLDING_TOP: f32 = 270.0;
-const HOLDING_CARD_HEIGHT: f32 = 130.0;
+const DASHBOARD_BODY_HEIGHT: f32 = 795.0;
+const HOLDING_TOP: f32 = 312.0;
+const HOLDING_CARD_HEIGHT: f32 = 142.0;
 const TITLE_HEIGHT: f32 = 34.0;
 const DASHBOARD_SCALE_HEIGHT: f32 = 730.0;
-// Obsidian Bento dark palette (cool midnight slate, crisp hairlines, luminous typography).
-const BG: Color32 = Color32::from_rgb(21, 22, 30);
-const CARD: Color32 = Color32::from_rgb(30, 31, 42);
-const WELL: Color32 = Color32::from_rgb(23, 24, 34);
-const ELEVATED: Color32 = Color32::from_rgb(41, 43, 58);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(48, 51, 69);
-const PANEL_BORDER: Color32 = Color32::from_rgb(64, 68, 90);
-const SPECULAR: Color32 = Color32::from_rgba_premultiplied(22, 22, 22, 22);
-const DIM: Color32 = Color32::from_rgb(144, 148, 170);
-const MUTED: Color32 = Color32::from_rgb(98, 102, 124);
-const INK: Color32 = Color32::from_rgb(242, 244, 250);
-const BUTTON_FILL: Color32 = Color32::from_rgb(35, 37, 50);
-const BUTTON_TEXT: Color32 = Color32::from_rgb(220, 223, 238);
-const PRIMARY_FILL: Color32 = Color32::from_rgb(46, 52, 76);
-const PRIMARY_BORDER: Color32 = Color32::from_rgb(112, 122, 166);
+// Translucent frosted-glass Plum-Obsidian Bento palette (blurred desktop visible through cards).
+const CARD_RADIUS: f32 = 20.0;
+const BG: Color32 = Color32::TRANSPARENT;
+const CARD: Color32 = Color32::from_rgba_premultiplied(13, 11, 21, 138);
+const WELL: Color32 = Color32::from_rgba_premultiplied(7, 6, 12, 132);
+const SUBCARD: Color32 = Color32::from_rgba_premultiplied(22, 20, 34, 156);
+const ELEVATED: Color32 = Color32::from_rgba_premultiplied(35, 31, 53, 184);
+const MODAL_BG: Color32 = Color32::from_rgba_premultiplied(22, 20, 34, 228);
+const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(39, 37, 46, 46);
+const PANEL_BORDER: Color32 = Color32::from_rgba_premultiplied(67, 64, 76, 76);
+const SPECULAR: Color32 = Color32::from_rgba_premultiplied(44, 43, 44, 44);
+const GRID_LINE: Color32 = Color32::from_rgba_premultiplied(16, 16, 21, 22);
+const DIM: Color32 = Color32::from_rgb(176, 172, 202);
+const MUTED: Color32 = Color32::from_rgb(126, 122, 154);
+const INK: Color32 = Color32::from_rgb(248, 247, 255);
+const BUTTON_FILL: Color32 = Color32::from_rgba_premultiplied(17, 16, 28, 148);
+const BUTTON_TEXT: Color32 = Color32::from_rgb(232, 230, 246);
+const PRIMARY_FILL: Color32 = Color32::from_rgba_premultiplied(49, 38, 87, 188);
+const PRIMARY_BORDER: Color32 = Color32::from_rgb(138, 118, 252);
+const ACCENT_VIOLET: Color32 = Color32::from_rgb(138, 118, 252);
+const ACCENT_LAVENDER: Color32 = Color32::from_rgb(192, 174, 255);
+const ACCENT_ROSE: Color32 = Color32::from_rgb(236, 140, 198);
+const ACCENT_CYAN: Color32 = Color32::from_rgb(98, 200, 245);
+const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 186, 108);
 const WINDOW_BUTTON_WIDTH: f32 = 42.0;
-const GAIN: Color32 = Color32::from_rgb(92, 224, 168);
-const LOSS: Color32 = Color32::from_rgb(126, 182, 255);
-const ALERT: Color32 = Color32::from_rgb(255, 132, 142);
+const GAIN: Color32 = Color32::from_rgb(90, 229, 176);
+const LOSS: Color32 = Color32::from_rgb(104, 196, 250);
+const ALERT: Color32 = Color32::from_rgb(244, 116, 158);
 
 fn main() -> eframe::Result<()> {
     let image = image::load_from_memory(include_bytes!("../assets/app-icon.png"))
@@ -131,43 +140,86 @@ fn money_color(value: f64) -> Color32 {
     }
 }
 
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
+fn with_alpha(c: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
+}
+
+fn coin_accent(asset: &str) -> Color32 {
+    match asset {
+        "BTC" => Color32::from_rgb(247, 166, 72),
+        "ETH" => Color32::from_rgb(126, 142, 252),
+        "SOL" => Color32::from_rgb(154, 120, 255),
+        "BNB" => Color32::from_rgb(242, 192, 68),
+        "USDT" | "USDC" => Color32::from_rgb(76, 206, 168),
+        "MATIC" | "POL" => Color32::from_rgb(164, 118, 255),
+        "NEAR" => Color32::from_rgb(98, 200, 245),
+        "WLD" => Color32::from_rgb(236, 140, 198),
+        "DOGE" => Color32::from_rgb(232, 196, 108),
+        "XRP" => Color32::from_rgb(106, 190, 250),
+        _ => {
+            const PALETTE: [Color32; 5] = [
+                ACCENT_VIOLET,
+                ACCENT_ROSE,
+                ACCENT_CYAN,
+                GAIN,
+                ACCENT_AMBER,
+            ];
+            let hash = asset
+                .bytes()
+                .fold(0usize, |acc, b| acc.wrapping_mul(31).wrapping_add(b as usize));
+            PALETTE[hash % PALETTE.len()]
+        }
+    }
+}
+
 fn action(label: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(RichText::new(label.into()).color(BUTTON_TEXT))
         .fill(BUTTON_FILL)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .corner_radius(8.0)
+        .corner_radius(9.0)
 }
 
 fn primary_action(label: impl Into<String>) -> egui::Button<'static> {
     egui::Button::new(RichText::new(label.into()).color(INK))
         .fill(PRIMARY_FILL)
-        .stroke(Stroke::new(1.0_f32, PRIMARY_BORDER))
-        .corner_radius(8.0)
+        .stroke(Stroke::new(1.0_f32, with_alpha(PRIMARY_BORDER, 185)))
+        .corner_radius(9.0)
 }
 
 fn seg_button(label: impl Into<String>, selected: bool) -> egui::Button<'static> {
     if selected {
         egui::Button::new(RichText::new(label.into()).color(INK))
-            .fill(ELEVATED)
-            .stroke(Stroke::new(1.0_f32, PRIMARY_BORDER))
-            .corner_radius(8.0)
+            .fill(PRIMARY_FILL)
+            .stroke(Stroke::new(1.0_f32, with_alpha(ACCENT_VIOLET, 165)))
+            .corner_radius(9.0)
     } else {
         egui::Button::new(RichText::new(label.into()).color(DIM))
             .fill(Color32::TRANSPARENT)
             .stroke(Stroke::NONE)
-            .corner_radius(8.0)
+            .corner_radius(9.0)
     }
 }
 
 fn pill_action(label: impl Into<String>, selected: bool) -> egui::Button<'static> {
     if selected {
-        egui::Button::new(RichText::new(label.into()).size(11.0).color(INK))
+        egui::Button::new(RichText::new(label.into()).size(10.5).color(INK))
             .fill(PRIMARY_FILL)
-            .stroke(Stroke::new(1.0_f32, PRIMARY_BORDER))
+            .stroke(Stroke::new(1.0_f32, with_alpha(ACCENT_VIOLET, 190)))
             .corner_radius(99.0)
     } else {
-        egui::Button::new(RichText::new(label.into()).size(11.0).color(BUTTON_TEXT))
-            .fill(WELL)
+        egui::Button::new(RichText::new(label.into()).size(10.5).color(BUTTON_TEXT))
+            .fill(SUBCARD)
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
             .corner_radius(99.0)
     }
@@ -204,15 +256,15 @@ fn close_control(ui: &mut egui::Ui, rect: egui::Rect) -> bool {
 
 fn popup_frame() -> Frame {
     Frame::new()
-        .fill(CARD)
-        .corner_radius(14)
+        .fill(MODAL_BG)
+        .corner_radius(20)
         .inner_margin(18)
         .stroke(Stroke::new(1.0_f32, PANEL_BORDER))
         .shadow(egui::Shadow {
-            offset: [0, 12],
-            blur: 28,
+            offset: [0, 14],
+            blur: 32,
             spread: 0,
-            color: Color32::from_black_alpha(120),
+            color: Color32::from_black_alpha(145),
         })
 }
 
@@ -474,66 +526,252 @@ impl Board {
     }
 
     fn panel(&self, x: f32, y: f32, width: f32, height: f32) {
+        self.panel_styled(x, y, width, height, BORDER_SUBTLE, None);
+    }
+
+    fn panel_styled(
+        &self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        border: Color32,
+        _tint: Option<Color32>,
+    ) {
         let rect = self.rect(x, y, width, height);
-        // Subtle ambient elevation shadow + Bento hairline + top specular rim.
-        self.painter.rect_filled(
-            rect.translate(Vec2::new(0.0, 2.0)),
-            14.0,
-            Color32::from_black_alpha(52),
+        let radius = CARD_RADIUS.min(rect.width() * 0.5).min(rect.height() * 0.5);
+        // Subtle dark outer separation hairline (clean over light or dark blurred desktops).
+        self.painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0_f32, Color32::from_black_alpha(52)),
+            egui::StrokeKind::Outside,
         );
+        // Translucent frosted glass surface with smooth rounded corners & luminous glass rim.
         self.painter.rect(
             rect,
-            14.0,
+            radius,
             CARD,
-            Stroke::new(1.0_f32, BORDER_SUBTLE),
+            Stroke::new(1.0_f32, border),
             egui::StrokeKind::Inside,
         );
-        let inset = 14.0_f32.min(rect.width() * 0.25);
-        self.painter.line_segment(
-            [
-                egui::pos2(rect.left() + inset, rect.top() + 1.0),
-                egui::pos2(rect.right() - inset, rect.top() + 1.0),
-            ],
-            Stroke::new(1.0_f32, SPECULAR),
-        );
+        // Clean specular top reflection strictly on the flat top edge (never touching corner arcs).
+        let inset = (radius + 2.0).min(rect.width() * 0.45);
+        if rect.width() > inset * 2.0 + 4.0 {
+            self.painter.line_segment(
+                [
+                    egui::pos2(rect.left() + inset, rect.top() + 1.0),
+                    egui::pos2(rect.right() - inset, rect.top() + 1.0),
+                ],
+                Stroke::new(1.0_f32, SPECULAR),
+            );
+        }
     }
 
     fn recessed(&self, x: f32, y: f32, width: f32, height: f32, radius: f32) {
         let rect = self.rect(x, y, width, height);
+        let r = radius.max(11.0).min(rect.height() * 0.5).min(rect.width() * 0.5);
         self.painter.rect(
             rect,
-            radius,
+            r,
             WELL,
-            Stroke::new(1.0_f32, Color32::from_rgb(40, 42, 56)),
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
             egui::StrokeKind::Inside,
         );
+    }
+
+    fn recessed_grid(&self, x: f32, y: f32, width: f32, height: f32, radius: f32) {
+        let rect = self.rect(x, y, width, height);
+        let r = radius.max(12.0).min(rect.height() * 0.5).min(rect.width() * 0.5);
+        self.painter.rect(
+            rect,
+            r,
+            WELL,
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+        // Keep micro-grid safely inset from rounded corners so gridlines never poke outside arcs.
+        let safe_inset = (r * 0.45).max(5.0);
+        let inner = rect.shrink(safe_inset);
+        if inner.width() <= 4.0 || inner.height() <= 4.0 {
+            return;
+        }
+        let clip = self.painter.with_clip_rect(inner);
+        let step = 12.0;
+        let line_c = GRID_LINE;
+        let mut gx = inner.left() + step;
+        while gx < inner.right() {
+            clip.vline(gx, inner.y_range(), Stroke::new(0.5_f32, line_c));
+            gx += step;
+        }
+        let mut gy = inner.top() + step;
+        while gy < inner.bottom() {
+            clip.hline(inner.x_range(), gy, Stroke::new(0.5_f32, line_c));
+            gy += step;
+        }
     }
 
     fn dot(&self, x: f32, y: f32, radius: f32, color: Color32) {
         let p = self.pos(x, y);
-        self.painter.circle_filled(
-            p,
-            radius + 2.2,
-            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 36),
-        );
+        self.painter
+            .circle_filled(p, radius + 3.6, with_alpha(color, 20));
+        self.painter
+            .circle_filled(p, radius + 1.8, with_alpha(color, 52));
         self.painter.circle_filled(p, radius, color);
     }
 
-    fn pill(&self, x: f32, y: f32, text: &str, text_color: Color32, border_color: Color32) {
+    fn pill_tinted(
+        &self,
+        x: f32,
+        y: f32,
+        text: &str,
+        text_color: Color32,
+        fill: Color32,
+        border_color: Color32,
+    ) {
         let galley =
             self.painter
-                .layout_no_wrap(text.into(), egui::FontId::proportional(10.5), text_color);
+                .layout_no_wrap(text.into(), egui::FontId::proportional(10.0), text_color);
         let pos = self.pos(x, y);
-        let pad = Vec2::new(8.0, 3.0);
+        let pad = Vec2::new(8.0, 2.8);
         let rect = egui::Rect::from_min_size(pos, galley.size() + pad * 2.0);
         self.painter.rect(
             rect,
             99.0,
-            WELL,
+            fill,
             Stroke::new(1.0_f32, border_color),
             egui::StrokeKind::Inside,
         );
         self.painter.galley(pos + pad, galley, text_color);
+    }
+
+    fn equalizer(
+        &self,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        levels: &[f32],
+        colors: (Color32, Color32),
+    ) {
+        if levels.is_empty() {
+            return;
+        }
+        let (start, end) = colors;
+        let rect = self.rect(x, y, width, height);
+        let count = levels.len();
+        let step = rect.width() / count as f32;
+        let bar_w = (step * 0.48).clamp(1.6, 3.2);
+        for (i, &lvl) in levels.iter().enumerate() {
+            let t = if count > 1 {
+                i as f32 / (count - 1) as f32
+            } else {
+                0.5
+            };
+            let c = lerp_color(start, end, t);
+            let h = (rect.height() * lvl.clamp(0.16, 1.0)).max(2.0);
+            let cx = rect.left() + (i as f32 + 0.5) * step;
+            let bar = egui::Rect::from_center_size(
+                egui::pos2(cx, rect.center().y),
+                Vec2::new(bar_w, h),
+            );
+            self.painter.rect_filled(bar, bar_w * 0.5, c);
+        }
+    }
+
+    fn fear_gauge(&self, cx: f32, cy: f32, radius: f32, score: Option<u8>) {
+        let center = self.pos(cx, cy);
+        let steps = 28usize;
+        let start_angle = std::f32::consts::PI;
+        let end_angle = 0.0_f32;
+        let pt = |angle: f32, r: f32| {
+            egui::pos2(center.x + angle.cos() * r, center.y - angle.sin() * r)
+        };
+        // Recessed background track arc.
+        let track: Vec<_> = (0..=steps)
+            .map(|i| {
+                let t = i as f32 / steps as f32;
+                pt(start_angle + (end_angle - start_angle) * t, radius)
+            })
+            .collect();
+        self.painter.add(egui::Shape::line(
+            track,
+            Stroke::new(4.2_f32, Color32::from_rgb(38, 35, 58)),
+        ));
+
+        let fraction = score.map(|s| (s as f32 / 100.0).clamp(0.0, 1.0)).unwrap_or(0.0);
+        // Gradient luminous arc (violet -> orchid -> rose) with soft ambient outer halo.
+        for i in 0..steps {
+            let t0 = i as f32 / steps as f32;
+            let t1 = (i + 1) as f32 / steps as f32;
+            let a0 = start_angle + (end_angle - start_angle) * t0;
+            let a1 = start_angle + (end_angle - start_angle) * t1;
+            let grad = if t0 < 0.5 {
+                lerp_color(ACCENT_VIOLET, ACCENT_LAVENDER, t0 * 2.0)
+            } else {
+                lerp_color(ACCENT_LAVENDER, ACCENT_ROSE, (t0 - 0.5) * 2.0)
+            };
+            let active = score.is_none() || t0 <= fraction;
+            let stroke_color = if active { grad } else { with_alpha(grad, 38) };
+            if active && score.is_some() {
+                self.painter.line_segment(
+                    [pt(a0, radius), pt(a1, radius)],
+                    Stroke::new(7.5_f32, with_alpha(grad, 28)),
+                );
+            }
+            self.painter.line_segment(
+                [pt(a0, radius), pt(a1, radius)],
+                Stroke::new(3.6_f32, stroke_color),
+            );
+        }
+
+        // Crisp tapered needle indicator matching reference Fear & Greed dial.
+        if let Some(s) = score {
+            let frac = (s as f32 / 100.0).clamp(0.0, 1.0);
+            let angle = start_angle + (end_angle - start_angle) * frac;
+            let tip = pt(angle, radius - 4.0);
+            let base = pt(angle, radius * 0.42);
+            let perp = egui::vec2(angle.sin(), angle.cos()) * 2.1;
+            self.painter.add(egui::Shape::convex_polygon(
+                vec![tip, base + perp, base - perp],
+                with_alpha(INK, 230),
+                Stroke::NONE,
+            ));
+            let knob = pt(angle, radius);
+            let knob_c = if frac < 0.5 {
+                lerp_color(ACCENT_VIOLET, ACCENT_LAVENDER, frac * 2.0)
+            } else {
+                lerp_color(ACCENT_LAVENDER, ACCENT_ROSE, (frac - 0.5) * 2.0)
+            };
+            self.painter
+                .circle_filled(knob, 5.0, with_alpha(knob_c, 64));
+            self.painter.circle_filled(knob, 2.8, INK);
+        }
+    }
+
+    fn allocation_bar(&self, x: f32, y: f32, width: f32, height: f32, segments: &[(f32, Color32)]) {
+        let rect = self.rect(x, y, width, height);
+        self.painter
+            .rect_filled(rect, height * 0.5, Color32::from_rgb(35, 32, 52));
+        if segments.is_empty() {
+            return;
+        }
+        let gap = 2.0_f32;
+        let total_gaps = gap * segments.len().saturating_sub(1) as f32;
+        let usable = (rect.width() - total_gaps).max(0.0);
+        let mut cursor = rect.left();
+        for &(frac, color) in segments {
+            let seg_w = (usable * frac).max(3.0).min(rect.right() - cursor);
+            if seg_w <= 0.5 {
+                continue;
+            }
+            let seg = egui::Rect::from_min_size(egui::pos2(cursor, rect.top()), Vec2::new(seg_w, rect.height()));
+            self.painter.rect_filled(seg, rect.height() * 0.5, color);
+            cursor += seg_w + gap;
+            if cursor >= rect.right() {
+                break;
+            }
+        }
     }
 
     fn text(&self, x: f32, y: f32, text: impl ToString, size: f32, color: Color32) {
@@ -547,11 +785,15 @@ impl Board {
     }
 
     fn detail(&self, x: f32, y: f32, value: String, color: Color32) {
-        for size in [12.0, 11.0, 10.0] {
+        self.detail_max(x, y, value, color, 204.0);
+    }
+
+    fn detail_max(&self, x: f32, y: f32, value: String, color: Color32, max_w: f32) {
+        for size in [11.5, 10.5, 9.8] {
             let galley =
                 self.painter
                     .layout_no_wrap(value.clone(), egui::FontId::proportional(size), color);
-            if galley.size().x <= 204.0 {
+            if galley.size().x <= max_w {
                 self.painter.galley(self.pos(x, y), galley, color);
                 return;
             }
@@ -559,10 +801,10 @@ impl Board {
         // Single-pass native ellipsis truncation instead of O(L^2) char-by-char re-layout.
         let mut job = egui::text::LayoutJob::single_section(
             value,
-            egui::TextFormat::simple(egui::FontId::proportional(10.0), color),
+            egui::TextFormat::simple(egui::FontId::proportional(9.8), color),
         );
         job.wrap = egui::text::TextWrapping {
-            max_width: 204.0,
+            max_width: max_w,
             max_rows: 1,
             break_anywhere: true,
             overflow_character: Some('…'),
@@ -580,11 +822,13 @@ impl Board {
     fn coin(&self, asset: &str, x: f32, y: f32) {
         let p = self.pos(x, y);
         let point = |dx: f32, dy: f32| p + Vec2::new(dx, dy);
-        // Machined dark medallion matching the Bento reference circular badges.
+        let accent = coin_accent(asset);
+        // Jewel-toned circular medallion with soft halo + colored rim matching reference badges.
+        self.painter.circle_filled(p, 15.0, with_alpha(accent, 22));
         self.painter.circle_filled(p, 13.0, WELL);
-        self.painter.circle_filled(p, 11.5, ELEVATED);
+        self.painter.circle_filled(p, 12.0, lerp_color(SUBCARD, accent, 0.24));
         self.painter
-            .circle_stroke(p, 12.0, Stroke::new(1.0_f32, PANEL_BORDER));
+            .circle_stroke(p, 12.2, Stroke::new(1.1_f32, with_alpha(accent, 175)));
         let polygon = |coords: &[(f32, f32)]| {
             self.painter.add(egui::Shape::convex_polygon(
                 coords.iter().map(|&(a, b)| point(a, b)).collect(),
@@ -600,37 +844,42 @@ impl Board {
         };
         match asset {
             "ETH" => {
-                polygon(&[(0.0, -7.5), (4.5, 0.0), (0.0, 2.5), (-4.5, 0.0)]);
-                polygon(&[(-4.5, 1.8), (0.0, 4.5), (4.5, 1.8), (0.0, 7.5)]);
+                polygon(&[(0.0, -7.2), (4.3, 0.0), (0.0, 2.4), (-4.3, 0.0)]);
+                polygon(&[(-4.3, 1.8), (0.0, 4.4), (4.3, 1.8), (0.0, 7.2)]);
             }
             "BNB" => {
-                for dx in [-5.2, 0.0, 5.2] {
-                    polygon(&[(dx, -1.8), (dx + 1.8, 0.0), (dx, 1.8), (dx - 1.8, 0.0)]);
+                for dx in [-5.0, 0.0, 5.0] {
+                    polygon(&[(dx, -1.7), (dx + 1.7, 0.0), (dx, 1.7), (dx - 1.7, 0.0)]);
                 }
-                line(&[(-3.5, -1.8), (0.0, -5.2), (3.5, -1.8)], 1.7_f32);
-                line(&[(-3.5, 1.8), (0.0, 5.2), (3.5, 1.8)], 1.7_f32);
+                line(&[(-3.4, -1.7), (0.0, -5.0), (3.4, -1.7)], 1.6_f32);
+                line(&[(-3.4, 1.7), (0.0, 5.0), (3.4, 1.7)], 1.6_f32);
+            }
+            "SOL" => {
+                for dy in [-3.8, 0.0, 3.8] {
+                    line(&[(-4.8, dy + 0.8), (4.8, dy - 0.8)], 1.7_f32);
+                }
             }
             "NEAR" => line(
                 &[
-                    (-5.0, 4.5),
-                    (-5.0, -5.0),
-                    (5.0, 5.0),
-                    (5.0, -5.0),
-                    (1.5, -1.5),
+                    (-4.8, 4.3),
+                    (-4.8, -4.8),
+                    (4.8, 4.8),
+                    (4.8, -4.8),
+                    (1.4, -1.4),
                 ],
-                1.7_f32,
+                1.6_f32,
             ),
             "WLD" => {
                 self.painter
-                    .circle_stroke(p, 6.2, Stroke::new(1.3_f32, INK));
-                line(&[(-6.2, 0.0), (6.2, 0.0)], 1.2_f32);
-                line(&[(-2.6, -5.2), (-2.6, 5.2)], 1.1_f32);
-                line(&[(2.6, -5.2), (2.6, 5.2)], 1.1_f32);
+                    .circle_stroke(p, 6.0, Stroke::new(1.3_f32, INK));
+                line(&[(-6.0, 0.0), (6.0, 0.0)], 1.2_f32);
+                line(&[(-2.5, -5.0), (-2.5, 5.0)], 1.1_f32);
+                line(&[(2.5, -5.0), (2.5, 5.0)], 1.1_f32);
             }
             "USDT" => {
-                line(&[(-5.2, -4.5), (5.2, -4.5)], 1.8_f32);
-                line(&[(0.0, -4.5), (0.0, 6.0)], 1.8_f32);
-                line(&[(-6.0, 0.0), (6.0, 0.0)], 1.1_f32);
+                line(&[(-5.0, -4.3), (5.0, -4.3)], 1.7_f32);
+                line(&[(0.0, -4.3), (0.0, 5.8)], 1.7_f32);
+                line(&[(-5.8, 0.0), (5.8, 0.0)], 1.1_f32);
             }
             _ => {
                 let symbol = if asset == "BTC" {
@@ -642,7 +891,7 @@ impl Board {
                     p,
                     egui::Align2::CENTER_CENTER,
                     symbol,
-                    egui::FontId::proportional(if asset == "BTC" { 15.0 } else { 12.0 }),
+                    egui::FontId::proportional(if asset == "BTC" { 14.5 } else { 11.5 }),
                     INK,
                 );
             }
@@ -891,6 +1140,7 @@ struct Diary {
     compact_position: Option<egui::Pos2>,
     glass: Arc<Mutex<glass::Glass>>,
     zoom_before_compact: bool,
+    window_blur_applied: bool,
 }
 
 impl Diary {
@@ -936,37 +1186,37 @@ impl Diary {
         });
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = BG;
-        visuals.window_fill = CARD;
-        visuals.window_corner_radius = egui::CornerRadius::same(12);
+        visuals.window_fill = MODAL_BG;
+        visuals.window_corner_radius = egui::CornerRadius::same(16);
         visuals.window_stroke = Stroke::new(1.0_f32, PANEL_BORDER);
         visuals.extreme_bg_color = WELL;
-        visuals.faint_bg_color = Color32::from_rgb(25, 26, 36);
+        visuals.faint_bg_color = WELL;
         visuals.widgets.noninteractive.bg_fill = CARD;
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
         visuals.widgets.noninteractive.fg_stroke.color = DIM;
-        visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(8);
+        visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(9);
         visuals.widgets.inactive.bg_fill = BUTTON_FILL;
         visuals.widgets.inactive.weak_bg_fill = BUTTON_FILL;
         visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
         visuals.widgets.inactive.fg_stroke.color = BUTTON_TEXT;
-        visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
+        visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(9);
         visuals.widgets.hovered.bg_fill = ELEVATED;
         visuals.widgets.hovered.weak_bg_fill = ELEVATED;
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(92, 98, 128));
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, with_alpha(ACCENT_VIOLET, 165));
         visuals.widgets.hovered.fg_stroke.color = INK;
-        visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
+        visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(9);
         visuals.widgets.active.bg_fill = PRIMARY_FILL;
         visuals.widgets.active.weak_bg_fill = PRIMARY_FILL;
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, PRIMARY_BORDER);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_VIOLET);
         visuals.widgets.active.fg_stroke.color = INK;
-        visuals.widgets.active.corner_radius = egui::CornerRadius::same(8);
+        visuals.widgets.active.corner_radius = egui::CornerRadius::same(9);
         visuals.widgets.open.bg_fill = ELEVATED;
         visuals.widgets.open.weak_bg_fill = ELEVATED;
-        visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, PRIMARY_BORDER);
+        visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT_VIOLET);
         visuals.widgets.open.fg_stroke.color = INK;
-        visuals.widgets.open.corner_radius = egui::CornerRadius::same(8);
+        visuals.widgets.open.corner_radius = egui::CornerRadius::same(9);
         visuals.selection.bg_fill = PRIMARY_FILL;
-        visuals.selection.stroke = Stroke::new(1.0_f32, PRIMARY_BORDER);
+        visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_VIOLET);
         visuals.popup_shadow = egui::Shadow {
             offset: [0, 8],
             blur: 20,
@@ -988,7 +1238,7 @@ impl Diary {
             .filter(|asset| model::valid_asset(asset))
             .map(str::to_owned)
             .or_else(|| assets.first().cloned())
-            .unwrap_or_default();
+            .unwrap_or_else(|| "BTC".into());
         let chart_period = Period::ALL
             .into_iter()
             .find(|period| config["_chart_period"].as_str() == Some(period.id()))
@@ -1047,6 +1297,7 @@ impl Diary {
             compact_position: None,
             glass: Arc::new(Mutex::new(glass::Glass::default())),
             zoom_before_compact: false,
+            window_blur_applied: false,
         }
     }
 
@@ -1350,46 +1601,85 @@ impl Diary {
         } else {
             ""
         };
-        let drag = egui::Rect::from_min_max(
-            window.min,
-            egui::pos2(
-                window.right() - 3.0 * WINDOW_BUTTON_WIDTH,
-                window.top() + TITLE_HEIGHT,
-            ),
+        let bar_rect = egui::Rect::from_min_max(
+            window.min + Vec2::new(10.0, 3.0),
+            egui::pos2(window.right() - 10.0, window.top() + TITLE_HEIGHT - 2.0),
         );
-        // Subtle Bento chrome: three minimalist header dots + live status indicator + crisp hairline.
-        for i in 0..3 {
+        let controls_right = bar_rect.right() - 4.0;
+        let drag = egui::Rect::from_min_max(
+            bar_rect.min,
+            egui::pos2(controls_right - 3.0 * WINDOW_BUTTON_WIDTH, bar_rect.bottom()),
+        );
+        // Floating frosted-glass titlebar capsule with smooth rounded corners.
+        ui.painter().rect_stroke(
+            bar_rect,
+            14.0,
+            Stroke::new(1.0_f32, Color32::from_black_alpha(48)),
+            egui::StrokeKind::Outside,
+        );
+        ui.painter().rect(
+            bar_rect,
+            14.0,
+            CARD,
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().line_segment(
+            [
+                egui::pos2(bar_rect.left() + 16.0, bar_rect.top() + 1.0),
+                egui::pos2(bar_rect.right() - 16.0, bar_rect.top() + 1.0),
+            ],
+            Stroke::new(1.0_f32, SPECULAR),
+        );
+        let dot_colors = [
+            with_alpha(ALERT, 185),
+            with_alpha(ACCENT_AMBER, 185),
+            with_alpha(GAIN, 185),
+        ];
+        for (i, dot_c) in dot_colors.into_iter().enumerate() {
             ui.painter().circle_filled(
-                window.min + Vec2::new(16.0 + i as f32 * 10.0, 17.0),
-                2.5,
-                Color32::from_rgb(56, 60, 78),
+                egui::pos2(bar_rect.left() + 14.0 + i as f32 * 11.0, bar_rect.center().y),
+                3.0,
+                dot_c,
             );
         }
         let live_color = if !self.actual.is_empty() {
             if self.actual == self.preferred {
-                GAIN
+                ACCENT_CYAN
             } else {
-                LOSS
+                ACCENT_AMBER
             }
         } else {
             MUTED
         };
-        ui.painter().circle_filled(
-            window.min + Vec2::new(56.0, 17.0),
-            3.0,
-            live_color,
+        let status_text = format!("{NAME}  ·  {source} 现货行情{fallback}");
+        let status_galley = ui.painter().layout_no_wrap(
+            status_text,
+            egui::FontId::proportional(11.0),
+            BUTTON_TEXT,
         );
-        ui.painter().text(
-            window.min + Vec2::new(66.0, 17.0),
-            egui::Align2::LEFT_CENTER,
-            format!("{NAME}  ·  {source} 现货行情{fallback}"),
-            egui::FontId::proportional(11.5),
-            DIM,
+        let pill_rect = egui::Rect::from_min_size(
+            egui::pos2(bar_rect.left() + 50.0, bar_rect.center().y - 10.0),
+            Vec2::new(status_galley.size().x + 28.0, 20.0),
         );
-        ui.painter().hline(
-            window.x_range(),
-            window.top() + TITLE_HEIGHT - 1.0,
-            Stroke::new(1.0_f32, Color32::from_rgb(31, 33, 45)),
+        ui.painter().rect(
+            pill_rect,
+            99.0,
+            WELL,
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+        let dot_pos = egui::pos2(pill_rect.left() + 11.0, pill_rect.center().y);
+        ui.painter()
+            .circle_filled(dot_pos, 5.2, with_alpha(live_color, 38));
+        ui.painter().circle_filled(dot_pos, 2.7, live_color);
+        ui.painter().galley(
+            egui::pos2(
+                pill_rect.left() + 20.0,
+                pill_rect.center().y - status_galley.size().y * 0.5,
+            ),
+            status_galley,
+            BUTTON_TEXT,
         );
         let response = ui.interact(
             drag,
@@ -1408,10 +1698,10 @@ impl Diary {
         {
             let rect = egui::Rect::from_min_size(
                 egui::pos2(
-                    window.right() - 3.0 * WINDOW_BUTTON_WIDTH + WINDOW_BUTTON_WIDTH * index as f32,
-                    window.top(),
+                    controls_right - 3.0 * WINDOW_BUTTON_WIDTH + WINDOW_BUTTON_WIDTH * index as f32,
+                    bar_rect.top(),
                 ),
-                Vec2::new(WINDOW_BUTTON_WIDTH, TITLE_HEIGHT),
+                Vec2::new(WINDOW_BUTTON_WIDTH, bar_rect.height()),
             );
             let control = ui.interact(
                 rect,
@@ -1420,8 +1710,8 @@ impl Diary {
             );
             if control.hovered() {
                 ui.painter().rect_filled(
-                    rect.shrink2(Vec2::new(4.0, 5.0)),
-                    7.0,
+                    rect.shrink2(Vec2::new(4.0, 3.0)),
+                    8.0,
                     ELEVATED,
                 );
             }
@@ -1429,7 +1719,7 @@ impl Diary {
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 glyph,
-                egui::FontId::proportional(15.0),
+                egui::FontId::proportional(14.5),
                 if control.hovered() { INK } else { DIM },
             );
             if control.clicked() {
@@ -1441,8 +1731,8 @@ impl Diary {
             }
         }
         let close = egui::Rect::from_min_max(
-            egui::pos2(window.right() - WINDOW_BUTTON_WIDTH, window.top()),
-            egui::pos2(window.right(), window.top() + TITLE_HEIGHT),
+            egui::pos2(controls_right - WINDOW_BUTTON_WIDTH, bar_rect.top()),
+            egui::pos2(controls_right, bar_rect.bottom()),
         );
         if close_control(ui, close) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1759,11 +2049,28 @@ impl Diary {
     }
 
     fn overview(&mut self, ui: &mut egui::Ui, canvas: &Board) {
-        for x in [132.0, 370.0, 608.0] {
-            canvas.panel(x, 129.0, 232.0, 72.0);
+        // Card 1: Net Worth hero card (274 x 108) with two-tone heading & segmented allocation bar.
+        canvas.panel_styled(132.0, 129.0, 274.0, 108.0, BORDER_SUBTLE, Some(ACCENT_VIOLET));
+        canvas.text(146.0, 139.0, "总资产", 13.0, ACCENT_LAVENDER);
+        canvas.text(191.0, 141.0, "· 四账户估值", 10.5, MUTED);
+
+        let label = if self.unlocked { "隐藏" } else { "查看" };
+        if ui
+            .put(
+                canvas.rect(342.0, 138.0, 52.0, 21.0),
+                pill_action(label, self.unlocked),
+            )
+            .clicked()
+        {
+            if self.unlocked {
+                self.unlocked = false;
+            } else {
+                self.password = Some(String::new());
+                self.password_needs_focus = true;
+                self.bad_password = false;
+            }
         }
-        canvas.dot(148.0, 144.0, 2.6, if self.unlocked { GAIN } else { MUTED });
-        canvas.text(156.0, 138.0, "人民币估值 · 四账户合计", 11.0, DIM);
+
         if self.unlocked {
             let max_age = Duration::from_secs(60);
             let mut prices: HashMap<_, _> = self
@@ -1784,11 +2091,45 @@ impl Diary {
                 Some(value) => format!("≈ ¥ {:.2} 万", value / 10_000.0),
                 None => "≈ ¥ — 万".into(),
             };
-            canvas.text(146.0, 155.0, amount, 20.0, INK);
-            canvas.text(
-                146.0,
-                182.0,
-                if missing > 0 && count == 0 {
+            canvas.text(146.0, 161.0, amount, 22.0, INK);
+
+            let breakdown = self.cache.portfolio_breakdown(&prices, self.rate);
+            let sum: f64 = breakdown.iter().map(|(_, v)| *v).sum();
+            if sum > 0.0 && !breakdown.is_empty() {
+                let mut segs: Vec<(f32, Color32)> = Vec::new();
+                let mut other = 0.0_f64;
+                for (i, (asset, val)) in breakdown.iter().enumerate() {
+                    if i < 4 {
+                        segs.push(((*val / sum) as f32, coin_accent(asset)));
+                    } else {
+                        other += *val;
+                    }
+                }
+                if other > 0.0 {
+                    segs.push(((other / sum) as f32, MUTED));
+                }
+                canvas.allocation_bar(146.0, 195.0, 246.0, 6.5, &segs);
+
+                let mut lx = 146.0;
+                for (asset, val) in breakdown.iter().take(3) {
+                    let pct = (val / sum) * 100.0;
+                    let c = coin_accent(asset);
+                    canvas.dot(lx + 3.0, 216.0, 2.2, c);
+                    let tag = format!("{asset} {pct:.0}%");
+                    let w = canvas
+                        .painter
+                        .layout_no_wrap(tag.clone(), egui::FontId::proportional(10.0), DIM)
+                        .size()
+                        .x;
+                    canvas.text(lx + 9.0, 209.5, tag, 10.0, DIM);
+                    lx += w + 18.0;
+                    if lx > 372.0 {
+                        break;
+                    }
+                }
+            } else {
+                canvas.allocation_bar(146.0, 195.0, 246.0, 6.5, &[]);
+                let note = if missing > 0 && count == 0 {
                     if self.rate.is_none() && !prices.contains_key("USDT") {
                         "等待人民币折算汇率".into()
                     } else {
@@ -1800,14 +2141,28 @@ impl Diary {
                     "在设置中填写持币数量".into()
                 } else {
                     format!("已计入 {count} 个币种")
-                },
-                10.5,
-                MUTED,
-            );
+                };
+                canvas.text(146.0, 209.0, note, 10.0, MUTED);
+            }
         } else {
-            canvas.text(146.0, 156.0, "• • • •", 19.0, INK);
-            canvas.text(146.0, 182.0, "输入密码后查看估值", 10.5, MUTED);
+            canvas.text(146.0, 162.0, "• • • • •", 21.0, INK);
+            canvas.allocation_bar(
+                146.0,
+                195.0,
+                246.0,
+                6.5,
+                &[
+                    (0.46, with_alpha(ACCENT_VIOLET, 90)),
+                    (0.28, with_alpha(ACCENT_ROSE, 90)),
+                    (0.16, with_alpha(ACCENT_CYAN, 90)),
+                    (0.10, with_alpha(GAIN, 90)),
+                ],
+            );
+            canvas.text(146.0, 209.0, "输入密码后查看资产分布与估值", 10.0, MUTED);
         }
+
+        // Card 2: USDT / CNY rate pulse card (204 x 108) with recessed grid well & equalizer bars.
+        canvas.panel_styled(412.0, 129.0, 204.0, 108.0, BORDER_SUBTLE, Some(ACCENT_CYAN));
         let usdt = self
             .quotes
             .get("USDT")
@@ -1816,70 +2171,157 @@ impl Diary {
             .find(|quote| quote.received.elapsed() <= Duration::from_secs(60))
             .map(|quote| quote.price)
             .or(self.rate);
-        canvas.dot(386.0, 144.0, 2.6, if usdt.is_some() { LOSS } else { MUTED });
-        canvas.text(394.0, 138.0, "USDT / CNY", 11.0, DIM);
-        canvas.text(384.0, 155.0, price_text("USDT", usdt), 20.0, INK);
-        canvas.text(384.0, 182.0, "人民币参考折算", 10.5, MUTED);
-
-        let (fear, date, fear_dot) = if let Some((score, caption, stamp)) = &self.fear {
-            let (label, dot_color) = match caption.as_str() {
-                "Extreme Fear" => ("极度恐慌", ALERT),
-                "Fear" => ("恐慌", LOSS),
-                "Neutral" => ("中性", DIM),
-                "Greed" => ("贪婪", GAIN),
-                "Extreme Greed" => ("极度贪婪", GAIN),
-                _ => ("未知", MUTED),
-            };
-            (
-                format!("{score}/100  {label}"),
-                format!("Alternative.me · {}", beijing(*stamp * 1000, "%m-%d")),
-                dot_color,
-            )
+        canvas.text(426.0, 139.0, "USDT / CNY", 12.0, INK);
+        let rate_dot = if usdt.is_some() { ACCENT_CYAN } else { MUTED };
+        canvas.dot(572.0, 145.5, 2.3, rate_dot);
+        canvas.text(
+            580.0,
+            139.5,
+            if usdt.is_some() { "实时" } else { "待定" },
+            10.0,
+            if usdt.is_some() { ACCENT_CYAN } else { MUTED },
+        );
+        canvas.recessed_grid(424.0, 158.0, 180.0, 67.0, 10.0);
+        canvas.text(434.0, 168.0, price_text("USDT", usdt), 21.0, INK);
+        let active_ratio = (self.quotes.len().min(6) as f32 / 6.0).max(0.25);
+        let eq_levels = [
+            0.35 * active_ratio,
+            0.62 * active_ratio,
+            0.48 * active_ratio,
+            0.88 * active_ratio,
+            0.70 * active_ratio,
+            0.95 * active_ratio,
+            0.55 * active_ratio,
+        ];
+        canvas.equalizer(548.0, 171.0, 46.0, 22.0, &eq_levels, (ACCENT_VIOLET, ACCENT_CYAN));
+        let rate_sub = if self.actual.is_empty() {
+            "人民币参考折算".into()
         } else {
-            ("读取中…".into(), "Alternative.me · 每日".into(), MUTED)
+            format!("人民币参考 · {}", self.actual)
         };
-        canvas.dot(624.0, 144.0, 2.6, fear_dot);
-        canvas.text(632.0, 138.0, "恐慌贪婪指数", 11.0, DIM);
-        canvas.text(622.0, 155.0, fear, 20.0, INK);
-        canvas.text(622.0, 182.0, date, 10.5, MUTED);
-        let label = if self.unlocked { "隐藏" } else { "查看" };
-        if ui
-            .put(
-                canvas.rect(298.0, 155.0, 54.0, 22.0),
-                pill_action(label, self.unlocked),
-            )
-            .clicked()
-        {
-            if self.unlocked {
-                self.unlocked = false;
+        canvas.text(434.0, 202.0, rate_sub, 10.0, MUTED);
+
+        // Card 3: Fear & Greed Index card (218 x 108) modeled on reference radial gradient dial.
+        canvas.panel_styled(622.0, 129.0, 218.0, 108.0, BORDER_SUBTLE, Some(ACCENT_ROSE));
+        canvas.text(636.0, 139.0, "恐慌贪婪指数", 12.0, INK);
+        let (score_opt, caption_text, date_tag, caption_color) =
+            if let Some((score, caption, stamp)) = &self.fear {
+                let (label, color) = match caption.as_str() {
+                    "Extreme Fear" => ("极度恐慌", ALERT),
+                    "Fear" => ("恐慌", ACCENT_CYAN),
+                    "Neutral" => ("中性", ACCENT_LAVENDER),
+                    "Greed" => ("贪婪", GAIN),
+                    "Extreme Greed" => ("极度贪婪", GAIN),
+                    _ => ("未知", MUTED),
+                };
+                (
+                    Some(*score),
+                    label,
+                    beijing(*stamp * 1000, "%m-%d"),
+                    color,
+                )
             } else {
-                self.password = Some(String::new());
-                self.password_needs_focus = true;
-                self.bad_password = false;
-            }
-        }
+                (None, "读取中…", "每日".into(), MUTED)
+            };
+        canvas.painter.text(
+            canvas.pos(826.0, 140.0),
+            egui::Align2::RIGHT_TOP,
+            date_tag,
+            egui::FontId::proportional(10.0),
+            MUTED,
+        );
+        canvas.recessed_grid(634.0, 158.0, 194.0, 67.0, 10.0);
+        canvas.fear_gauge(731.0, 213.0, 44.0, score_opt);
+        let score_str = score_opt
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "—".into());
+        canvas.painter.text(
+            canvas.pos(731.0, 198.0),
+            egui::Align2::CENTER_CENTER,
+            score_str,
+            egui::FontId::proportional(20.0),
+            INK,
+        );
+        canvas.painter.text(
+            canvas.pos(731.0, 215.5),
+            egui::Align2::CENTER_CENTER,
+            caption_text,
+            egui::FontId::proportional(10.0),
+            caption_color,
+        );
     }
 
-    fn card(&self, canvas: &Board, asset: &str, x: f32, y: f32) {
-        canvas.panel(x, y, 232.0, 130.0);
+    fn card(&self, canvas: &Board, asset: &str, x: f32, y: f32, hovered: bool) {
+        let accent = coin_accent(asset);
+        let border = if hovered {
+            with_alpha(accent, 175)
+        } else {
+            BORDER_SUBTLE
+        };
+        canvas.panel_styled(x, y, 232.0, HOLDING_CARD_HEIGHT, border, Some(accent));
         canvas.coin(asset, x + 26.0, y + 24.0);
         canvas
             .painter
-            .with_clip_rect(canvas.rect(x + 45.0, y + 12.0, 126.0, 22.0))
+            .with_clip_rect(canvas.rect(x + 45.0, y + 11.0, 126.0, 24.0))
             .text(
-                canvas.pos(x + 45.0, y + 15.0),
+                canvas.pos(x + 45.0, y + 13.0),
                 egui::Align2::LEFT_TOP,
-                format!(
-                    "{asset} / {}{}",
-                    currency(asset),
-                    if asset == "USDT" { " 参考" } else { "" }
-                ),
-                egui::FontId::proportional(12.5),
+                asset,
+                egui::FontId::proportional(13.0),
                 INK,
             );
+        canvas.text(
+            x + 45.0,
+            y + 27.5,
+            format!(
+                "{}{}",
+                currency(asset),
+                if asset == "USDT" { " 参考" } else { " 现货" }
+            ),
+            9.5,
+            MUTED,
+        );
         let position = self.record(asset);
-        let price = self.quotes.get(asset).map(|q| q.price);
-        canvas.text(x + 14.0, y + 42.0, price_text(asset, price), 21.5, INK);
+        let quote = self.quotes.get(asset);
+        let price = quote.map(|q| q.price);
+        canvas.text(x + 14.0, y + 43.0, price_text(asset, price), 20.5, INK);
+
+        // 24h change capsule badge (e.g. "+2.45% ↗" / "-1.80% ↘") matching reference cards.
+        if let Some(q) = quote.filter(|q| asset != "USDT" && q.change.is_finite()) {
+            let (arrow, ch_c) = if q.change >= 0.0 {
+                ("↗", GAIN)
+            } else {
+                ("↘", ALERT)
+            };
+            let badge = format!("{:+.2}% {arrow}", q.change);
+            let g = canvas
+                .painter
+                .layout_no_wrap(badge.clone(), egui::FontId::proportional(9.8), ch_c);
+            let pad = Vec2::new(6.0, 2.2);
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(canvas.pos(x + 220.0, y + 47.0).x - g.size().x - pad.x * 2.0, canvas.pos(x, y + 46.5).y),
+                g.size() + pad * 2.0,
+            );
+            canvas.painter.rect(
+                rect,
+                99.0,
+                with_alpha(ch_c, 22),
+                Stroke::new(1.0_f32, with_alpha(ch_c, 85)),
+                egui::StrokeKind::Inside,
+            );
+            canvas.painter.galley(rect.min + pad, g, ch_c);
+        }
+
+        // Recessed inner stats well with left semantic accent bar.
+        canvas.recessed(x + 12.0, y + 71.0, 208.0, 60.0, 10.0);
+        let pnl_opt = position.pnl(price);
+        let bar_c = pnl_opt.map(|(v, _)| money_color(v)).unwrap_or(BORDER_SUBTLE);
+        let strip_rect = egui::Rect::from_min_size(
+            canvas.pos(x + 16.0, y + 78.0),
+            Vec2::new(2.5, 46.0),
+        );
+        canvas.painter.rect_filled(strip_rect, 2.0, bar_c);
+
         let average = position
             .average
             .map(|v| format!("均价 {v:.4}"))
@@ -1892,9 +2334,8 @@ impl Diary {
         } else {
             average
         };
-        canvas.detail(x + 14.0, y + 71.0, info, DIM);
-        let (profit, color) = position
-            .pnl(price)
+        canvas.detail_max(x + 24.0, y + 76.0, info, DIM, 190.0);
+        let (profit, color) = pnl_opt
             .map(|(value, ratio)| {
                 (
                     format!(
@@ -1906,7 +2347,7 @@ impl Diary {
                 )
             })
             .unwrap_or_else(|| ("浮盈亏 —".into(), MUTED));
-        canvas.detail(x + 14.0, y + 88.0, profit, color);
+        canvas.detail_max(x + 24.0, y + 93.5, profit, color, 190.0);
         let watch = position.watch;
         let reached = watch
             .zip(price)
@@ -1927,10 +2368,10 @@ impl Diary {
             })
             .unwrap_or_else(|| "观察价 —".into());
         if reached {
-            canvas.dot(x + 18.0, y + 111.0, 2.5, ALERT);
-            canvas.detail(x + 26.0, y + 105.0, label, ALERT);
+            canvas.dot(x + 28.0, y + 117.5, 2.3, ALERT);
+            canvas.detail_max(x + 36.0, y + 111.5, label, ALERT, 178.0);
         } else {
-            canvas.detail(x + 14.0, y + 105.0, label, MUTED);
+            canvas.detail_max(x + 24.0, y + 111.5, label, MUTED, 190.0);
         }
     }
 
@@ -1983,18 +2424,42 @@ impl Diary {
         };
         let latest_stamp = snapshots.iter().flatten().map(|s| s.updated_stamp).max();
         let live_price = self.quotes.get(&self.chart_asset).map(|q| q.price);
-        canvas.panel(132.0, 50.0, 708.0, 264.0);
-        canvas.text(148.0, 58.0, "威科夫走势", 15.5, INK);
+        let chart_accent = if self.chart_asset.is_empty() {
+            ACCENT_VIOLET
+        } else {
+            coin_accent(&self.chart_asset)
+        };
+        canvas.panel_styled(132.0, 50.0, 708.0, 274.0, BORDER_SUBTLE, Some(ACCENT_VIOLET));
+        canvas.text(148.0, 59.0, "威科夫", 16.0, ACCENT_LAVENDER);
+        canvas.text(197.0, 59.0, "走势", 16.0, INK);
         if !instrument.is_empty() {
-            canvas.pill(238.0, 57.0, &instrument, BUTTON_TEXT, BORDER_SUBTLE);
+            canvas.pill_tinted(
+                240.0,
+                58.5,
+                &instrument,
+                INK,
+                with_alpha(chart_accent, 26),
+                with_alpha(chart_accent, 130),
+            );
         }
         if let Some(stamp) = latest_stamp {
-            canvas.dot(342.0, 67.0, 2.5, GAIN);
-            canvas.text(
-                350.0,
-                60.0,
-                format!("盘面实时 · {}", beijing(stamp, "%H:%M:%S")),
-                10.5,
+            let live_text = format!("盘面实时 · {}", beijing(stamp, "%H:%M:%S"));
+            let g = canvas
+                .painter
+                .layout_no_wrap(live_text.clone(), egui::FontId::proportional(10.0), DIM);
+            let pill_pos = canvas.pos(340.0, 58.5);
+            let pill_rect = egui::Rect::from_min_size(pill_pos, Vec2::new(g.size().x + 24.0, 19.0));
+            canvas.painter.rect(
+                pill_rect,
+                99.0,
+                WELL,
+                Stroke::new(1.0_f32, BORDER_SUBTLE),
+                egui::StrokeKind::Inside,
+            );
+            canvas.dot(350.0, 68.0, 2.3, ACCENT_CYAN);
+            canvas.painter.galley(
+                egui::pos2(pill_rect.left() + 18.0, pill_rect.center().y - g.size().y * 0.5),
+                g,
                 DIM,
             );
         }
@@ -2015,21 +2480,22 @@ impl Diary {
             [_, Some(wyckoff::Bias::Down), Some(wyckoff::Bias::Down)] => ("大中周期偏空 · 防守为主", LOSS),
             [Some(wyckoff::Bias::Up), _, Some(wyckoff::Bias::Down)] => ("大空小多 · 反弹防诱多", ALERT),
             [Some(wyckoff::Bias::Down), _, Some(wyckoff::Bias::Up)] => ("大多小空 · 回调看承接", LOSS),
-            [Some(_), Some(_), Some(_)] => ("多周期分歧 · 观察结构", DIM),
+            [Some(_), Some(_), Some(_)] => ("多周期分歧 · 观察结构", ACCENT_LAVENDER),
             _ => ("", MUTED),
         };
         if !mtf_text.is_empty() {
-            canvas.pill(
-                526.0,
-                57.0,
+            canvas.pill_tinted(
+                524.0,
+                58.5,
                 mtf_text,
                 mtf_color,
-                Color32::from_rgba_unmultiplied(mtf_color.r(), mtf_color.g(), mtf_color.b(), 110),
+                with_alpha(mtf_color, 26),
+                with_alpha(mtf_color, 120),
             );
         }
         if ui
             .put(
-                canvas.rect(726.0, 56.0, 98.0, 26.0),
+                canvas.rect(726.0, 56.0, 98.0, 25.0),
                 primary_action("趋势总览"),
             )
             .clicked()
@@ -2037,10 +2503,9 @@ impl Diary {
             self.analysis.method = analysis::Method::Synthesis;
             self.analysis.open = true;
         }
-        canvas.text(148.0, 86.0, "时间周期", 11.0, MUTED);
-        canvas.text(320.0, 86.0, "实时方向判断", 11.0, MUTED);
+        canvas.text(152.0, 88.0, "时间周期", 10.5, MUTED);
+        canvas.text(320.0, 88.0, "实时方向判断", 10.5, MUTED);
 
-        let rule = |y| canvas.line(&[(148.0, y), (824.0, y)], Color32::from_rgb(40, 42, 56), 1.0);
         for (i, (title, period)) in [
             ("未来 24 小时", "1小时K"),
             ("未来 3–7 天", "4小时K"),
@@ -2049,10 +2514,10 @@ impl Diary {
         .into_iter()
         .enumerate()
         {
-            let y = 112.0 + i as f32 * 27.0;
-            rule(y - 5.0);
-            canvas.text(148.0, y, title, 12.5, BUTTON_TEXT);
-            let (text, color, dot_color) = if let Some(item) = snapshots[i] {
+            let y = 109.0 + i as f32 * 28.0;
+            canvas.recessed(146.0, y - 3.5, 680.0, 24.0, 8.0);
+            canvas.text(155.0, y + 1.0, title, 12.0, BUTTON_TEXT);
+            let (text, color, dot_color, conf_ratio) = if let Some(item) = snapshots[i] {
                 let reading = &item.reading;
                 let color = match reading.bias {
                     wyckoff::Bias::Up => GAIN,
@@ -2098,15 +2563,20 @@ impl Diary {
                         }
                         _ => format!("{period} · {}", item.source),
                     };
-                    canvas.pill(
+                    canvas.pill_tinted(
                         674.0,
-                        y - 2.0,
+                        y - 1.0,
                         &badge,
                         if reading.live { BUTTON_TEXT } else { DIM },
                         if reading.live {
-                            PRIMARY_BORDER
+                            with_alpha(ACCENT_VIOLET, 30)
                         } else {
-                            Color32::from_rgb(42, 45, 60)
+                            SUBCARD
+                        },
+                        if reading.live {
+                            with_alpha(ACCENT_VIOLET, 130)
+                        } else {
+                            BORDER_SUBTLE
                         },
                     );
                 }
@@ -2118,18 +2588,28 @@ impl Diary {
                     } else {
                         MUTED
                     },
+                    (reading.confidence as f32 / 100.0).clamp(0.2, 1.0),
                 )
             } else {
-                (waiting.into(), MUTED, MUTED)
+                (waiting.into(), MUTED, MUTED, 0.2)
             };
-            canvas.dot(324.0, y + 7.5, 2.5, dot_color);
-            canvas.painter
-                .with_clip_rect(canvas.rect(332.0, y - 2.0, 336.0, 22.0))
+            let eq = [
+                0.35 * conf_ratio,
+                0.65 * conf_ratio,
+                0.95 * conf_ratio,
+                0.55 * conf_ratio,
+                0.78 * conf_ratio,
+            ];
+            canvas.equalizer(264.0, y + 2.0, 28.0, 12.0, &eq, (ACCENT_VIOLET, dot_color));
+            canvas.dot(324.0, y + 8.5, 2.4, dot_color);
+            canvas
+                .painter
+                .with_clip_rect(canvas.rect(332.0, y - 1.5, 336.0, 21.0))
                 .text(
-                    canvas.pos(334.0, y),
+                    canvas.pos(334.0, y + 1.0),
                     egui::Align2::LEFT_TOP,
                     text,
-                    egui::FontId::proportional(12.5),
+                    egui::FontId::proportional(12.0),
                     color,
                 );
         }
@@ -2192,21 +2672,21 @@ impl Diary {
                 ("中期上涨目标", "中期强势延伸目标", primary, ext)
             }
         };
+        canvas.recessed(146.0, 193.0, 680.0, 48.0, 9.0);
         for (y, label, value) in [
-            (193.0, primary_label, primary_text),
-            (219.0, ext_label, ext_text),
+            (198.5, primary_label, primary_text),
+            (221.5, ext_label, ext_text),
         ] {
-            rule(y - 5.0);
-            canvas.text(148.0, y, label, 12.5, DIM);
+            canvas.text(156.0, y, label, 11.5, DIM);
             canvas.text(
                 320.0,
                 y,
                 value,
-                12.5,
+                11.5,
                 if targets.is_some() { INK } else { MUTED },
             );
         }
-        rule(241.0);
+        canvas.line(&[(156.0, 217.5), (816.0, 217.5)], GRID_LINE, 0.8);
         let levels = [
             (
                 "底部防守",
@@ -2216,17 +2696,17 @@ impl Diary {
             (
                 "短线转强",
                 snapshots[0].and_then(|s| s.reading.range.map(|(_, high)| high)),
-                LOSS,
+                ACCENT_CYAN,
             ),
             (
                 "结构突破",
                 snapshots[2].and_then(|s| s.reading.range.map(|(_, high)| high)),
-                PRIMARY_BORDER,
+                ACCENT_ROSE,
             ),
         ];
         for (i, (label, level, accent)) in levels.into_iter().enumerate() {
-            let bx = 148.0 + i as f32 * 228.0;
-            canvas.recessed(bx, 248.0, 216.0, 40.0, 9.0);
+            let bx = 146.0 + i as f32 * 230.0;
+            canvas.recessed(bx, 249.0, 220.0, 48.0, 10.0);
             let delta = level.zip(live_price).filter(|(lv, _)| *lv > 0.0).map(|(lv, p)| {
                 (p / lv - 1.0) * 100.0
             });
@@ -2242,31 +2722,45 @@ impl Diary {
             } else {
                 MUTED
             };
-            canvas.dot(bx + 12.0, 260.0, 2.2, dot_c);
-            canvas.text(bx + 20.0, 253.0, label, 10.5, DIM);
+            canvas.dot(bx + 12.0, 261.0, 2.2, dot_c);
+            canvas.text(bx + 21.0, 254.0, label, 10.5, DIM);
             if let Some(d) = delta {
+                let arrow = if d >= 0.0 { "↗" } else { "↘" };
                 let tag = if i == 0 && d <= 0.0 {
-                    format!("已失守 {d:+.2}%")
+                    format!("已失守 {d:+.2}% {arrow}")
                 } else if i != 0 && d >= 0.0 {
-                    format!("已突破 {d:+.2}%")
+                    format!("已突破 {d:+.2}% {arrow}")
                 } else {
-                    format!("距现价 {d:+.2}%")
+                    format!("{d:+.2}% {arrow}")
                 };
                 canvas.painter.text(
-                    canvas.pos(bx + 206.0, 253.0),
+                    canvas.pos(bx + 210.0, 254.0),
                     egui::Align2::RIGHT_TOP,
                     tag,
                     egui::FontId::proportional(10.0),
-                    if triggered { dot_c } else { MUTED },
+                    if triggered { dot_c } else { DIM },
                 );
             }
             canvas.text(
                 bx + 12.0,
-                268.0,
+                270.0,
                 level.map_or_else(|| "—".into(), chart::price),
-                13.5,
+                14.5,
                 if level.is_some() { INK } else { MUTED },
             );
+            // Subtle bottom accent hairline reflecting proximity to structural level.
+            let bar_frac = delta
+                .map(|d| (1.0 - (d.abs() as f32 / 15.0)).clamp(0.18, 1.0))
+                .unwrap_or(0.15);
+            let track = canvas.rect(bx + 12.0, 291.0, 196.0, 2.5);
+            canvas
+                .painter
+                .rect_filled(track, 2.0, Color32::from_rgb(35, 32, 52));
+            let fill_rect = egui::Rect::from_min_size(
+                track.min,
+                Vec2::new(track.width() * bar_frac, track.height()),
+            );
+            canvas.painter.rect_filled(fill_rect, 2.0, with_alpha(dot_c, 185));
         }
         let structure_note: String = snapshots[2].map_or_else(
             || "等待日线数据".into(),
@@ -2285,7 +2779,7 @@ impl Diary {
             .unwrap_or_default();
         canvas.text(
             148.0,
-            294.0,
+            303.0,
             format!("{structure_note}{invalidation_note}"),
             10.0,
             MUTED,
@@ -2309,10 +2803,11 @@ impl Diary {
             content_scale_x,
         };
         let sidebar_height = (window.bottom() - origin.y - 20.0).max(205.0);
-        canvas.panel(10.0, 10.0, 110.0, sidebar_height);
-        canvas.text(22.0, 24.0, "虚拟日记", 16.0, INK);
-        canvas.text(22.0, 44.0, "SPOT LEDGER", 9.0, MUTED);
-        canvas.line(&[(20.0, 60.0), (110.0, 60.0)], Color32::from_rgb(40, 42, 56), 1.0);
+        canvas.panel_styled(10.0, 10.0, 110.0, sidebar_height, BORDER_SUBTLE, Some(ACCENT_VIOLET));
+        canvas.text(22.0, 24.0, "虚拟", 16.5, ACCENT_LAVENDER);
+        canvas.text(56.0, 24.0, "日记", 16.5, INK);
+        canvas.text(22.0, 45.0, "SPOT LEDGER", 8.5, MUTED);
+        canvas.line(&[(20.0, 61.0), (110.0, 61.0)], GRID_LINE, 1.0);
         for (index, (tab, label)) in [
             (DashboardTab::Holdings, "持仓"),
             (DashboardTab::Chart, "K 线行情"),
@@ -2322,7 +2817,7 @@ impl Diary {
         .enumerate()
         {
             let active = self.dashboard_tab == tab;
-            let y = 70.0 + index as f32 * (ROW_HEIGHT + 8.0);
+            let y = 71.0 + index as f32 * (ROW_HEIGHT + 8.0);
             if ui
                 .put(canvas.rect(18.0, y, 94.0, ROW_HEIGHT), seg_button(label, active))
                 .clicked()
@@ -2330,12 +2825,19 @@ impl Diary {
                 self.dashboard_tab = tab;
             }
             if active {
-                canvas.dot(26.0, y + ROW_HEIGHT / 2.0, 2.2, PRIMARY_BORDER);
+                let bar = egui::Rect::from_min_size(
+                    canvas.pos(19.5, y + 7.5),
+                    Vec2::new(2.8, ROW_HEIGHT - 15.0),
+                );
+                canvas.painter.rect_filled(bar, 2.0, ACCENT_LAVENDER);
             }
         }
         canvas.line(
-            &[(20.0, sidebar_height - ROW_HEIGHT - 12.0), (110.0, sidebar_height - ROW_HEIGHT - 12.0)],
-            Color32::from_rgb(40, 42, 56),
+            &[
+                (20.0, sidebar_height - ROW_HEIGHT - 12.0),
+                (110.0, sidebar_height - ROW_HEIGHT - 12.0),
+            ],
+            GRID_LINE,
             1.0,
         );
         if ui
@@ -2355,8 +2857,8 @@ impl Diary {
             base_content,
             (window.bottom() - origin.y - DASHBOARD_BODY_TOP - 6.0).max(0.0),
         );
-        let sections_y = 197.0;
-        let chart_start = sections_y + 268.0 - DASHBOARD_BODY_TOP;
+        let sections_y = 207.0;
+        let chart_start = sections_y + 312.0 - DASHBOARD_BODY_TOP;
         let chart_height = (area.height() - chart_start - 10.0).max(291.0);
         let (holding_page, pages) = self.page_assets();
         ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
@@ -2418,16 +2920,21 @@ impl Diary {
         pages: usize,
     ) {
         self.overview(ui, canvas);
-        canvas.dot(140.0, 213.0, 2.3, if self.actual.is_empty() { MUTED } else { GAIN });
-        canvas.detail(148.0, 206.0, self.status.clone(), MUTED);
-        // Segmented Obsidian Bento tab track.
-        canvas.recessed(132.0, 224.0, 708.0, 38.0, 11.0);
+        canvas.dot(
+            140.0,
+            252.0,
+            2.3,
+            if self.actual.is_empty() { MUTED } else { ACCENT_CYAN },
+        );
+        canvas.detail(149.0, 245.5, self.status.clone(), MUTED);
+        // Segmented Plum-Obsidian Bento tab track.
+        canvas.recessed(132.0, 264.0, 708.0, 38.0, 12.0);
         for (index, tab) in DashboardTab::ALL.into_iter().enumerate() {
             let x = 136.0 + index as f32 * 234.0;
             let selected = self.dashboard_tab == tab;
             if ui
                 .put(
-                    canvas.rect(x, 228.0, 232.0, 30.0),
+                    canvas.rect(x, 268.0, 232.0, 30.0),
                     seg_button(tab.label(), selected),
                 )
                 .clicked()
@@ -2438,30 +2945,34 @@ impl Diary {
         match self.dashboard_tab {
             DashboardTab::Holdings => self.holdings(ui, canvas, assets, pages),
             DashboardTab::Rebuy => {
-                canvas.panel(132.0, 268.0, 708.0, 101.0);
+                canvas.panel_styled(132.0, 312.0, 708.0, 114.0, BORDER_SUBTLE, Some(ACCENT_VIOLET));
                 self.rebuy_summary(ui, canvas);
             }
             DashboardTab::Chart => {
-                self.chart_panel(ui, canvas.rect(132.0, 268.0, 708.0, chart_height))
+                self.chart_panel(ui, canvas.rect(132.0, 312.0, 708.0, chart_height))
             }
         }
     }
 
     fn holdings(&mut self, ui: &mut egui::Ui, canvas: &Board, assets: &[String], pages: usize) {
         if assets.is_empty() {
-            canvas.text(145.0, 281.0, "当前账户暂无持仓", 20.0, INK);
+            canvas.panel_styled(132.0, HOLDING_TOP, 708.0, 94.0, BORDER_SUBTLE, Some(ACCENT_VIOLET));
+            canvas.text(152.0, HOLDING_TOP + 20.0, "当前账户暂无持仓", 18.0, INK);
             canvas.text(
-                145.0,
-                312.0,
+                152.0,
+                HOLDING_TOP + 48.0,
                 "打开设置添加币种，或切换到其他账户。",
-                13.0,
+                12.5,
                 DIM,
             );
         }
+        let pointer = ui.input(|i| i.pointer.hover_pos());
         for (index, asset) in assets.iter().enumerate() {
             let x = 132.0 + (index % 3) as f32 * 238.0;
             let y = HOLDING_TOP + (index / 3) as f32 * (HOLDING_CARD_HEIGHT + SECTION_GAP);
-            self.card(canvas, asset, x, y);
+            let card_rect = canvas.rect(x, y, 232.0, HOLDING_CARD_HEIGHT);
+            let hovered = pointer.is_some_and(|p| card_rect.contains(p));
+            self.card(canvas, asset, x, y, hovered);
             if ui
                 .interact(
                     canvas.rect(x, y + 39.0, 232.0, HOLDING_CARD_HEIGHT - 39.0),
@@ -2478,7 +2989,7 @@ impl Diary {
             let expanded = self.holding_asset.as_ref() == Some(asset);
             if ui
                 .put(
-                    canvas.rect(x + 176.0, y + 12.0, 46.0, 22.0),
+                    canvas.rect(x + 176.0, y + 12.0, 46.0, 21.0),
                     pill_action(if expanded { "收起" } else { "持仓" }, expanded),
                 )
                 .on_hover_text(if expanded {
@@ -2535,7 +3046,7 @@ impl Diary {
         Frame::new()
             .fill(CARD)
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(14)
+            .corner_radius(20)
             .inner_margin(16)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -2585,6 +3096,8 @@ impl Diary {
     }
 
     fn rebuy_summary(&mut self, ui: &mut egui::Ui, canvas: &Board) {
+        canvas.text(148.0, 323.0, "卖出回买", 14.0, ACCENT_LAVENDER);
+        canvas.text(207.0, 323.0, "测算", 14.0, INK);
         let plan = &self.config["_rebuy"];
         if let (Some(asset), Some(estimate)) = (plan["asset"].as_str(), rebuy::Estimate::new(plan))
         {
@@ -2592,26 +3105,45 @@ impl Diary {
             let kind = if plan["reference_source"].is_string() {
                 "模拟回买"
             } else {
-                "回买"
+                "实盘回买"
             };
-            let target = if estimate.target > 0.0 {
-                format!(
-                    "  ·  目标价 ≈ {} {unit}",
-                    chart::price(estimate.target_price())
-                )
-            } else {
-                String::new()
-            };
+            let accent = coin_accent(asset);
+            canvas.pill_tinted(
+                244.0,
+                322.0,
+                &format!("{asset} · {kind}"),
+                INK,
+                with_alpha(accent, 26),
+                with_alpha(accent, 130),
+            );
+            // 3 Bento sub-tiles: Break-even, Target, and Live Estimate.
+            canvas.recessed(148.0, 354.0, 152.0, 58.0, 10.0);
+            canvas.text(158.0, 361.0, "保本回买价", 10.0, MUTED);
             canvas.text(
-                146.0,
-                285.0,
-                format!(
-                    "{asset} {kind}  ·  保本价 ≈ {} {unit}{target}",
-                    chart::price(estimate.break_even())
-                ),
-                11.0,
+                158.0,
+                378.0,
+                format!("{} {unit}", chart::price(estimate.break_even())),
+                14.0,
                 INK,
             );
+
+            canvas.recessed(310.0, 354.0, 152.0, 58.0, 10.0);
+            canvas.text(320.0, 361.0, "目标回买价", 10.0, MUTED);
+            let target_val = if estimate.target > 0.0 {
+                format!("{} {unit}", chart::price(estimate.target_price()))
+            } else {
+                "未设置".into()
+            };
+            canvas.text(
+                320.0,
+                378.0,
+                target_val,
+                14.0,
+                if estimate.target > 0.0 { ACCENT_LAVENDER } else { MUTED },
+            );
+
+            canvas.recessed(472.0, 354.0, 352.0, 58.0, 10.0);
+            canvas.text(482.0, 361.0, "实时回买盈亏测算", 10.0, MUTED);
             let live_quote = self.rebuy_quote(asset);
             let (line, color) = if plan["fixed_budget"].as_bool() == Some(true) {
                 if let Some(result) =
@@ -2620,13 +3152,13 @@ impl Diary {
                     let price = chart::price(result.price);
                     (
                         format!(
-                            "{price} 回买  ·  币数差 {:+.8}  ·  净差 {:+.2} U  ·  回原价 {:+.2} U",
+                            "{price} 回买 · 币差 {:+.6} · 净差 {:+.2} U · 回原价 {:+.2} U",
                             result.extra_coins, result.net_at_buy, result.net_at_sell
                         ),
                         if result.net_at_buy >= 0.0 { GAIN } else { LOSS },
                     )
                 } else {
-                    ("固定金额回买  ·  等待实时行情".into(), DIM)
+                    ("固定金额回买 · 等待实时行情".into(), DIM)
                 }
             } else if let Some((quote, source)) = live_quote {
                 let surplus = estimate.surplus(quote.price);
@@ -2640,22 +3172,28 @@ impl Diary {
                     "已到保本价"
                 };
                 (
-                    format!(
-                        "回买 {:.8} {asset}  ·  {source} 现价测算 {surplus:+.2} {unit}  ·  {state}",
-                        estimate.quantity
-                    ),
+                    format!("{source} 现价 {surplus:+.2} {unit} · {state}"),
                     if surplus >= 0.0 { GAIN } else { LOSS },
                 )
             } else {
                 (
-                    format!("回买 {:.8} {asset}  ·  等待实时行情", estimate.quantity),
+                    format!("回买 {:.6} {asset} · 等待实时行情", estimate.quantity),
                     DIM,
                 )
             };
-            canvas.text(146.0, 305.0, line, 11.0, color);
+            canvas.detail_max(482.0, 379.0, line, color, 332.0);
+        } else {
+            canvas.recessed(148.0, 354.0, 676.0, 58.0, 10.0);
+            canvas.text(
+                162.0,
+                374.0,
+                "尚未配置卖出回买计划，点击右上角「配置回买」开始测算。",
+                12.0,
+                DIM,
+            );
         }
         if ui
-            .put(canvas.rect(720.0, 286.0, 102.0, 26.0), primary_action("回买测算"))
+            .put(canvas.rect(722.0, 321.0, 102.0, 25.0), primary_action("配置回买"))
             .clicked()
         {
             self.open_editor();
@@ -2689,12 +3227,25 @@ impl Diary {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
         let dock_rect = canvas.rect(0.0, 0.0, size.width, size.height);
+        canvas.painter.rect_stroke(
+            dock_rect,
+            18.0,
+            Stroke::new(1.0_f32, Color32::from_black_alpha(52)),
+            egui::StrokeKind::Outside,
+        );
         canvas.painter.rect(
             dock_rect,
-            12.0,
-            Color32::from_rgba_unmultiplied(22, 23, 32, 238),
-            Stroke::new(1.0_f32, PANEL_BORDER),
+            18.0,
+            CARD,
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
             egui::StrokeKind::Inside,
+        );
+        canvas.painter.line_segment(
+            [
+                egui::pos2(dock_rect.left() + 20.0, dock_rect.top() + 1.0),
+                egui::pos2(dock_rect.right() - 20.0, dock_rect.top() + 1.0),
+            ],
+            Stroke::new(1.0_f32, SPECULAR),
         );
         for (index, asset) in assets.iter().enumerate() {
             let x = (index % size.columns) as f32 * size.tile_width;
@@ -2715,8 +3266,9 @@ impl Diary {
             }
             let price = self.quotes.get(asset).map(|q| q.price);
             let row = self.record(asset);
+            canvas.dot(x + 12.0, y + 10.0, 2.2, coin_accent(asset));
             canvas.text(
-                x + 9.0,
+                x + 19.0,
                 y + 4.0,
                 format!("{asset} / {}", currency(asset)),
                 10.5,
@@ -3597,6 +4149,9 @@ impl eframe::App for Diary {
         }
     }
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if !self.window_blur_applied {
+            self.window_blur_applied = glass::enable_window_blur(42);
+        }
         if let Some(rx) = &self.system_font_rx {
             match rx.try_recv() {
                 Ok(data) => {
@@ -3642,15 +4197,7 @@ impl eframe::App for Diary {
             self.toggle_chart_fullscreen(ctx);
         }
         egui::CentralPanel::default()
-            .frame(
-                Frame::new()
-                    .fill(if self.compact {
-                        Color32::TRANSPARENT
-                    } else {
-                        BG
-                    })
-                    .inner_margin(0),
-            )
+            .frame(Frame::new().fill(Color32::TRANSPARENT).inner_margin(0))
             .show(ctx, |ui| {
                 if self.compact {
                     self.strip(ui, ctx);

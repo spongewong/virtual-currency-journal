@@ -81,10 +81,83 @@ fn lock_mut<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_scutil_proxy(output: &str) -> Option<String> {
+    let mut http_enable = false;
+    let mut https_enable = false;
+    let mut http_host = String::new();
+    let mut http_port = String::new();
+    let mut https_host = String::new();
+    let mut https_port = String::new();
+    for line in output.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        match key {
+            "HTTPEnable" => http_enable = val == "1",
+            "HTTPSEnable" => https_enable = val == "1",
+            "HTTPProxy" => http_host = val.to_owned(),
+            "HTTPPort" => http_port = val.to_owned(),
+            "HTTPSProxy" => https_host = val.to_owned(),
+            "HTTPSPort" => https_port = val.to_owned(),
+            _ => {}
+        }
+    }
+    if https_enable && !https_host.is_empty() && !https_port.is_empty() {
+        Some(format!("http://{https_host}:{https_port}"))
+    } else if http_enable && !http_host.is_empty() && !http_port.is_empty() {
+        Some(format!("http://{http_host}:{http_port}"))
+    } else {
+        None
+    }
+}
+
+/// Detects an HTTP/HTTPS proxy from environment variables or macOS system proxy settings.
+pub fn system_proxy() -> Option<ureq::Proxy> {
+    let from_env = [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .into_iter()
+    .find_map(|key| {
+        let val = std::env::var(key).ok()?;
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        ureq::Proxy::new(trimmed).ok()
+    });
+    if from_env.is_some() {
+        return from_env;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("scutil")
+            .arg("--proxy")
+            .output()
+            .ok()?;
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if let Some(url) = parse_macos_scutil_proxy(&text) {
+                return ureq::Proxy::new(&url).ok();
+            }
+        }
+    }
+    None
+}
+
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(4))
-        .build()
+    let builder = ureq::AgentBuilder::new().timeout(Duration::from_secs(8));
+    match system_proxy() {
+        Some(proxy) => builder.proxy(proxy).build(),
+        None => builder.build(),
+    }
 }
 
 fn get(agent: &ureq::Agent, base: &str, params: &[(&str, &str)]) -> Option<Value> {
@@ -856,7 +929,14 @@ pub fn start(
                 let start = Instant::now();
                 let request = lock_mut(&selection).clone();
                 let rate = *lock_mut(&fx);
-                if request.assets.is_empty() {
+                let poll_assets: Vec<String> = if !request.assets.is_empty() {
+                    request.assets.clone()
+                } else if !request.chart_asset.is_empty() {
+                    vec![request.chart_asset.clone()]
+                } else {
+                    Vec::new()
+                };
+                if poll_assets.is_empty() {
                     thread::sleep(Duration::from_millis(250));
                     continue;
                 }
@@ -870,12 +950,12 @@ pub fn start(
                 if actual.is_empty() {
                     let (send, recv) = mpsc::channel();
                     let (first, assets, agent_copy) =
-                        (desired.clone(), request.assets.clone(), agent.clone());
+                        (desired.clone(), poll_assets.clone(), agent.clone());
                     let first_sender = send.clone();
                     thread::spawn(move || {
                         let _ = first_sender.send((first.clone(), quotes(&agent_copy, &first, &assets, rate)));
                     });
-                    if let Ok((source, data)) = recv.recv_timeout(Duration::from_millis(400)) {
+                    if let Ok((source, data)) = recv.recv_timeout(Duration::from_millis(600)) {
                         if !data.is_empty() {
                             actual = source;
                             response = data;
@@ -888,12 +968,12 @@ pub fn start(
                             "Binance"
                         }
                         .to_owned();
-                        let (assets, agent_copy) = (request.assets.clone(), agent.clone());
+                        let (assets, agent_copy) = (poll_assets.clone(), agent.clone());
                         thread::spawn(move || {
                             let _ = send.send((backup.clone(), quotes(&agent_copy, &backup, &assets, rate)));
                         });
                         for _ in 0..2 {
-                            let Ok((source, data)) = recv.recv_timeout(Duration::from_secs(4)) else {
+                            let Ok((source, data)) = recv.recv_timeout(Duration::from_secs(8)) else {
                                 break;
                             };
                             if !data.is_empty() {
@@ -917,14 +997,14 @@ pub fn start(
                         retry = Instant::now() + Duration::from_secs(30);
                         let (send, recv) = mpsc::channel();
                         let (source, assets, agent_copy) =
-                            (desired.clone(), request.assets.clone(), agent.clone());
+                            (desired.clone(), poll_assets.clone(), agent.clone());
                         thread::spawn(move || {
                             let _ = send.send((source.clone(), quotes(&agent_copy, &source, &assets, rate)));
                         });
                         probe = Some(recv);
                     }
                     if response.is_empty() {
-                        response = quotes(&agent, &actual, &request.assets, rate);
+                        response = quotes(&agent, &actual, &poll_assets, rate);
                     }
                 }
                 if response.is_empty() {
@@ -932,15 +1012,14 @@ pub fn start(
                         .into_iter()
                         .filter(|name| *name != actual && *name != desired)
                     {
-                        response = quotes(&agent, market, &request.assets, rate);
+                        response = quotes(&agent, market, &poll_assets, rate);
                         if !response.is_empty() {
                             actual = market.to_owned();
                             break;
                         }
                     }
                 }
-                let missing: Vec<_> = request
-                    .assets
+                let missing: Vec<_> = poll_assets
                     .iter()
                     .filter(|asset| {
                         !response.contains_key(*asset) && (*asset != "USDT" || rate.is_some())
@@ -1115,6 +1194,25 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_macos_scutil_proxy_output() {
+        let sample = r#"
+<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 10901
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 10901
+  HTTPSProxy : 127.0.0.1
+}
+"#;
+        assert_eq!(
+            parse_macos_scutil_proxy(sample).as_deref(),
+            Some("http://127.0.0.1:10901")
+        );
+        assert_eq!(parse_macos_scutil_proxy("HTTPEnable : 0\nHTTPSEnable : 0"), None);
+    }
 
     #[test]
     fn incremental_daily_updates_rebuild_the_current_four_day_candle() {
