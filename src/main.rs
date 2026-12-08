@@ -968,11 +968,9 @@ impl Draft {
 }
 
 struct MiniLayout {
-    columns: usize,
-    tile_width: f32,
-    tile_height: f32,
     width: f32,
     height: f32,
+    pager_width: f32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1396,44 +1394,51 @@ impl Diary {
         }
     }
 
-    fn mini_layout(&self, assets: &[String], monitor_width: f32) -> MiniLayout {
-        let available = (monitor_width.min(916.0) - 110.0).max(1.0);
-        let columns = assets
-            .len()
-            .min((available / 134.0).floor() as usize)
-            .max(1);
-        let tile_width = (available / columns as f32).min(134.0).floor();
-        let has_value = assets.iter().any(|asset| {
-            let record = self.record(asset);
-            record.cost.is_none() && record.quantity.is_some()
-        });
-        let tile_height = if has_value { 76.0 } else { 61.0 };
+    fn mini_layout(&self, assets: &[String], pages: usize, monitor_width: f32) -> MiniLayout {
+        let controls_width = 3.0 * WINDOW_BUTTON_WIDTH + 6.0;
+        let pager_width = if pages > 1 { 40.0 } else { 0.0 };
+        let lead_width = 24.0;
+        let max_width = (monitor_width - 24.0).clamp(320.0, 960.0);
+        if assets.is_empty() {
+            return MiniLayout {
+                width: (lead_width + 170.0 + controls_width).min(max_width),
+                height: TITLE_HEIGHT,
+                pager_width: 0.0,
+            };
+        }
+        let available = (max_width - lead_width - pager_width - controls_width).max(96.0);
+        let tile_width = (available / assets.len() as f32).clamp(92.0, 146.0).floor();
+        let width = (lead_width + tile_width * assets.len() as f32 + pager_width + controls_width)
+            .min(max_width);
         MiniLayout {
-            columns,
-            tile_width,
-            tile_height,
-            width: tile_width * assets.len().min(columns) as f32 + 94.0,
-            height: tile_height * assets.len().div_ceil(columns).max(1) as f32,
+            width,
+            height: TITLE_HEIGHT,
+            pager_width,
         }
     }
 
     fn mini_geometry(&mut self, ctx: &egui::Context, place: bool) {
-        let (assets, _) = self.page_assets();
+        let (assets, pages) = self.page_assets();
         let scale = ctx.zoom_factor();
         let monitor = ctx
             .input(|input| input.viewport().monitor_size)
             .map(|size| size * scale)
             .unwrap_or(Vec2::new(1280.0, 800.0));
-        let layout = self.mini_layout(&assets, monitor.x);
+        let layout = self.mini_layout(&assets, pages, monitor.x);
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
             Vec2::new(layout.width, layout.height) / scale,
         ));
         if place {
             let position = self.compact_position.unwrap_or_else(|| {
-                egui::pos2(
-                    (monitor.x - layout.width) / 2.0,
-                    (monitor.y - layout.height - 54.0).max(0.0),
-                )
+                if let Some((pos, size)) = self.normal {
+                    egui::pos2(
+                        (pos.x + (size.x - layout.width) * 0.5)
+                            .clamp(0.0, (monitor.x - layout.width).max(0.0)),
+                        pos.y.clamp(0.0, (monitor.y - layout.height).max(0.0)),
+                    )
+                } else {
+                    egui::pos2((monitor.x - layout.width) / 2.0, 12.0)
+                }
             });
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
                 (position.to_vec2() / scale).to_pos2(),
@@ -1460,7 +1465,7 @@ impl Diary {
         self.compact = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
-            Vec2::new(90.0, 60.0) / ctx.zoom_factor(),
+            Vec2::new(180.0, TITLE_HEIGHT) / ctx.zoom_factor(),
         ));
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
             egui::WindowLevel::AlwaysOnTop,
@@ -3130,141 +3135,285 @@ impl Diary {
         let monitor = ctx
             .input(|input| input.viewport().monitor_size)
             .unwrap_or(Vec2::new(1280.0, 800.0));
-        let size = self.mini_layout(&assets, monitor.x);
+        let size = self.mini_layout(&assets, pages, monitor.x);
+        let bounds = ui.max_rect();
+        let bar_rect = egui::Rect::from_min_max(
+            bounds.min + Vec2::new(1.0, 1.0),
+            egui::pos2(
+                bounds.min.x + size.width.min(bounds.width()) - 1.0,
+                bounds.min.y + TITLE_HEIGHT - 1.0,
+            ),
+        );
+        let controls_right = bar_rect.right() - 3.0;
+        let controls_left = controls_right - 3.0 * WINDOW_BUTTON_WIDTH;
+        let pager_left = controls_left - size.pager_width;
         let canvas = Board {
             painter: ui.painter().clone(),
-            origin: ui.max_rect().min,
+            origin: bar_rect.min,
             content_scale_x: 1.0,
         };
-        let drag_width = (size.width - 94.0).max(1.0);
-        let drag = if assets.is_empty() {
-            canvas.rect(0.0, 0.0, size.width, 16.0)
-        } else {
-            canvas.rect(0.0, 0.0, drag_width, size.height)
-        };
-        if ui
-            .interact(drag, ui.id().with("compact drag"), egui::Sense::drag())
-            .drag_started()
-        {
+        let drag_rect = egui::Rect::from_min_max(
+            bar_rect.min,
+            egui::pos2(pager_left.max(bar_rect.left() + 1.0), bar_rect.bottom()),
+        );
+        let drag_response = ui.interact(
+            drag_rect,
+            ui.id().with("compact drag"),
+            egui::Sense::click_and_drag(),
+        );
+        if drag_response.double_clicked() {
+            self.restore(ctx);
+            return;
+        }
+        if drag_response.drag_started() {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
-        let dock_rect = canvas.rect(0.0, 0.0, size.width, size.height);
-        canvas.painter.rect_stroke(
-            dock_rect,
-            18.0,
-            Stroke::new(1.0_f32, Color32::from_black_alpha(52)),
+        // Unified frosted-glass top toolbar capsule matching main titlebar() height (TITLE_HEIGHT).
+        ui.painter().rect_stroke(
+            bar_rect,
+            14.0,
+            Stroke::new(1.0_f32, Color32::from_black_alpha(48)),
             egui::StrokeKind::Outside,
         );
-        canvas.painter.rect(
-            dock_rect,
-            18.0,
+        ui.painter().rect(
+            bar_rect,
+            14.0,
             CARD,
             Stroke::new(1.0_f32, BORDER_SUBTLE),
             egui::StrokeKind::Inside,
         );
-        canvas.painter.line_segment(
+        ui.painter().line_segment(
             [
-                egui::pos2(dock_rect.left() + 20.0, dock_rect.top() + 1.0),
-                egui::pos2(dock_rect.right() - 20.0, dock_rect.top() + 1.0),
+                egui::pos2(bar_rect.left() + 16.0, bar_rect.top() + 1.0),
+                egui::pos2(bar_rect.right() - 16.0, bar_rect.top() + 1.0),
             ],
             Stroke::new(1.0_f32, SPECULAR),
         );
-        for (index, asset) in assets.iter().enumerate() {
-            let x = (index % size.columns) as f32 * size.tile_width;
-            let y = (index / size.columns) as f32 * size.tile_height;
-            if index % size.columns > 0 {
-                canvas.painter.vline(
-                    canvas.pos(x, y).x,
-                    (canvas.pos(x, y + 8.0).y)..=(canvas.pos(x, y + size.tile_height - 8.0).y),
-                    Stroke::new(1.0_f32, BORDER_SUBTLE),
-                );
+        let cy = bar_rect.height() * 0.5;
+        let live_color = if !self.actual.is_empty() {
+            if self.actual == self.preferred {
+                ACCENT_CYAN
+            } else {
+                ACCENT_AMBER
             }
-            if index >= size.columns {
-                canvas.painter.hline(
-                    (canvas.pos(x + 8.0, y).x)..=(canvas.pos(x + size.tile_width - 8.0, y).x),
-                    canvas.pos(x, y).y,
-                    Stroke::new(1.0_f32, BORDER_SUBTLE),
-                );
-            }
-            let price = self.quotes.get(asset).map(|q| q.price);
-            let row = self.record(asset);
-            canvas.dot(x + 12.0, y + 10.0, 2.2, coin_accent(asset));
-            canvas.text(
-                x + 19.0,
-                y + 4.0,
-                format!("{asset} / {}", currency(asset)),
-                10.5,
+        } else {
+            MUTED
+        };
+        let dot_pos = canvas.pos(12.0, cy);
+        ui.painter()
+            .circle_filled(dot_pos, 4.8, with_alpha(live_color, 36));
+        ui.painter().circle_filled(dot_pos, 2.5, live_color);
+
+        let stamp = self.quotes.values().map(|q| q.stamp).max();
+        let status_tip = stamp
+            .map(|s| format!("更新 {}", beijing(s, "%H:%M:%S")))
+            .unwrap_or_else(|| "连接中…".into());
+
+        if assets.is_empty() {
+            ui.painter().text(
+                canvas.pos(24.0, cy),
+                egui::Align2::LEFT_CENTER,
+                format!("{NAME} · 暂无行情 ({status_tip})"),
+                egui::FontId::proportional(11.0),
                 DIM,
             );
-            canvas.text(x + 9.0, y + 18.0, price_text(asset, price), 15.5, INK);
-            if let Some((pnl, _)) = row.pnl(price) {
-                canvas.text(
-                    x + 9.0,
-                    y + 39.0,
-                    format!("浮盈亏 {pnl:+.2}"),
-                    10.5,
-                    money_color(pnl),
+        } else {
+            let content_left = 22.0;
+            let content_width = (pager_left - bar_rect.left() - content_left - 4.0).max(1.0);
+            let tile_w = content_width / assets.len() as f32;
+            for (index, asset) in assets.iter().enumerate() {
+                let x = content_left + index as f32 * tile_w;
+                if index > 0 {
+                    ui.painter().vline(
+                        bar_rect.left() + x,
+                        (bar_rect.top() + 7.0)..=(bar_rect.bottom() - 7.0),
+                        Stroke::new(1.0_f32, BORDER_SUBTLE),
+                    );
+                }
+                let tile_rect = egui::Rect::from_min_size(
+                    canvas.pos(x + 2.0, 2.0),
+                    Vec2::new((tile_w - 4.0).max(1.0), bar_rect.height() - 4.0),
                 );
-            } else {
-                canvas.text(x + 9.0, y + 39.0, "浮盈亏 —", 10.5, MUTED);
-            }
-            if row.cost.is_none() {
-                if let Some((qty, price)) = row.quantity.zip(price) {
-                    canvas.text(
-                        x + 9.0,
-                        y + 56.0,
-                        format!("市值 {:.2}", qty * price),
-                        10.5,
-                        MUTED,
+                let quote = self.quotes.get(asset);
+                let price = quote.map(|q| q.price);
+                let row = self.record(asset);
+                let clipped = ui.painter().with_clip_rect(tile_rect);
+
+                // Crisp mini coin logo scaled to fit inside the 34px toolbar.
+                let icon_center = canvas.pos(x + 13.0, cy);
+                icons::paint(&clipped, icon_center, 7.6, asset, WELL, SUBCARD, INK);
+
+                // Inline ticker + live price + compact delta/PnL badge.
+                let mut cursor_x = x + 24.0;
+                let sym_galley = clipped.layout_no_wrap(
+                    asset.clone(),
+                    egui::FontId::proportional(10.0),
+                    DIM,
+                );
+                clipped.galley(
+                    canvas.pos(cursor_x, cy - sym_galley.size().y * 0.5),
+                    sym_galley.clone(),
+                    DIM,
+                );
+                cursor_x += sym_galley.size().x + 4.5;
+
+                let price_galley = clipped.layout_no_wrap(
+                    price_text(asset, price),
+                    egui::FontId::proportional(11.5),
+                    INK,
+                );
+                clipped.galley(
+                    canvas.pos(cursor_x, cy - price_galley.size().y * 0.5),
+                    price_galley.clone(),
+                    INK,
+                );
+                cursor_x += price_galley.size().x + 4.5;
+
+                let metric = if let Some((pnl, _)) = row.pnl(price) {
+                    let text = if pnl.abs() >= 100.0 {
+                        format!("{pnl:+.0}")
+                    } else {
+                        format!("{pnl:+.1}")
+                    };
+                    Some((text, money_color(pnl)))
+                } else {
+                    quote
+                        .filter(|q| asset != "USDT" && q.change.is_finite())
+                        .map(|q| {
+                            (
+                                format!("{:+.1}%", q.change),
+                                if q.change >= 0.0 { GAIN } else { ALERT },
+                            )
+                        })
+                };
+                if let Some((badge_text, badge_color)) = metric {
+                    let badge_galley = clipped.layout_no_wrap(
+                        badge_text,
+                        egui::FontId::proportional(9.5),
+                        badge_color,
+                    );
+                    if cursor_x + badge_galley.size().x <= x + tile_w - 3.0 {
+                        clipped.galley(
+                            canvas.pos(cursor_x, cy - badge_galley.size().y * 0.5),
+                            badge_galley,
+                            badge_color,
+                        );
+                    }
+                }
+
+                // Rich hover tooltip for full details without taking vertical space.
+                if ui.rect_contains_pointer(tile_rect) {
+                    let mut lines = vec![format!(
+                        "{asset} / {}  {}",
+                        currency(asset),
+                        price_text(asset, price)
+                    )];
+                    if let Some(q) = quote.filter(|q| asset != "USDT" && q.change.is_finite()) {
+                        lines.push(format!("24h 涨跌：{:+.2}%", q.change));
+                    }
+                    if let Some((pnl, pct)) = row.pnl(price) {
+                        lines.push(format!("浮盈亏：{pnl:+.2} ({pct:+.2}%)"));
+                    } else if let Some((qty, p)) = row.quantity.zip(price) {
+                        lines.push(format!("持仓市值：{:.2}", qty * p));
+                    }
+                    lines.push(status_tip.clone());
+                    egui::show_tooltip_at_pointer(
+                        ctx,
+                        ui.layer_id(),
+                        ui.id().with(("mini tip", index)),
+                        |ui| {
+                            for line in &lines {
+                                ui.label(line);
+                            }
+                        },
                     );
                 }
             }
         }
-        let x = size.width - 94.0;
-        canvas.painter.vline(
-            canvas.pos(x, 0.0).x,
-            (canvas.pos(x, 8.0).y)..=(canvas.pos(x, size.height - 8.0).y),
+
+        // Optional compact page switcher when there are more than 6 assets.
+        if pages > 1 {
+            let pager_rect = egui::Rect::from_min_size(
+                egui::pos2(pager_left + 2.0, bar_rect.top() + 5.0),
+                Vec2::new(size.pager_width - 4.0, bar_rect.height() - 10.0),
+            );
+            let pager_btn = ui.interact(
+                pager_rect,
+                ui.id().with("compact pager"),
+                egui::Sense::click(),
+            );
+            ui.painter().rect(
+                pager_rect,
+                7.0,
+                if pager_btn.hovered() { ELEVATED } else { WELL },
+                Stroke::new(1.0_f32, BORDER_SUBTLE),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                pager_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("{}/{}", self.page + 1, pages),
+                egui::FontId::proportional(9.5),
+                if pager_btn.hovered() { INK } else { DIM },
+            );
+            if pager_btn.clicked() {
+                self.page = (self.page + 1) % pages;
+                self.mini_geometry(ctx, false);
+            }
+        }
+
+        // Hairline divider before the 3 standard top window buttons (最小化 / 放大还原 / 关闭).
+        ui.painter().vline(
+            controls_left - 1.0,
+            (bar_rect.top() + 7.0)..=(bar_rect.bottom() - 7.0),
             Stroke::new(1.0_f32, BORDER_SUBTLE),
         );
-        let provider = if self.actual.is_empty() {
-            &self.preferred
-        } else {
-            &self.actual
-        };
-        let stamp = self.quotes.values().map(|q| q.stamp).max();
-        let status = stamp
-            .map(|stamp| {
-                format!(
-                    "{} {}",
-                    if self.actual != self.preferred {
-                        "备用"
-                    } else {
-                        "更新"
-                    },
-                    beijing(stamp, "%H:%M:%S")
-                )
-            })
-            .unwrap_or_else(|| "连接中…".into());
-        canvas.text(x + 7.0, 1.0, status, 11.0, DIM);
-        if ui
-            .put(
-                canvas.rect(x + 7.0, 17.0, 80.0, 22.0),
-                action(format!("展开 · {provider}")),
-            )
-            .clicked()
+        for (index, (glyph, tip)) in [("−", "最小化到程序坞"), ("□", "展开完整界面")]
+            .iter()
+            .enumerate()
         {
-            self.restore(ctx);
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(
+                    controls_left + WINDOW_BUTTON_WIDTH * index as f32,
+                    bar_rect.top(),
+                ),
+                Vec2::new(WINDOW_BUTTON_WIDTH, bar_rect.height()),
+            );
+            let control = ui
+                .interact(
+                    rect,
+                    ui.id().with(("compact window button", index)),
+                    egui::Sense::click(),
+                )
+                .on_hover_text(*tip);
+            if control.hovered() {
+                ui.painter().rect_filled(
+                    rect.shrink2(Vec2::new(4.0, 3.0)),
+                    8.0,
+                    ELEVATED,
+                );
+            }
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                glyph,
+                egui::FontId::proportional(14.5),
+                if control.hovered() { INK } else { DIM },
+            );
+            if control.clicked() {
+                match index {
+                    0 => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                    1 => self.restore(ctx),
+                    _ => unreachable!(),
+                }
+            }
         }
-        if pages > 1
-            && ui
-                .put(
-                    canvas.rect(x + 7.0, 41.0, 80.0, 18.0),
-                    action(format!("{}/{} 下一页", self.page + 1, pages)),
-                )
-                .clicked()
-        {
-            self.page = (self.page + 1) % pages;
-            self.mini_geometry(ctx, false);
+        let close = egui::Rect::from_min_max(
+            egui::pos2(controls_right - WINDOW_BUTTON_WIDTH, bar_rect.top()),
+            egui::pos2(controls_right, bar_rect.bottom()),
+        );
+        if close_control(ui, close) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.restore(ctx);
