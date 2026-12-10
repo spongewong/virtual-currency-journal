@@ -21,6 +21,15 @@ pub struct Quote {
     pub received: Instant,
 }
 
+#[derive(Clone, Debug)]
+pub struct DerivativesSnapshot {
+    pub source: String,
+    pub funding_rate: f64,
+    pub recent_rates: Vec<f64>,
+    pub open_interest_usd: Option<f64>,
+    pub updated_stamp: i64,
+}
+
 type Quotes = HashMap<String, Quote>;
 
 #[derive(Clone, Default)]
@@ -58,6 +67,10 @@ pub enum Event {
         source: String,
         asset: String,
         candles: Vec<Candle>,
+    },
+    Derivatives {
+        asset: String,
+        snapshot: DerivativesSnapshot,
     },
 }
 
@@ -812,6 +825,163 @@ fn merge_recent(cached: &mut Vec<Candle>, recent: Vec<Candle>, period: Period) {
     cached.drain(..cached.len().saturating_sub(limit));
 }
 
+fn parse_gate_derivatives(contract: &Value, history: Option<&Value>, now_ms: i64) -> Option<DerivativesSnapshot> {
+    let funding = float(&contract["funding_rate_indicative"])
+        .or_else(|| float(&contract["funding_rate"]))?;
+    let mark = float(&contract["mark_price"]).or_else(|| float(&contract["index_price"]));
+    let pos_size = float(&contract["position_size"]);
+    let mult = float(&contract["quanto_multiplier"]).unwrap_or(1.0);
+    let oi_usd = match (pos_size, mark) {
+        (Some(sz), Some(px)) if sz > 0.0 && px > 0.0 => Some(sz * mult * px),
+        _ => None,
+    };
+    let mut recent = Vec::new();
+    if let Some(rows) = history.and_then(Value::as_array) {
+        for row in rows.iter().take(4) {
+            if let Some(r) = float(&row["r"]) {
+                recent.push(r);
+            }
+        }
+    }
+    Some(DerivativesSnapshot {
+        source: "Gate".into(),
+        funding_rate: funding,
+        recent_rates: recent,
+        open_interest_usd: oi_usd,
+        updated_stamp: now_ms,
+    })
+}
+
+fn parse_okx_derivatives(
+    current: &Value,
+    oi_val: Option<&Value>,
+    history: Option<&Value>,
+    now_ms: i64,
+) -> Option<DerivativesSnapshot> {
+    let row = current["data"].as_array()?.first()?;
+    let funding = float(&row["fundingRate"])?;
+    let oi_usd = oi_val
+        .and_then(|v| v["data"].as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|r| float(&r["oiUsd"]))
+        .filter(|v| *v > 0.0);
+    let mut recent = Vec::new();
+    if let Some(rows) = history.and_then(|v| v["data"].as_array()) {
+        for r in rows.iter().take(4) {
+            if let Some(rate) = float(&r["fundingRate"]) {
+                recent.push(rate);
+            }
+        }
+    }
+    Some(DerivativesSnapshot {
+        source: "OKX".into(),
+        funding_rate: funding,
+        recent_rates: recent,
+        open_interest_usd: oi_usd,
+        updated_stamp: now_ms,
+    })
+}
+
+fn fetch_derivatives_from(
+    agent: &ureq::Agent,
+    market: &str,
+    asset: &str,
+) -> Option<DerivativesSnapshot> {
+    let now_ms = Utc::now().timestamp_millis();
+    match market {
+        "Gate" => {
+            let contract_name = format!("{asset}_USDT");
+            let url = format!("{GATE}/futures/usdt/contracts/{contract_name}");
+            let contract = get(agent, &url, &[])?;
+            let hist = get(
+                agent,
+                &format!("{GATE}/futures/usdt/funding_rate"),
+                &[("contract", contract_name.as_str()), ("limit", "4")],
+            );
+            parse_gate_derivatives(&contract, hist.as_ref(), now_ms)
+        }
+        "OKX" => {
+            let inst_id = format!("{asset}-USDT-SWAP");
+            let cur = OKX.into_iter().find_map(|base| {
+                get(
+                    agent,
+                    &format!("{base}/public/funding-rate"),
+                    &[("instId", inst_id.as_str())],
+                )
+                .filter(|v| v["code"] == "0")
+            })?;
+            let oi = OKX.into_iter().find_map(|base| {
+                get(
+                    agent,
+                    &format!("{base}/public/open-interest"),
+                    &[("instType", "SWAP"), ("instId", inst_id.as_str())],
+                )
+                .filter(|v| v["code"] == "0")
+            });
+            let hist = OKX.into_iter().find_map(|base| {
+                get(
+                    agent,
+                    &format!("{base}/public/funding-rate-history"),
+                    &[("instId", inst_id.as_str()), ("limit", "4")],
+                )
+                .filter(|v| v["code"] == "0")
+            });
+            parse_okx_derivatives(&cur, oi.as_ref(), hist.as_ref(), now_ms)
+        }
+        "Binance" => {
+            let pair = format!("{asset}USDT");
+            let prem = get(
+                agent,
+                "https://fapi.binance.com/fapi/v1/premiumIndex",
+                &[("symbol", pair.as_str())],
+            )?;
+            let funding = float(&prem["lastFundingRate"])?;
+            let mark = float(&prem["markPrice"]);
+            let oi_usd = get(
+                agent,
+                "https://fapi.binance.com/fapi/v1/openInterest",
+                &[("symbol", pair.as_str())],
+            )
+            .and_then(|v| float(&v["openInterest"]))
+            .zip(mark)
+            .filter(|(oi, px)| *oi > 0.0 && *px > 0.0)
+            .map(|(oi, px)| oi * px);
+            let mut recent = Vec::new();
+            if let Some(rows) = get(
+                agent,
+                "https://fapi.binance.com/fapi/v1/fundingRate",
+                &[("symbol", pair.as_str()), ("limit", "4")],
+            )
+            .and_then(|v| v.as_array().cloned())
+            {
+                for r in rows.iter().rev().take(4) {
+                    if let Some(rate) = float(&r["fundingRate"]) {
+                        recent.push(rate);
+                    }
+                }
+            }
+            Some(DerivativesSnapshot {
+                source: "Binance".into(),
+                funding_rate: funding,
+                recent_rates: recent,
+                open_interest_usd: oi_usd,
+                updated_stamp: now_ms,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn fetch_derivatives(agent: &ureq::Agent, preferred: &str, asset: &str) -> Option<DerivativesSnapshot> {
+    if asset.is_empty() || asset == "USDT" {
+        return None;
+    }
+    let order = ["Gate", "OKX", "Binance"];
+    std::iter::once(preferred)
+        .chain(order.into_iter().filter(|m| *m != preferred))
+        .find_map(|market| fetch_derivatives_from(agent, market, asset))
+}
+
 fn emit(tx: &mpsc::Sender<Event>, ctx: &eframe::egui::Context, event: Event) -> bool {
     if tx.send(event).is_err() {
         return false;
@@ -846,6 +1016,7 @@ pub fn start(
             ];
             let mut previous = (String::new(), String::new());
             let mut next_at = [Instant::now(); 4];
+            let mut next_deriv = Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 let key = {
                     let choice = lock_mut(&selection);
@@ -858,9 +1029,31 @@ pub fn start(
                 };
                 if key != previous {
                     next_at = [Instant::now(); 4];
+                    next_deriv = Instant::now();
                     previous = key.clone();
                 }
                 let now = Instant::now();
+                if now >= next_deriv {
+                    if !key.1.is_empty() && key.1 != "USDT" {
+                        if let Some(snapshot) = fetch_derivatives(&agent, &key.0, &key.1) {
+                            next_deriv = Instant::now() + Duration::from_secs(30);
+                            if !emit(
+                                &tx,
+                                &ctx,
+                                Event::Derivatives {
+                                    asset: key.1.clone(),
+                                    snapshot,
+                                },
+                            ) {
+                                return;
+                            }
+                        } else {
+                            next_deriv = Instant::now() + Duration::from_secs(20);
+                        }
+                    } else {
+                        next_deriv = Instant::now() + Duration::from_secs(15);
+                    }
+                }
                 for (index, (period, refresh_secs)) in periods.into_iter().enumerate() {
                     if stop.load(Ordering::Relaxed) {
                         return;
@@ -1196,6 +1389,36 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_gate_and_okx_derivatives_snapshots() {
+        let gate_contract = serde_json::json!({
+            "mark_price": "50000.0",
+            "funding_rate": "0.000036",
+            "funding_rate_indicative": "0.000040",
+            "position_size": 200000000,
+            "quanto_multiplier": "0.0001"
+        });
+        let gate_hist = serde_json::json!([
+            {"t": 1796860800, "r": "0.000036"},
+            {"t": 1796832000, "r": "-0.000034"},
+            {"t": 1796803200, "r": "-0.000071"}
+        ]);
+        let g = parse_gate_derivatives(&gate_contract, Some(&gate_hist), 123).expect("gate deriv");
+        assert_eq!(g.source, "Gate");
+        assert!((g.funding_rate - 0.000040).abs() < 1e-9);
+        assert_eq!(g.recent_rates.len(), 3);
+        assert!((g.open_interest_usd.unwrap() - 1_000_000_000.0).abs() < 1.0);
+
+        let okx_cur = serde_json::json!({"code": "0", "data": [{"fundingRate": "-0.000042"}]});
+        let okx_oi = serde_json::json!({"code": "0", "data": [{"oiUsd": "1541781494.1"}]});
+        let okx_hist = serde_json::json!({"code": "0", "data": [{"fundingRate": "0.000020"}, {"fundingRate": "-0.000050"}]});
+        let o = parse_okx_derivatives(&okx_cur, Some(&okx_oi), Some(&okx_hist), 456).expect("okx deriv");
+        assert_eq!(o.source, "OKX");
+        assert!((o.funding_rate + 0.000042).abs() < 1e-9);
+        assert_eq!(o.recent_rates.len(), 2);
+        assert!((o.open_interest_usd.unwrap() - 1_541_781_494.1).abs() < 1.0);
+    }
 
     #[test]
     fn parses_macos_scutil_proxy_output() {

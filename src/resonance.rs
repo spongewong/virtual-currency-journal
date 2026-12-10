@@ -1,4 +1,8 @@
-use crate::{chart, market::Candle, patterns, wyckoff};
+use crate::{
+    chart,
+    market::{Candle, DerivativesSnapshot},
+    patterns, wyckoff,
+};
 use wyckoff::Bias;
 
 #[derive(Clone, Copy, Debug)]
@@ -62,6 +66,31 @@ pub struct Dimension {
     pub detail: String,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct MacroChannel {
+    pub upper: f64,
+    pub mid: f64,
+    pub lower: f64,
+    pub descending: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AnalysisContext<'a> {
+    pub macro_bias: Option<Bias>,
+    pub macro_channel: Option<MacroChannel>,
+    pub macro_period: &'a str,
+    pub derivatives: Option<&'a DerivativesSnapshot>,
+    pub use_log: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PositionSizing {
+    pub probe_pct: f64,
+    pub add_pct: f64,
+    pub max_pct: f64,
+    pub add_trigger: Option<f64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExecutionPlan {
     pub scenario_a_label: String,
@@ -75,6 +104,8 @@ pub struct ExecutionPlan {
     pub rr_ratio: Option<f64>,
     pub chase_warning: bool,
     pub live_break_pending: bool,
+    pub resweep_warning: bool,
+    pub sizing: PositionSizing,
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +119,9 @@ pub struct Report {
     pub chain_note: String,
     pub dimensions: [Dimension; 4],
     pub plan: ExecutionPlan,
+    pub macro_confluence: Option<String>,
+    pub derivatives_tag: Option<(String, Bias, bool)>,
+    pub derivatives_detail: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -160,6 +194,7 @@ impl Bar {
 struct PriceAction {
     dim: Dimension,
     pattern: Pattern,
+    use_log: bool,
     chan_start: usize,
     up_b: f64,
     up_slope: f64,
@@ -180,6 +215,184 @@ struct PriceAction {
     wolfe: Option<patterns::WolfeSignal>,
 }
 
+impl PriceAction {
+    #[inline]
+    fn eval_upper(&self, rel_x: f64) -> f64 {
+        eval_rail(self.up_b, self.up_slope, rel_x, self.use_log)
+    }
+
+    #[inline]
+    fn eval_lower(&self, rel_x: f64) -> f64 {
+        eval_rail(self.lo_b, self.lo_slope, rel_x, self.use_log)
+    }
+}
+
+#[inline]
+fn eval_rail(b: f64, slope: f64, x: f64, use_log: bool) -> f64 {
+    let v = b + slope * x;
+    if use_log {
+        v.clamp(-30.0, 30.0).exp()
+    } else {
+        v
+    }
+}
+
+/// Extract current upper/mid/lower rails from a higher-timeframe series (in log or linear scale)
+/// for nested multi-timeframe channel confluence.
+pub fn macro_channel_levels(raw: &[Candle], use_log: bool) -> Option<MacroChannel> {
+    if raw.len() < 24 {
+        return None;
+    }
+    let closed = &raw[..raw.len().saturating_sub(1)];
+    if let Some(ch) = patterns::detect_parallel_channel(closed, use_log) {
+        return Some(MacroChannel {
+            upper: ch.upper_end,
+            mid: ch.mid_end,
+            lower: ch.lower_end,
+            descending: ch.descending,
+        });
+    }
+    let mut buf = [Bar::default(); 64];
+    let mut n = 0;
+    for c in &closed[closed.len().saturating_sub(64)..] {
+        if let Some(b) = Bar::sanitize(c) {
+            buf[n] = b;
+            n += 1;
+        }
+    }
+    if n < 24 {
+        return None;
+    }
+    let (us, ls, ub, lb, _) = fit_dual_channel(&buf[..n], use_log);
+    let end_x = (n - 1) as f64;
+    let upper = eval_rail(ub, us, end_x, use_log);
+    let lower = eval_rail(lb, ls, end_x, use_log);
+    if !(upper > lower && lower > 0.0) {
+        return None;
+    }
+    let mid = if use_log {
+        (upper * lower).sqrt()
+    } else {
+        0.5 * (upper + lower)
+    };
+    Some(MacroChannel {
+        upper,
+        mid,
+        lower,
+        descending: us + ls < 0.0,
+    })
+}
+
+fn compact_usd(v: f64) -> String {
+    if v >= 1_000_000_000.0 {
+        format!("${:.2}B", v / 1_000_000_000.0)
+    } else if v >= 1_000_000.0 {
+        format!("${:.1}M", v / 1_000_000.0)
+    } else if v >= 1_000.0 {
+        format!("${:.0}K", v / 1_000.0)
+    } else {
+        format!("${v:.0}")
+    }
+}
+
+fn eval_derivatives(
+    snap: &DerivativesSnapshot,
+    near_upper: bool,
+    near_lower: bool,
+) -> ((String, Bias, bool), String) {
+    let cur = snap.funding_rate;
+    let cur_pct = cur * 100.0;
+    let had_neg = snap.recent_rates.iter().skip(1).any(|&r| r <= -0.00002)
+        || snap.recent_rates.iter().any(|&r| r <= -0.00004);
+    let flipped_pos = cur >= 0.00001 && had_neg;
+    let (tag, bias, caution, note) = if flipped_pos && near_upper {
+        (
+            "费率负转正·防追多",
+            Bias::Down,
+            true,
+            "反弹高位费率由负转正，警惕散户追多成派发对手盘",
+        )
+    } else if cur <= -0.00008 {
+        (
+            if near_lower { "深负费率·防轧空吸筹" } else { "负费率拥挤·防轧空" },
+            Bias::Up,
+            true,
+            "空头拥挤贴水，低位易触发主力平空吸筹或轧空反抽",
+        )
+    } else if cur >= 0.00018 {
+        (
+            "高正费率·多头拥挤",
+            Bias::Down,
+            true,
+            "多头杠杆拥挤，谨防冲高插针清理多单止损",
+        )
+    } else if flipped_pos {
+        (
+            "费率转正·追多升温",
+            Bias::Neutral,
+            false,
+            "资金费率由负翻正，注意上方压力区是否出现假突破",
+        )
+    } else {
+        (
+            "费率中性",
+            Bias::Neutral,
+            false,
+            "合约情绪温和，以价格结构与量价承接为主",
+        )
+    };
+    let oi_part = snap
+        .open_interest_usd
+        .map_or_else(String::new, |oi| format!(" · OI {}", compact_usd(oi)));
+    let detail = format!(
+        "{} 永续费率 {:+.4}%{oi_part} · {note}",
+        snap.source, cur_pct
+    );
+    ((tag.into(), bias, caution), detail)
+}
+
+fn eval_macro_confluence(
+    price: f64,
+    macro_ch: Option<MacroChannel>,
+    macro_period: &str,
+) -> (Option<String>, Bias) {
+    let Some(ch) = macro_ch else {
+        return (None, Bias::Neutral);
+    };
+    let p_lbl = if macro_period.is_empty() { "大周期" } else { macro_period };
+    let d_up = ((price - ch.upper) / ch.upper.max(1e-9)).abs();
+    let d_lo = ((price - ch.lower) / ch.lower.max(1e-9)).abs();
+    let d_mid = ((price - ch.mid) / ch.mid.max(1e-9)).abs();
+    let kind = if ch.descending { "下降通道" } else { "上升通道" };
+    if d_up <= 0.022 || (price > ch.upper && d_up <= 0.035) {
+        (
+            Some(format!(
+                "撞击{p_lbl}对数{kind}上轨 {}（防1.13假突破）",
+                chart::price(ch.upper)
+            )),
+            Bias::Down,
+        )
+    } else if d_lo <= 0.022 || (price < ch.lower && d_lo <= 0.035) {
+        (
+            Some(format!(
+                "回踩{p_lbl}对数{kind}下轨 {}（关注扫损拉回）",
+                chart::price(ch.lower)
+            )),
+            Bias::Up,
+        )
+    } else if d_mid <= 0.016 {
+        (
+            Some(format!(
+                "贴近{p_lbl}对数{kind}中轴 {}",
+                chart::price(ch.mid)
+            )),
+            Bias::Neutral,
+        )
+    } else {
+        (None, Bias::Neutral)
+    }
+}
+
 #[inline]
 fn to_bias(vote: i32, threshold: i32) -> Bias {
     if vote <= -threshold {
@@ -195,10 +408,24 @@ fn to_bias(vote: i32, threshold: i32) -> Bias {
 /// Three independent directional pillars (Price Action, Wyckoff/VSA, Estimated Liquidity) vote on
 /// consensus; the 4th pillar (Right-side Execution & Risk) acts strictly as a non-voting gate,
 /// and `macro_bias` is applied once as a higher-timeframe alignment filter.
+#[cfg(test)]
 pub fn analyze(
     raw: &[Candle],
     wy: &wyckoff::Reading,
     macro_bias: Option<Bias>,
+    period: &str,
+) -> Option<Report> {
+    let ctx = AnalysisContext {
+        macro_bias,
+        ..Default::default()
+    };
+    analyze_with_context(raw, wy, &ctx, period)
+}
+
+pub fn analyze_with_context(
+    raw: &[Candle],
+    wy: &wyckoff::Reading,
+    ctx: &AnalysisContext<'_>,
     period: &str,
 ) -> Option<Report> {
     if raw.len() < 24 {
@@ -219,9 +446,25 @@ pub fn analyze(
     let (atr, avg_vol, has_vol) = base_stats(closed, live.close);
 
     let wolfe = patterns::detect_wolfe(&raw[raw.len().saturating_sub(120)..]);
-    let pa = eval_price_action(closed, live, atr, avg_vol, wolfe);
+    let pa = eval_price_action(closed, live, atr, avg_vol, wolfe, ctx.use_log);
     let vsa = eval_wyckoff_vsa(closed, wy, &pa, avg_vol, has_vol);
-    let (liq_dim, up_pool, lo_pool) = eval_liquidity(closed, live, &pa, avg_vol);
+    let (liq_dim, up_pool, lo_pool, sweep_dir, sweep_113) =
+        eval_liquidity(closed, live, &pa, avg_vol);
+
+    let pos_chan = ((live.close - pa.lower) / (pa.upper - pa.lower).max(atr)).clamp(0.0, 1.0);
+    let (macro_confluence, macro_rail_bias) =
+        eval_macro_confluence(live.close, ctx.macro_channel, ctx.macro_period);
+    let (derivatives_tag, derivatives_detail) = match ctx.derivatives {
+        Some(snap) => {
+            let (tag, detail) = eval_derivatives(
+                snap,
+                pos_chan >= 0.65 || macro_rail_bias == Bias::Down,
+                pos_chan <= 0.35 || macro_rail_bias == Bias::Up,
+            );
+            (Some(tag), Some(detail))
+        }
+        None => (None, None),
+    };
 
     let votes = [pa.dim.bias, vsa.bias, liq_dim.bias];
     let up = votes.iter().filter(|&&b| b == Bias::Up).count() as u8;
@@ -240,15 +483,25 @@ pub fn analyze(
         Bias::Neutral => 0,
     };
     let macro_conflict = matches!(
-        (consensus, macro_bias),
+        (consensus, ctx.macro_bias),
         (Bias::Up, Some(Bias::Down)) | (Bias::Down, Some(Bias::Up))
     );
     let macro_aligned = matches!(
-        (consensus, macro_bias),
+        (consensus, ctx.macro_bias),
         (Bias::Up, Some(Bias::Up)) | (Bias::Down, Some(Bias::Down))
     );
 
-    let (exec, plan) = eval_execution(closed, live, &pa, up_pool, lo_pool, consensus, period);
+    let (exec, plan) = eval_execution(
+        closed,
+        live,
+        &pa,
+        up_pool,
+        lo_pool,
+        consensus,
+        period,
+        sweep_dir,
+        sweep_113,
+    );
     let confirmed = pa.closed_break == consensus && consensus != Bias::Neutral;
     let strength = match (consensus, aligned, macro_conflict, plan.chase_warning || plan.live_break_pending) {
         (Bias::Neutral, _, _, _) => Strength::Weak,
@@ -291,8 +544,9 @@ pub fn analyze(
     } else {
         ""
     };
+    let log_note = if ctx.use_log { "·对数" } else { "" };
     let chain_note = format!(
-        "{} → {} → {} → {}{macro_note}",
+        "{} → {} → {} → {}{macro_note}{log_note}",
         pa.dim.tag, vsa.tag, liq_dim.tag, exec.tag
     );
 
@@ -306,6 +560,9 @@ pub fn analyze(
         chain_note,
         dimensions: [pa.dim, vsa, liq_dim, exec],
         plan,
+        macro_confluence,
+        derivatives_tag,
+        derivatives_detail,
     })
 }
 
@@ -333,24 +590,28 @@ fn base_stats(closed: &[Bar], ref_price: f64) -> (f64, f64, bool) {
 }
 
 /// Independent dual-slope outer envelope fit: distinguishes parallel channels,
-/// converging wedges (Rising/Falling Wedge), and diverging megaphones (Broadening Wedge).
-fn fit_dual_channel(slice: &[Bar]) -> (f64, f64, f64, f64, f64) {
+/// converging wedges (Rising/Falling Wedge), and diverging megaphones (Broadening Wedge),
+/// supporting both linear and logarithmic (`ln(price)`) coordinate spaces.
+fn fit_dual_channel(slice: &[Bar], use_log: bool) -> (f64, f64, f64, f64, f64) {
+    let to_y = |p: f64| if use_log { p.max(1e-12).ln() } else { p };
     let mid = (slice.len() - 1) as f64 * 0.5;
     let (mut cov_h, mut cov_l, mut var, mut spread_sum) = (0.0, 0.0, 0.0, 0.0);
     for (i, b) in slice.iter().enumerate() {
         let x = i as f64 - mid;
-        cov_h += x * b.high;
-        cov_l += x * b.low;
+        let yh = to_y(b.high);
+        let yl = to_y(b.low);
+        cov_h += x * yh;
+        cov_l += x * yl;
         var += x * x;
-        spread_sum += (b.high - b.low).max(1e-12);
+        spread_sum += (yh - yl).max(1e-12);
     }
     let up_slope = if var > 0.0 { cov_h / var } else { 0.0 };
     let lo_slope = if var > 0.0 { cov_l / var } else { 0.0 };
     let (mut up_b, mut lo_b) = (f64::NEG_INFINITY, f64::INFINITY);
     for (i, b) in slice.iter().enumerate() {
         let idx = i as f64;
-        up_b = up_b.max(b.high - up_slope * idx);
-        lo_b = lo_b.min(b.low - lo_slope * idx);
+        up_b = up_b.max(to_y(b.high) - up_slope * idx);
+        lo_b = lo_b.min(to_y(b.low) - lo_slope * idx);
     }
     let last_x = (slice.len().saturating_sub(1)) as f64;
     let avg_width = 0.5 * ((up_b - lo_b) + ((up_b + up_slope * last_x) - (lo_b + lo_slope * last_x)));
@@ -364,6 +625,7 @@ fn eval_price_action(
     atr: f64,
     avg_vol: f64,
     wolfe: Option<patterns::WolfeSignal>,
+    use_log: bool,
 ) -> PriceAction {
     let n = closed.len();
     let mut best = (16usize.min(n - 6), 0.0, 0.0, 0.0, 0.0, f64::INFINITY);
@@ -371,9 +633,9 @@ fn eval_price_action(
         if len + 8 > n {
             continue;
         }
-        let (us, ls, ub, lb, comp) = fit_dual_channel(&closed[n - len..n - 1]);
+        let (us, ls, ub, lb, comp) = fit_dual_channel(&closed[n - len..n - 1], use_log);
         let end_x = (len - 1) as f64;
-        let width_end = (ub + us * end_x) - (lb + ls * end_x);
+        let width_end = eval_rail(ub, us, end_x, use_log) - eval_rail(lb, ls, end_x, use_log);
         if width_end < 0.8 * atr || width_end > 9.5 * atr {
             continue;
         }
@@ -386,7 +648,7 @@ fn eval_price_action(
         (best.0, best.1, best.2, best.3, best.4)
     } else {
         let len = 16usize.min(n - 6);
-        let (us, ls, ub, lb, _) = fit_dual_channel(&closed[n - len..n - 1]);
+        let (us, ls, ub, lb, _) = fit_dual_channel(&closed[n - len..n - 1], use_log);
         (len, us, ls, ub, lb)
     };
 
@@ -412,29 +674,32 @@ fn eval_price_action(
         channel.iter().map(|b| b.vol).sum::<f64>() / channel.len() as f64
     };
 
-    let upper_c = up_b + up_slope * (chan_len - 1) as f64;
-    let lower_c = lo_b + lo_slope * (chan_len - 1) as f64;
-    let upper = up_b + up_slope * chan_len as f64;
-    let lower = lo_b + lo_slope * chan_len as f64;
-    let start_w = (up_b - lo_b).max(atr * 0.5);
+    let upper_c = eval_rail(up_b, up_slope, (chan_len - 1) as f64, use_log);
+    let lower_c = eval_rail(lo_b, lo_slope, (chan_len - 1) as f64, use_log);
+    let upper = eval_rail(up_b, up_slope, chan_len as f64, use_log);
+    let lower = eval_rail(lo_b, lo_slope, chan_len as f64, use_log);
+    let start_w = (eval_rail(up_b, up_slope, 0.0, use_log) - eval_rail(lo_b, lo_slope, 0.0, use_log)).max(atr * 0.5);
     let width = (upper - lower).max(atr * 0.8);
-    let avg_slope = 0.5 * (up_slope + lo_slope);
+    // Convert log slopes to local price-space slope per bar for dimensionally consistent thresholds.
+    let eff_up_slope = if use_log { up_slope * live.close } else { up_slope };
+    let eff_lo_slope = if use_log { lo_slope * live.close } else { lo_slope };
+    let avg_slope = 0.5 * (eff_up_slope + eff_lo_slope);
     let (rising, falling) = (avg_slope / atr > 0.032, avg_slope / atr < -0.032);
-    let rising_wedge = up_slope / atr > 0.015
-        && lo_slope / atr > 0.025
-        && lo_slope > up_slope * 1.28
+    let rising_wedge = eff_up_slope / atr > 0.015
+        && eff_lo_slope / atr > 0.025
+        && eff_lo_slope > eff_up_slope * 1.28
         && width < start_w * 0.86;
-    let falling_wedge = up_slope / atr < -0.025
-        && lo_slope / atr < -0.015
-        && up_slope < lo_slope * 1.28
+    let falling_wedge = eff_up_slope / atr < -0.025
+        && eff_lo_slope / atr < -0.015
+        && eff_up_slope < eff_lo_slope * 1.28
         && width < start_w * 0.86;
-    let broadening_up = up_slope / atr > 0.025
-        && lo_slope / atr > 0.008
-        && up_slope > lo_slope * 1.35
+    let broadening_up = eff_up_slope / atr > 0.025
+        && eff_lo_slope / atr > 0.008
+        && eff_up_slope > eff_lo_slope * 1.35
         && width > start_w * 1.25;
-    let broadening_dn = lo_slope / atr < -0.025
-        && up_slope / atr < -0.008
-        && lo_slope < up_slope * 1.35
+    let broadening_dn = eff_lo_slope / atr < -0.025
+        && eff_up_slope / atr < -0.008
+        && eff_lo_slope < eff_up_slope * 1.35
         && width > start_w * 1.25;
 
     let pattern = if down_pole && rising {
@@ -471,11 +736,11 @@ fn eval_price_action(
     let (tr_i, tr) = tail.iter().enumerate().min_by(|a, b| a.1.low.total_cmp(&b.1.low)).unwrap();
     let failed_upper = (rising || matches!(pattern, Pattern::Box | Pattern::BroadeningUp | Pattern::RisingWedge))
         && pk_i + 1 < tail_len
-        && (up_b + up_slope * (channel.len() - tail_len + pk_i) as f64 - pk.high) > 0.18 * width
+        && (eval_rail(up_b, up_slope, (channel.len() - tail_len + pk_i) as f64, use_log) - pk.high) > 0.18 * width
         && live.close < pk.high - 0.32 * width;
     let failed_lower = (falling || matches!(pattern, Pattern::Box | Pattern::BroadeningDown | Pattern::FallingWedge))
         && tr_i + 1 < tail_len
-        && (tr.low - (lo_b + lo_slope * (channel.len() - tail_len + tr_i) as f64)) > 0.18 * width
+        && (tr.low - eval_rail(lo_b, lo_slope, (channel.len() - tail_len + tr_i) as f64, use_log)) > 0.18 * width
         && live.close > tr.low + 0.32 * width;
 
     let last_c = closed[n - 1].close;
@@ -582,6 +847,7 @@ fn eval_price_action(
             ),
         },
         pattern,
+        use_log,
         chan_start,
         up_b,
         up_slope,
@@ -772,7 +1038,12 @@ fn eval_wyckoff_vsa(
     }
 }
 
-fn eval_liquidity(closed: &[Bar], live: Bar, pa: &PriceAction, avg_vol: f64) -> (Dimension, Option<f64>, Option<f64>) {
+fn eval_liquidity(
+    closed: &[Bar],
+    live: Bar,
+    pa: &PriceAction,
+    avg_vol: f64,
+) -> (Dimension, Option<f64>, Option<f64>, Bias, bool) {
     const BINS: usize = 16;
     let slice = &closed[closed.len().saturating_sub(72)..];
     let (min_p, max_p) = slice.iter().fold((live.low, live.high), |(l, h), b| (l.min(b.low), h.max(b.high)));
@@ -788,6 +1059,8 @@ fn eval_liquidity(closed: &[Bar], live: Bar, pa: &PriceAction, avg_vol: f64) -> 
             },
             None,
             None,
+            Bias::Neutral,
+            false,
         );
     }
 
@@ -828,19 +1101,29 @@ fn eval_liquidity(closed: &[Bar], live: Bar, pa: &PriceAction, avg_vol: f64) -> 
     let (upper_pool, lower_pool) = ((up_best.0 > 0.0).then_some(up_best.1), (lo_best.0 > 0.0).then_some(lo_best.1));
 
     let (mut bear_sweep, mut bull_sweep) = (None, None);
+    let mut sweep_113 = false;
     let split = slice.len().saturating_sub(7);
     if split >= 10 {
         let prior = &slice[split.saturating_sub(24)..split];
         let recent = &slice[split..];
         let shelf_hi = prior.iter().map(|b| b.high).fold(f64::NEG_INFINITY, f64::max);
         let shelf_lo = prior.iter().map(|b| b.low).fold(f64::INFINITY, f64::min);
+        let shelf_span = (shelf_hi - shelf_lo).max(pa.atr);
         let rec_hi = recent.iter().map(|b| b.high).fold(live.high, f64::max);
         let rec_lo = recent.iter().map(|b| b.low).fold(live.low, f64::min);
         if rec_hi > shelf_hi + 0.15 * pa.atr && price < shelf_hi - 0.10 * pa.atr && (rec_hi - price) >= 0.65 * pa.atr {
             bear_sweep = Some(shelf_hi);
+            let ext = (rec_hi - shelf_lo) / shelf_span;
+            if (1.08..=1.28).contains(&ext) {
+                sweep_113 = true;
+            }
         }
         if rec_lo < shelf_lo - 0.15 * pa.atr && price > shelf_lo + 0.10 * pa.atr && (price - rec_lo) >= 0.65 * pa.atr {
             bull_sweep = Some(shelf_lo);
+            let ext = (shelf_hi - rec_lo) / shelf_span;
+            if (1.08..=1.28).contains(&ext) {
+                sweep_113 = true;
+            }
         }
     }
     // Dynamic sloped-rail sweep (e.g. Wolfe Wave Point 5 / UTAD above rising 1-3 rail, or Spring below falling rail).
@@ -848,8 +1131,8 @@ fn eval_liquidity(closed: &[Bar], live: Bar, pa: &PriceAction, avg_vol: f64) -> 
         let check_from = closed.len().saturating_sub(6).max(pa.chan_start);
         for (idx, b) in closed.iter().enumerate().skip(check_from) {
             let rel = (idx - pa.chan_start) as f64;
-            let rail_hi = pa.up_b + pa.up_slope * rel;
-            let rail_lo = pa.lo_b + pa.lo_slope * rel;
+            let rail_hi = pa.eval_upper(rel);
+            let rail_lo = pa.eval_lower(rel);
             if bear_sweep.is_none()
                 && b.high > rail_hi + 0.08 * pa.atr
                 && price < pa.upper - 0.15 * pa.atr
@@ -892,12 +1175,27 @@ fn eval_liquidity(closed: &[Bar], live: Bar, pa: &PriceAction, avg_vol: f64) -> 
         lower_pool.map_or_else(|| "—".into(), chart::price),
     );
     let (tag, summary) = if let Some(s) = bear_sweep {
-        ("冲高回落·买力竭", format!("冲过 {} 后迅速回落，上方套牢抛压重", chart::price(s)))
+        if sweep_113 {
+            ("1.13假突破·猎杀止损", format!("刺破 {} 至 1.13 延伸位后跌回，警惕真跌破", chart::price(s)))
+        } else {
+            ("冲高回落·买力竭", format!("冲过 {} 后迅速回落，上方套牢抛压重", chart::price(s)))
+        }
     } else if let Some(s) = bull_sweep {
-        ("探底拉回·买盘强", format!("跌破 {} 后快速收回，下方抄底接盘明显", chart::price(s)))
+        if sweep_113 {
+            ("1.13假跌破·扫损拉回", format!("击穿 {} 至 1.13 延伸位后收回，下方吸筹明显", chart::price(s)))
+        } else {
+            ("探底拉回·买盘强", format!("跌破 {} 后快速收回，下方抄底接盘明显", chart::price(s)))
+        }
     } else {
         let t = if buy_pct <= 44.0 { "卖盘更主动" } else if buy_pct >= 56.0 { "买盘更主动" } else { "买卖力量均衡" };
         (t, format!("主动买盘约 {buy_pct:.0}% · 密集区 下 {lo_s} / 上 {up_s}"))
+    };
+    let sweep_dir = if bear_sweep.is_some() {
+        Bias::Down
+    } else if bull_sweep.is_some() {
+        Bias::Up
+    } else {
+        Bias::Neutral
     };
 
     (
@@ -910,6 +1208,8 @@ fn eval_liquidity(closed: &[Bar], live: Bar, pa: &PriceAction, avg_vol: f64) -> 
         },
         upper_pool,
         lower_pool,
+        sweep_dir,
+        sweep_113,
     )
 }
 
@@ -922,6 +1222,8 @@ fn eval_execution(
     lo_pool: Option<f64>,
     consensus: Bias,
     period: &str,
+    sweep_dir: Bias,
+    sweep_113: bool,
 ) -> (Dimension, ExecutionPlan) {
     let (price, atr) = (live.close, pa.atr);
     let recent = &closed[closed.len().saturating_sub(14)..];
@@ -930,6 +1232,12 @@ fn eval_execution(
     let (chan_sup, chan_res) = (pa.lower.min(pa.sr_sup), pa.upper.max(pa.sr_res));
     let span = (chan_res - chan_sup).max(atr);
     let pos = ((price - chan_sup) / span).clamp(0.0, 1.0);
+    let default_sizing = PositionSizing {
+        probe_pct: 5.0,
+        add_pct: 5.0,
+        max_pct: 30.0,
+        add_trigger: None,
+    };
 
     if consensus == Bias::Neutral {
         return (
@@ -952,6 +1260,8 @@ fn eval_execution(
                 rr_ratio: None,
                 chase_warning: false,
                 live_break_pending: false,
+                resweep_warning: false,
+                sizing: default_sizing,
             },
         );
     }
@@ -962,6 +1272,15 @@ fn eval_execution(
     let confirmed = pa.closed_break == consensus;
     let live_pending = !confirmed && pa.live_break == consensus;
     let chase_warning = (if bear { pos <= 0.24 } else { pos >= 0.76 }) && !confirmed && !live_pending;
+
+    // Swing Fibonacci 0.382 / 0.618 targets & secondary stop-hunt (1.272) reference
+    let swing = &closed[closed.len().saturating_sub(28)..];
+    let sw_hi = swing.iter().map(|b| b.high).fold(live.high, f64::max);
+    let sw_lo = swing.iter().map(|b| b.low).fold(live.low, f64::min);
+    let sw_span = (sw_hi - sw_lo).max(atr * 1.5);
+    let fib_382 = if bear { sw_hi - sw_span * 0.382 } else { sw_lo + sw_span * 0.382 };
+    let fib_618 = if bear { sw_hi - sw_span * 0.618 } else { sw_lo + sw_span * 0.618 };
+    let chan_mid = 0.5 * (pa.upper + pa.lower);
 
     let trigger = (boundary + sign * 0.15 * atr).max(0.0);
     let wolfe_target = pa
@@ -975,19 +1294,37 @@ fn eval_execution(
         Pattern::BearFlag | Pattern::BullFlag | Pattern::RisingWedge | Pattern::FallingWedge
     )
     .then(|| (boundary + sign * (pa.pole_span * 0.65).clamp(1.2 * atr, 6.0 * atr)).max(boundary * 0.45));
+    let fib_t1 = ((fib_382 - trigger) * sign > 0.25 * atr).then_some(fib_382);
+    let fib_t2 = ((fib_618 - trigger) * sign > 0.60 * atr).then_some(fib_618);
     let target_1 = wolfe_target
+        .or(fib_t1)
         .or_else(|| {
             if bear { lo_pool } else { up_pool }
                 .filter(|&v| (v - trigger) * sign > 0.0)
         })
         .or(measured_move)
         .unwrap_or((trigger + sign * 1.4 * atr).max(trigger * 0.8));
-    let target_2 = measured_move
-        .filter(|&m| (m - target_1) * sign > 0.35 * atr)
+    let target_2 = fib_t2
+        .filter(|&f| (f - target_1) * sign > 0.35 * atr)
+        .or_else(|| measured_move.filter(|&m| (m - target_1) * sign > 0.35 * atr))
         .unwrap_or((target_1 + sign * 1.5 * atr).max(target_1 * 0.75));
     let invalidation = if bear { recent_hi.max(pa.sr_res) + 0.25 * atr } else { (recent_lo.min(pa.sr_sup) - 0.25 * atr).max(0.0) };
     let reclaim = (boundary - sign * 0.35 * span).clamp(chan_sup, chan_res);
     let rr = (((target_1 - price) * sign).max(0.0) / ((invalidation - price) * (-sign)).max(atr * 0.5)).clamp(0.0, 9.9);
+
+    // Scenario B: detect sideways stall near 0.382 after a sweep/1.13 fakeout (classic pre-resweep box).
+    let stall_tail = &closed[closed.len().saturating_sub(6)..];
+    let stall_hi = stall_tail.iter().map(|b| b.high).fold(f64::NEG_INFINITY, f64::max);
+    let stall_lo = stall_tail.iter().map(|b| b.low).fold(f64::INFINITY, f64::min);
+    let tight_sideways = stall_tail.len() >= 5 && (stall_hi - stall_lo) <= 2.4 * atr;
+    let near_382 = (price - fib_382).abs() <= 0.85 * atr;
+    let had_sweep = sweep_dir == consensus || (bear && pa.failed_upper) || (!bear && pa.failed_lower);
+    let resweep_warning = !confirmed && (sweep_113 || had_sweep) && tight_sideways && near_382;
+    let add_trigger = if bear {
+        Some(sw_hi + sw_span * 0.14)
+    } else {
+        Some((sw_lo - sw_span * 0.14).max(price * 0.5))
+    };
 
     // S/R Flip invariant: broken boundaries flip roles and support strictly stays below resistance.
     let (mut sup, mut res) = match (bear, confirmed) {
@@ -1003,24 +1340,46 @@ fn eval_execution(
 
     let (dir_w, brk_w, rail_w, chase_w) = if bear { ("偏空", "跌破", "下沿", "追空") } else { ("偏多", "突破", "上沿", "追高") };
     let (exec_bias, caution, tag, summary) = if confirmed {
-        (consensus, false, format!("已{brk_w}·信号确认"), format!("{period} 已收盘{brk_w} {}，顺势目标 {}（认错位 {}）", chart::price(boundary), chart::price(target_1), chart::price(invalidation)))
+        (consensus, false, format!("已{brk_w}·信号确认"), format!("{period} 已收盘{brk_w} {}，看 {} → {}（认错 {}）", chart::price(boundary), chart::price(target_1), chart::price(target_2), chart::price(invalidation)))
     } else if live_pending {
         (Bias::Neutral, true, format!("刚破{rail_w}·等收盘"), format!("盘中刚穿破 {}，先等这根 {period} 收盘防假动作", chart::price(boundary)))
+    } else if resweep_warning {
+        (Bias::Neutral, true, if bear { "横盘防二次扫高".into() } else { "横盘防二次扫低".into() }, format!("0.382（{}）附近横盘止跌，警惕主力二次扫损后再加速", chart::price(fib_382)))
     } else if chase_warning {
         (Bias::Neutral, true, format!("离{rail_w}太近·别{chase_w}"), format!("虽然{dir_w}但现价离{rail_w} {} 太近，别{chase_w}，等回踩或确认", chart::price(boundary)))
     } else {
-        (consensus, false, format!("等{brk_w}再出手"), format!("等 {period} 收盘{brk_w} {} 再跟进，盈亏比约 {rr:.1}:1", chart::price(trigger)))
+        (consensus, false, format!("等{brk_w}再出手"), format!("等 {period} 收盘{brk_w} {} 再首仓5%跟进，盈亏比约 {rr:.1}:1", chart::price(trigger)))
     };
 
     let scenario_a_text = if confirmed {
-        format!("已确认{brk_w}{rail_w} → 第一目标 {}，延伸看 {}（跌/涨破 {} 认错）", chart::price(target_1), chart::price(target_2), chart::price(invalidation))
+        format!("已确认{brk_w}{rail_w} → 0.382/一目标 {} · 0.618/二目标 {}（认错 {}）", chart::price(target_1), chart::price(target_2), chart::price(invalidation))
     } else {
-        format!("{period} 放量收盘{brk_w} {} 再顺势跟进 → 看 {} → {}", chart::price(trigger), chart::price(target_1), chart::price(target_2))
+        format!("{period} 收盘{brk_w} {} 试仓5% → 看 {} / {}（中轴 {}）", chart::price(trigger), chart::price(target_1), chart::price(target_2), chart::price(chan_mid))
     };
-    let (scenario_b_label, scenario_b_text) = if bear {
-        ("走反怎么办".into(), format!("如果守住 {} 并站回 {} → 跌不动了，反弹先看 {}", chart::price(pa.lower), chart::price(reclaim), chart::price(recent_hi.max(chan_res))))
+    let (scenario_b_label, scenario_b_text) = if resweep_warning {
+        if bear {
+            (
+                "剧本B·防扫高".into(),
+                format!(
+                    "0.382（{}）横盘不破先减仓，防二次扫高至 {} 猎杀止损后再摔落",
+                    chart::price(fib_382),
+                    chart::price(add_trigger.unwrap_or(invalidation))
+                ),
+            )
+        } else {
+            (
+                "剧本B·防扫低".into(),
+                format!(
+                    "0.382（{}）横盘不破先减仓，防二次下探 {} 扫损拉回后再拉升",
+                    chart::price(fib_382),
+                    chart::price(add_trigger.unwrap_or(invalidation))
+                ),
+            )
+        }
+    } else if bear {
+        ("走反怎么办".into(), format!("若守住 {} 并站回 {} → 防二次扫高至 {}，先控仓不硬扛", chart::price(pa.lower), chart::price(reclaim), chart::price(recent_hi.max(chan_res))))
     } else {
-        ("走反怎么办".into(), format!("如果冲高回落跌破 {} → 防假突破，退守支撑 {}", chart::price(reclaim), chart::price(recent_lo.min(chan_sup))))
+        ("走反怎么办".into(), format!("若冲高回落跌破 {} → 防假突破，退守支撑 {}", chart::price(reclaim), chart::price(recent_lo.min(chan_sup))))
     };
 
     (
@@ -1029,7 +1388,7 @@ fn eval_execution(
             caution,
             tag,
             summary,
-            detail: format!("区间 {:.0}% 处 · 止损参考 {} · 盈亏比 {rr:.1}:1", pos * 100.0, chart::price(invalidation)),
+            detail: format!("区间 {:.0}% · 0.382 {} / 0.618 {} · 盈亏比 {rr:.1}:1", pos * 100.0, chart::price(fib_382), chart::price(fib_618)),
         },
         ExecutionPlan {
             scenario_a_label: format!("顺势怎么做({dir_w})"),
@@ -1043,6 +1402,13 @@ fn eval_execution(
             rr_ratio: Some(rr),
             chase_warning,
             live_break_pending: live_pending,
+            resweep_warning,
+            sizing: PositionSizing {
+                probe_pct: 5.0,
+                add_pct: 5.0,
+                max_pct: 30.0,
+                add_trigger,
+            },
         },
     )
 }
@@ -1280,5 +1646,47 @@ mod tests {
         assert_eq!(rep.bias, Bias::Down);
         assert!(rep.aligned >= 2);
         assert!(rep.plan.support.unwrap() < rep.plan.resistance.unwrap());
+    }
+
+    #[test]
+    fn context_detects_log_macro_confluence_and_funding_flip() {
+        let mut bars = Vec::new();
+        for i in 0..40 {
+            let p = 70_000.0 + i as f64 * 180.0 + ((i % 4) as f64 - 1.5) * 200.0;
+            bars.push(mk_bar(i, p - 150.0, p + 400.0, p - 350.0, p, 20_000.0));
+        }
+        let wy = wyckoff::read(&bars);
+        let last_price = bars.last().unwrap().close;
+        let deriv = DerivativesSnapshot {
+            source: "Gate".into(),
+            funding_rate: 0.000036,
+            recent_rates: vec![0.000036, -0.000034, -0.000071],
+            open_interest_usd: Some(1_600_000_000.0),
+            updated_stamp: 0,
+        };
+        let ctx = AnalysisContext {
+            macro_bias: Some(Bias::Down),
+            macro_channel: Some(MacroChannel {
+                upper: last_price * 1.005,
+                mid: last_price * 0.85,
+                lower: last_price * 0.72,
+                descending: true,
+            }),
+            macro_period: "日K",
+            derivatives: Some(&deriv),
+            use_log: true,
+        };
+        let rep = analyze_with_context(&bars, &wy, &ctx, "4H").expect("ctx report");
+        assert!(
+            rep.macro_confluence.as_deref().is_some_and(|s| s.contains("日K对数下降通道上轨")),
+            "expected macro log upper rail confluence, got {:?}",
+            rep.macro_confluence
+        );
+        let (tag, bias, caution) = rep.derivatives_tag.expect("funding tag");
+        assert!(tag.contains("费率负转正"), "unexpected funding tag: {tag}");
+        assert_eq!(bias, Bias::Down);
+        assert!(caution);
+        assert_eq!(rep.plan.sizing.probe_pct, 5.0);
+        assert_eq!(rep.plan.sizing.max_pct, 30.0);
     }
 }

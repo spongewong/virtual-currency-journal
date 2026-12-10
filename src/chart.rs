@@ -15,9 +15,61 @@ const EMA_STYLES: [(usize, Color32, f32); 4] = [
 const SUPPORT: Color32 = Color32::from_rgb(90, 229, 176);
 const RESISTANCE: Color32 = Color32::from_rgb(244, 116, 158);
 const VOL_MA_COLOR: Color32 = Color32::from_rgb(192, 174, 255);
+const WOLFE_WHITE: Color32 = Color32::from_rgb(255, 255, 255);
+const EPA_PINK: Color32 = Color32::from_rgb(244, 114, 182);
+const CHANNEL_GOLD: Color32 = Color32::from_rgb(245, 196, 108);
 const MIN_BARS: usize = 12;
 const MAX_BARS: usize = 240;
 const DEFAULT_BARS: usize = 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StructureLayers {
+    pub wyckoff_box: bool,
+    pub channel: bool,
+    pub fvg: bool,
+    pub broadening: bool,
+    pub wolfe_wave: bool,
+    pub epa_target: bool,
+}
+
+impl Default for StructureLayers {
+    fn default() -> Self {
+        Self {
+            wyckoff_box: true,
+            channel: true,
+            fvg: true,
+            broadening: true,
+            wolfe_wave: true,
+            epa_target: true,
+        }
+    }
+}
+
+impl StructureLayers {
+    pub const TOTAL: usize = 6;
+
+    pub fn active_count(self) -> usize {
+        usize::from(self.wyckoff_box)
+            + usize::from(self.channel)
+            + usize::from(self.fvg)
+            + usize::from(self.broadening)
+            + usize::from(self.wolfe_wave)
+            + usize::from(self.epa_target)
+    }
+
+    pub fn any(self) -> bool {
+        self.active_count() > 0
+    }
+
+    pub fn set_all(&mut self, value: bool) {
+        self.wyckoff_box = value;
+        self.channel = value;
+        self.fvg = value;
+        self.broadening = value;
+        self.wolfe_wave = value;
+        self.epa_target = value;
+    }
+}
 
 pub fn draw_fullscreen_cursor(ctx: &egui::Context) {
     let pointer = ctx.input(|input| input.focused.then(|| input.pointer.hover_pos()).flatten());
@@ -64,6 +116,7 @@ pub struct Chart {
     cached_synthesis: Option<analysis::Synthesis>,
     cached_reports: HashMap<analysis::Method, Vec<String>>,
     cached_overlay: patterns::StructureOverlay,
+    overlay_log_scale: bool,
     cached_wyckoff_box: Option<(usize, usize, f64, f64)>,
     source: String,
     bars: usize,
@@ -84,6 +137,7 @@ impl Default for Chart {
             cached_synthesis: None,
             cached_reports: HashMap::new(),
             cached_overlay: patterns::StructureOverlay::default(),
+            overlay_log_scale: false,
             cached_wyckoff_box: None,
             source: String::new(),
             bars: DEFAULT_BARS,
@@ -98,6 +152,27 @@ impl Default for Chart {
 impl Chart {
     pub fn source(&self) -> &str {
         &self.source
+    }
+
+    pub fn layer_status(&self) -> (bool, bool, bool, bool, bool) {
+        (
+            self.cached_wyckoff_box.is_some(),
+            self.cached_overlay.channel.is_some(),
+            !self.cached_overlay.fvgs.is_empty(),
+            self.cached_overlay.broadening.is_some(),
+            self.cached_overlay.wolfe.is_some(),
+        )
+    }
+
+    pub fn ensure_overlay_scale(&mut self, log_scale: bool) {
+        if self.overlay_log_scale == log_scale {
+            return;
+        }
+        self.overlay_log_scale = log_scale;
+        let closed = &self.candles[..self.candles.len().saturating_sub(1)];
+        if closed.len() >= 20 {
+            self.cached_overlay = patterns::detect_overlay_scaled(closed, log_scale);
+        }
     }
 
     pub fn clear(&mut self) {
@@ -156,7 +231,7 @@ impl Chart {
             self.closed_key = next_key;
             self.cached_synthesis = None;
             self.cached_reports.clear();
-            self.cached_overlay = patterns::detect_overlay(closed);
+            self.cached_overlay = patterns::detect_overlay_scaled(closed, self.overlay_log_scale);
             self.cached_wyckoff_box = wyckoff::range_window(closed);
         }
     }
@@ -242,6 +317,7 @@ impl Chart {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         canvas: &Board,
@@ -249,7 +325,8 @@ impl Chart {
         pointer: Option<Pos2>,
         empty: bool,
         period: Period,
-        show_structure: bool,
+        layers: StructureLayers,
+        log_scale: bool,
     ) {
         let time_format = period.time_format();
         let font = FontId::proportional(10.0);
@@ -300,13 +377,54 @@ impl Chart {
         if cursor_x < plot.right() - 90.0 {
             canvas.text(cursor_x + 4.0, 60.0, "支撑", 9.8, SUPPORT);
             canvas.text(cursor_x + 34.0, 60.0, "压力", 9.8, RESISTANCE);
-            if show_structure && cursor_x < plot.right() - 165.0 {
-                if self.cached_overlay.wolfe.is_some() {
-                    canvas.text(cursor_x + 68.0, 60.0, "沃尔夫/EPA", 9.8, crate::ACCENT_AMBER);
-                } else if self.cached_overlay.broadening.is_some() {
-                    canvas.text(cursor_x + 68.0, 60.0, "扩散楔形", 9.8, crate::ACCENT_CYAN);
-                } else if self.cached_wyckoff_box.is_some() {
-                    canvas.text(cursor_x + 68.0, 60.0, "威科夫箱体", 9.8, crate::ACCENT_LAVENDER);
+            let mut lx = cursor_x + 68.0;
+            for (enabled, has_data, label, color, step) in [
+                (
+                    layers.wyckoff_box,
+                    self.cached_wyckoff_box.is_some(),
+                    "箱体",
+                    crate::ACCENT_LAVENDER,
+                    32.0,
+                ),
+                (
+                    layers.channel,
+                    self.cached_overlay.channel.is_some(),
+                    "通道中轴",
+                    CHANNEL_GOLD,
+                    50.0,
+                ),
+                (
+                    layers.fvg,
+                    !self.cached_overlay.fvgs.is_empty(),
+                    "FVG",
+                    GAIN,
+                    30.0,
+                ),
+                (
+                    layers.broadening,
+                    self.cached_overlay.broadening.is_some(),
+                    "扩散楔形",
+                    crate::ACCENT_CYAN,
+                    50.0,
+                ),
+                (
+                    layers.wolfe_wave,
+                    self.cached_overlay.wolfe.is_some(),
+                    "沃尔夫1-5",
+                    WOLFE_WHITE,
+                    56.0,
+                ),
+                (
+                    layers.epa_target,
+                    self.cached_overlay.wolfe.is_some(),
+                    "1-4 EPA",
+                    EPA_PINK,
+                    48.0,
+                ),
+            ] {
+                if enabled && has_data && lx + step < plot.right() {
+                    canvas.text(lx, 60.0, label, 9.8, color);
+                    lx += step;
                 }
             }
         }
@@ -371,12 +489,34 @@ impl Chart {
             high = high.max(level);
         }
         let padding = ((high - low) * 0.08).max(high * 0.00001).max(1e-12);
-        low -= padding;
-        high += padding;
+        let lin_low = low - padding;
+        let lin_high = high + padding;
+        let log_active = log_scale && low > 0.0 && high > low;
+        let (ln_low, ln_high) = if log_active {
+            let l0 = low.max(1e-12).ln();
+            let l1 = high.max(low * 1.0001).ln();
+            let lp = ((l1 - l0) * 0.08).max(1e-4);
+            (l0 - lp, l1 + lp)
+        } else {
+            (0.0, 1.0)
+        };
         let width = plot.width() / visible.len() as f32;
         let x = |i: usize| plot.left() + (i as f32 + 0.5) * width;
         let y = |value: f64| {
-            candle_rect.bottom() - ((value - low) / (high - low)) as f32 * candle_rect.height()
+            let ratio = if log_active {
+                (value.max(1e-12).ln() - ln_low) / (ln_high - ln_low)
+            } else {
+                (value - lin_low) / (lin_high - lin_low)
+            };
+            candle_rect.bottom() - ratio as f32 * candle_rect.height()
+        };
+        let price_at_y = |py: f32| {
+            let ratio = ((candle_rect.bottom() - py) / candle_rect.height()) as f64;
+            if log_active {
+                (ln_low + ratio * (ln_high - ln_low)).clamp(-30.0, 30.0).exp()
+            } else {
+                lin_low + ratio * (lin_high - lin_low)
+            }
         };
 
         // Recessed frosted-glass chart container with smooth concentric corners.
@@ -391,7 +531,12 @@ impl Chart {
 
         // 4 horizontal price gridlines + right price axis.
         for i in 0..=4 {
-            let value = low + (high - low) * f64::from(i) / 4.0;
+            let t = f64::from(i) / 4.0;
+            let value = if log_active {
+                (ln_low + (ln_high - ln_low) * t).exp()
+            } else {
+                lin_low + (lin_high - lin_low) * t
+            };
             let level_y = y(value);
             painter.hline(
                 plot.x_range(),
@@ -473,6 +618,64 @@ impl Chart {
             painter.add(egui::Shape::mesh(mesh));
         }
 
+        // Unmitigated FVG Gaps drawn underneath candlesticks as clean hollow dashed void bands.
+        let x_global = |g: usize| plot.left() + (g as f32 - first as f32 + 0.5) * width;
+        if layers.fvg {
+            let live_bar = self.candles.last();
+            for zone in &self.cached_overlay.fvgs {
+                if zone.start_idx >= end {
+                    continue;
+                }
+                let mut top = zone.top;
+                let mut bottom = zone.bottom;
+                if let Some(live) = live_bar {
+                    if zone.bullish {
+                        top = top.min(live.low);
+                    } else {
+                        bottom = bottom.max(live.high);
+                    }
+                }
+                if top <= bottom {
+                    continue;
+                }
+                let x0 = x_global(zone.start_idx).max(plot.left());
+                let x1 = plot.right();
+                let y_top = y(top);
+                let y_bot = y(bottom);
+                let base_c = if zone.bullish { GAIN } else { LOSS };
+                let rect = Rect::from_min_max(pos2(x0, y_top), pos2(x1, y_bot));
+                painter.rect_filled(
+                    rect,
+                    2.0,
+                    Color32::from_rgba_unmultiplied(base_c.r(), base_c.g(), base_c.b(), 11),
+                );
+                let border = Stroke::new(
+                    1.0_f32,
+                    Color32::from_rgba_unmultiplied(base_c.r(), base_c.g(), base_c.b(), 145),
+                );
+                painter.extend(egui::Shape::dashed_line(
+                    &[pos2(x0, y_top), pos2(x1, y_top)],
+                    border,
+                    4.0,
+                    3.0,
+                ));
+                painter.extend(egui::Shape::dashed_line(
+                    &[pos2(x0, y_bot), pos2(x1, y_bot)],
+                    border,
+                    4.0,
+                    3.0,
+                ));
+                painter.line_segment([pos2(x0, y_top), pos2(x0, y_bot)], border);
+                painter.text(
+                    pos2(x1 - 6.0, 0.5 * (y_top + y_bot)),
+                    Align2::RIGHT_CENTER,
+                    format!("FVG 缺口 {}–{}", price(bottom), price(top)),
+                    FontId::proportional(8.8),
+                    Color32::from_rgba_unmultiplied(base_c.r(), base_c.g(), base_c.b(), 210),
+                );
+            }
+        }
+
         // Candlesticks.
         let body_width = (width * 0.68).clamp(1.0, 15.0);
         for (i, bar) in visible.iter().enumerate() {
@@ -543,124 +746,229 @@ impl Chart {
             }
         }
 
-        // Optional structural overlay: Wyckoff box, Broadening Wedge rails, and Wolfe Wave 1-2-3-4-5 + 1-4 EPA.
-        if show_structure {
-            let x_global = |g: usize| plot.left() + (g as f32 - first as f32 + 0.5) * width;
-            if let Some((b0, b1, ice, creek)) = self.cached_wyckoff_box {
-                if b1 >= first && b0 < end {
-                    let x0 = x_global(b0).max(plot.left());
-                    let x1 = x_global(b1).min(plot.right());
-                    let y_top = y(creek);
-                    let y_bot = y(ice);
-                    let box_rect = Rect::from_min_max(pos2(x0, y_top), pos2(x1, y_bot));
-                    painter.rect_filled(
-                        box_rect,
-                        3.0,
-                        Color32::from_rgba_unmultiplied(138, 118, 252, 16),
-                    );
-                    let stroke = Stroke::new(
-                        (1.0 / pixels).max(0.9),
-                        Color32::from_rgba_unmultiplied(192, 174, 255, 130),
-                    );
-                    painter.line_segment([pos2(x0, y_top), pos2(x1, y_top)], stroke);
-                    painter.line_segment([pos2(x0, y_bot), pos2(x1, y_bot)], stroke);
-                    painter.text(
-                        pos2(x0 + 4.0, y_top - 2.0),
-                        Align2::LEFT_BOTTOM,
-                        format!("Creek {}", price(creek)),
-                        FontId::proportional(9.0),
-                        crate::ACCENT_LAVENDER,
-                    );
-                    painter.text(
-                        pos2(x0 + 4.0, y_bot + 2.0),
-                        Align2::LEFT_TOP,
-                        format!("Ice {}", price(ice)),
-                        FontId::proportional(9.0),
-                        crate::ACCENT_LAVENDER,
-                    );
+        // Optional structural overlays (each layer can be toggled independently or combined).
+        if layers.any() {
+            // 1) Wyckoff Box (Creek / Ice)
+            if layers.wyckoff_box {
+                if let Some((b0, b1, ice, creek)) = self.cached_wyckoff_box {
+                    if b1 >= first && b0 < end {
+                        let x0 = x_global(b0).max(plot.left());
+                        let x1 = x_global(b1).min(plot.right());
+                        let y_top = y(creek);
+                        let y_bot = y(ice);
+                        let box_rect = Rect::from_min_max(pos2(x0, y_top), pos2(x1, y_bot));
+                        painter.rect_filled(
+                            box_rect,
+                            3.0,
+                            Color32::from_rgba_unmultiplied(138, 118, 252, 16),
+                        );
+                        let stroke = Stroke::new(
+                            (1.0 / pixels).max(0.9),
+                            Color32::from_rgba_unmultiplied(192, 174, 255, 130),
+                        );
+                        painter.line_segment([pos2(x0, y_top), pos2(x1, y_top)], stroke);
+                        painter.line_segment([pos2(x0, y_bot), pos2(x1, y_bot)], stroke);
+                        painter.text(
+                            pos2(x0 + 4.0, y_top - 2.0),
+                            Align2::LEFT_BOTTOM,
+                            format!("Creek {}", price(creek)),
+                            FontId::proportional(9.0),
+                            crate::ACCENT_LAVENDER,
+                        );
+                        painter.text(
+                            pos2(x0 + 4.0, y_bot + 2.0),
+                            Align2::LEFT_TOP,
+                            format!("Ice {}", price(ice)),
+                            FontId::proportional(9.0),
+                            crate::ACCENT_LAVENDER,
+                        );
+                    }
                 }
             }
-            if let Some(ref wedge) = self.cached_overlay.broadening {
-                let rail_color = Color32::from_rgba_unmultiplied(98, 200, 245, 210);
-                let stroke = Stroke::new((1.5 / pixels).max(1.2), rail_color);
-                let (ux0, uy0, ux1, uy1) = wedge.upper_line;
-                let (lx0, ly0, lx1, ly1) = wedge.lower_line;
-                if ux1 >= first || lx1 >= first {
-                    painter.line_segment(
-                        [pos2(x_global(ux0), y(uy0)), pos2(x_global(ux1), y(uy1))],
-                        stroke,
-                    );
-                    painter.line_segment(
-                        [pos2(x_global(lx0), y(ly0)), pos2(x_global(lx1), y(ly1))],
-                        stroke,
-                    );
-                    painter.text(
-                        pos2(x_global(ux1).min(plot.right() - 4.0), y(uy1) - 3.0),
-                        Align2::RIGHT_BOTTOM,
-                        format!("扩散上轨 {}", price(uy1)),
-                        FontId::proportional(9.2),
-                        crate::ACCENT_CYAN,
-                    );
-                    painter.text(
-                        pos2(x_global(lx1).min(plot.right() - 4.0), y(ly1) + 3.0),
-                        Align2::RIGHT_TOP,
-                        format!("扩散下轨 {}", price(ly1)),
-                        FontId::proportional(9.2),
-                        crate::ACCENT_CYAN,
-                    );
+
+            // 1.8) Parallel Trend Channel (solid upper/lower rails + 50% dashed midline)
+            if layers.channel {
+                if let Some(ref ch) = self.cached_overlay.channel {
+                    if ch.end_idx >= first && ch.start_idx < end {
+                        let p_u0 = pos2(x_global(ch.start_idx), y(ch.upper_start));
+                        let p_u1 = pos2(x_global(ch.end_idx), y(ch.upper_end));
+                        let p_m0 = pos2(x_global(ch.start_idx), y(ch.mid_start));
+                        let p_m1 = pos2(x_global(ch.end_idx), y(ch.mid_end));
+                        let p_l0 = pos2(x_global(ch.start_idx), y(ch.lower_start));
+                        let p_l1 = pos2(x_global(ch.end_idx), y(ch.lower_end));
+                        let rail_stroke = Stroke::new(
+                            (1.6 / pixels).max(1.3),
+                            Color32::from_rgba_unmultiplied(245, 196, 108, 215),
+                        );
+                        let mid_stroke = Stroke::new(
+                            (1.2 / pixels).max(1.0),
+                            Color32::from_rgba_unmultiplied(245, 196, 108, 155),
+                        );
+                        painter.line_segment([p_u0, p_u1], rail_stroke);
+                        painter.line_segment([p_l0, p_l1], rail_stroke);
+                        painter.extend(egui::Shape::dashed_line(&[p_m0, p_m1], mid_stroke, 6.0, 4.0));
+                        let mode_tag = if ch.log_fitted { "对数" } else { "" };
+                        let right_x = p_u1.x.min(plot.right() - 4.0);
+                        painter.text(
+                            pos2(right_x, p_u1.y - 3.0),
+                            Align2::RIGHT_BOTTOM,
+                            format!("{mode_tag}通道上轨 {}", price(ch.upper_end)),
+                            FontId::proportional(9.0),
+                            CHANNEL_GOLD,
+                        );
+                        painter.text(
+                            pos2(right_x, p_m1.y - 2.0),
+                            Align2::RIGHT_BOTTOM,
+                            format!("中轴 {}", price(ch.mid_end)),
+                            FontId::proportional(8.8),
+                            Color32::from_rgba_unmultiplied(245, 196, 108, 195),
+                        );
+                        painter.text(
+                            pos2(right_x, p_l1.y + 3.0),
+                            Align2::RIGHT_TOP,
+                            format!("{mode_tag}通道下轨 {}", price(ch.lower_end)),
+                            FontId::proportional(9.0),
+                            CHANNEL_GOLD,
+                        );
+                    }
                 }
             }
+
+            // 2) Broadening Wedge upper & lower diverging rails
+            if layers.broadening {
+                if let Some(ref wedge) = self.cached_overlay.broadening {
+                    let rail_color = Color32::from_rgba_unmultiplied(98, 200, 245, 210);
+                    let stroke = Stroke::new((1.5 / pixels).max(1.2), rail_color);
+                    let (ux0, uy0, ux1, uy1) = wedge.upper_line;
+                    let (lx0, ly0, lx1, ly1) = wedge.lower_line;
+                    if ux1 >= first || lx1 >= first {
+                        painter.line_segment(
+                            [pos2(x_global(ux0), y(uy0)), pos2(x_global(ux1), y(uy1))],
+                            stroke,
+                        );
+                        painter.line_segment(
+                            [pos2(x_global(lx0), y(ly0)), pos2(x_global(lx1), y(ly1))],
+                            stroke,
+                        );
+                        painter.text(
+                            pos2(x_global(ux1).min(plot.right() - 4.0), y(uy1) - 3.0),
+                            Align2::RIGHT_BOTTOM,
+                            format!("扩散上轨 {}", price(uy1)),
+                            FontId::proportional(9.2),
+                            crate::ACCENT_CYAN,
+                        );
+                        painter.text(
+                            pos2(x_global(lx1).min(plot.right() - 4.0), y(ly1) + 3.0),
+                            Align2::RIGHT_TOP,
+                            format!("扩散下轨 {}", price(ly1)),
+                            FontId::proportional(9.2),
+                            crate::ACCENT_CYAN,
+                        );
+                    }
+                }
+            }
+
+            // 3) Wolfe Wave 1-2-3-4-5 (white dots + 3px translucent white dashed 1->2->3->4->5 connectors + 1-3/2-4 rails)
+            // 4) 1-4 EPA target ray (pink dots + 3px translucent pink dashed line from P1 through P4 to EPA)
             if let Some(ref w) = self.cached_overlay.wolfe {
-                let rail_color = if w.bullish {
-                    Color32::from_rgba_unmultiplied(90, 229, 176, 195)
-                } else {
-                    Color32::from_rgba_unmultiplied(244, 116, 158, 195)
-                };
-                let rail_stroke = Stroke::new((1.3 / pixels).max(1.1), rail_color);
                 let (a0, ay0, a1, ay1) = w.line_13;
                 let (b0, by0, b1, by1) = w.line_24;
                 let (e0, ey0, e1, ey1) = w.epa_line;
-                if a1 >= first {
-                    painter.line_segment(
-                        [pos2(x_global(a0), y(ay0)), pos2(x_global(a1), y(ay1))],
-                        rail_stroke,
-                    );
-                    painter.line_segment(
-                        [pos2(x_global(b0), y(by0)), pos2(x_global(b1), y(by1))],
-                        rail_stroke,
-                    );
-                    painter.extend(egui::Shape::dashed_line(
-                        &[pos2(x_global(e0), y(ey0)), pos2(x_global(e1), y(ey1))],
-                        Stroke::new((1.4 / pixels).max(1.2), crate::ACCENT_AMBER),
-                        5.0,
-                        4.0,
-                    ));
-                    for (k, &(idx, val)) in w.points.iter().enumerate() {
-                        if idx < first || idx >= end {
-                            continue;
+                if a1 >= first || e1 >= first {
+                    if layers.wolfe_wave {
+                        let rail_color = Color32::from_rgba_unmultiplied(255, 255, 255, 115);
+                        let rail_stroke = Stroke::new((1.3 / pixels).max(1.1), rail_color);
+                        painter.line_segment(
+                            [pos2(x_global(a0), y(ay0)), pos2(x_global(a1), y(ay1))],
+                            rail_stroke,
+                        );
+                        painter.line_segment(
+                            [pos2(x_global(b0), y(by0)), pos2(x_global(b1), y(by1))],
+                            rail_stroke,
+                        );
+
+                        // 3px white dashed zigzag connecting 1 -> 2 -> 3 -> 4 -> 5
+                        let zig_stroke = Stroke::new(
+                            3.0_f32,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 215),
+                        );
+                        for pair in w.points.windows(2) {
+                            let p_from = pos2(x_global(pair[0].0), y(pair[0].1));
+                            let p_to = pos2(x_global(pair[1].0), y(pair[1].1));
+                            painter.extend(egui::Shape::dashed_line(
+                                &[p_from, p_to],
+                                zig_stroke,
+                                7.0,
+                                4.5,
+                            ));
                         }
-                        let pt = pos2(x_global(idx), y(val));
-                        let is_top = if w.bullish { k % 2 == 1 } else { k % 2 == 0 };
-                        let badge = pt + vec2(0.0, if is_top { -11.0 } else { 11.0 });
-                        painter.circle_filled(badge, 6.5, crate::WELL);
-                        painter.circle_stroke(badge, 6.5, Stroke::new(1.0_f32, rail_color));
+
+                        // White dots + numbered badges at points 1..5
+                        let dot_fill = Color32::from_rgba_unmultiplied(255, 255, 255, 245);
+                        let dot_halo = Color32::from_rgba_unmultiplied(255, 255, 255, 80);
+                        for (k, &(idx, val)) in w.points.iter().enumerate() {
+                            if idx < first || idx >= end {
+                                continue;
+                            }
+                            let pt = pos2(x_global(idx), y(val));
+                            painter.circle_filled(pt, 7.0, dot_halo);
+                            painter.circle_filled(pt, 4.0, dot_fill);
+                            painter.circle_stroke(pt, 4.0, Stroke::new(1.1_f32, crate::WELL));
+
+                            let is_top = if w.bullish { k % 2 == 1 } else { k % 2 == 0 };
+                            let badge = pt + vec2(0.0, if is_top { -14.0 } else { 14.0 });
+                            painter.circle_filled(badge, 7.0, crate::WELL);
+                            painter.circle_stroke(badge, 7.0, Stroke::new(1.3_f32, WOLFE_WHITE));
+                            painter.text(
+                                badge,
+                                Align2::CENTER_CENTER,
+                                format!("{}", k + 1),
+                                FontId::proportional(9.5),
+                                WOLFE_WHITE,
+                            );
+                        }
+                    }
+
+                    if layers.epa_target {
+                        let epa_stroke = Stroke::new(
+                            3.0_f32,
+                            Color32::from_rgba_unmultiplied(244, 114, 182, 220),
+                        );
+                        let p1 = pos2(x_global(e0), y(ey0));
+                        let p4 = pos2(x_global(w.points[3].0), y(w.points[3].1));
+                        let raw_end = pos2(x_global(e1), y(ey1));
+                        // Clamp visual endpoint inside plot right edge along the exact 1->4 ray so the
+                        // pink target dot and EPA label are always clearly visible on screen.
+                        let p_end = if raw_end.x > plot.right() - 10.0 && (raw_end.x - p1.x).abs() > 1.0 {
+                            let t = ((plot.right() - 10.0) - p1.x) / (raw_end.x - p1.x);
+                            pos2(plot.right() - 10.0, p1.y + (raw_end.y - p1.y) * t)
+                        } else {
+                            raw_end
+                        };
+                        painter.extend(egui::Shape::dashed_line(&[p1, p_end], epa_stroke, 8.0, 5.0));
+
+                        // Pink dots with translucent halo at P1, P4, and visible EPA ray end
+                        let p_fill = Color32::from_rgba_unmultiplied(244, 114, 182, 245);
+                        let p_halo = Color32::from_rgba_unmultiplied(244, 114, 182, 85);
+                        for anchor in [p1, p4, p_end] {
+                            if anchor.x >= plot.left() - 8.0 && anchor.x <= plot.right() + 8.0 {
+                                painter.circle_filled(anchor, 7.2, p_halo);
+                                painter.circle_filled(anchor, 4.2, p_fill);
+                                painter.circle_stroke(anchor, 4.2, Stroke::new(1.1_f32, INK));
+                            }
+                        }
+
+                        let epa_x = p_end.x.clamp(plot.left() + 68.0, plot.right() - 6.0);
+                        let epa_y = (p_end.y - 12.0)
+                            .clamp(candle_rect.top() + 12.0, candle_rect.bottom() - 12.0);
                         painter.text(
-                            badge,
-                            Align2::CENTER_CENTER,
-                            format!("{}", k + 1),
-                            FontId::proportional(9.0),
-                            INK,
+                            pos2(epa_x, epa_y),
+                            Align2::RIGHT_CENTER,
+                            format!("EPA {}", price(w.epa_target)),
+                            FontId::proportional(10.0),
+                            EPA_PINK,
                         );
                     }
-                    let epa_x = x_global(e1).clamp(plot.left() + 56.0, plot.right() - 6.0);
-                    let epa_y = y(ey1).clamp(candle_rect.top() + 12.0, candle_rect.bottom() - 12.0);
-                    painter.text(
-                        pos2(epa_x, epa_y),
-                        Align2::RIGHT_CENTER,
-                        format!("EPA {}", price(w.epa_target)),
-                        FontId::proportional(9.5),
-                        crate::ACCENT_AMBER,
-                    );
                 }
             }
         }
@@ -821,8 +1129,7 @@ impl Chart {
                     3.0,
                     3.0,
                 ));
-                let cursor_price =
-                    low + ((candle_rect.bottom() - pt.y) / candle_rect.height()) as f64 * (high - low);
+                let cursor_price = price_at_y(pt.y);
                 let cp_galley = canvas.painter.layout_no_wrap(
                     price(cursor_price),
                     FontId::proportional(9.5),

@@ -31,10 +31,34 @@ pub struct BroadeningSignal {
     pub position: f64,
 }
 
+#[derive(Clone, Debug)]
+pub struct ParallelChannelSignal {
+    pub descending: bool,
+    pub log_fitted: bool,
+    pub start_idx: usize,
+    pub end_idx: usize,
+    pub upper_start: f64,
+    pub upper_end: f64,
+    pub mid_start: f64,
+    pub mid_end: f64,
+    pub lower_start: f64,
+    pub lower_end: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct FvgZone {
+    pub bullish: bool,
+    pub start_idx: usize,
+    pub top: f64,
+    pub bottom: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StructureOverlay {
     pub wolfe: Option<WolfeSignal>,
     pub broadening: Option<BroadeningSignal>,
+    pub channel: Option<ParallelChannelSignal>,
+    pub fvgs: Vec<FvgZone>,
 }
 
 #[derive(Clone, Copy)]
@@ -186,35 +210,56 @@ pub fn report(candles: &[Candle]) -> Vec<String> {
     results
 }
 
-/// Extract chartable structural overlays (Wolfe Wave 1-2-3-4-5 + EPA & Broadening Wedge)
-/// indexed in the caller's full `candles` slice coordinate space.
+/// Extract chartable structural overlays (Wolfe Wave 1-2-3-4-5 + EPA, Broadening Wedge,
+/// Parallel Channel + dashed midline, and unmitigated FVG gaps) indexed in `candles`.
 pub fn detect_overlay(candles: &[Candle]) -> StructureOverlay {
+    detect_overlay_scaled(candles, false)
+}
+
+pub fn detect_overlay_scaled(candles: &[Candle], log_scale: bool) -> StructureOverlay {
     if candles.len() < 20 {
         return StructureOverlay::default();
     }
-    let offset = candles.len().saturating_sub(180);
-    let slice = &candles[offset..];
-    let piv = pivots(slice);
-    let mut wolfe_best = [wolfe(slice, &piv, BEAR), wolfe(slice, &piv, BULL)]
-        .into_iter()
-        .flatten()
-        .filter(|w| w.state != State::Failed)
-        .max_by_key(|w| (w.state == State::Confirmed, w.state == State::Touched, w.points[4].0));
-    if let Some(ref mut w) = wolfe_best {
-        for p in &mut w.points {
-            p.0 += offset;
+    let mut wolfe_best: Option<WolfeSignal> = None;
+    for &(win, radius) in &[(180usize, 2usize), (180, 3), (240, 5), (420, 8)] {
+        if candles.len() < radius * 2 + 12 {
+            continue;
         }
-        w.line_13.0 += offset;
-        w.line_13.2 += offset;
-        w.line_24.0 += offset;
-        w.line_24.2 += offset;
-        w.epa_line.0 += offset;
-        w.epa_line.2 += offset;
+        let offset = candles.len().saturating_sub(win);
+        let slice = &candles[offset..];
+        let piv = pivots_with_radius(slice, radius);
+        let candidate = [wolfe(slice, &piv, BEAR), wolfe(slice, &piv, BULL)]
+            .into_iter()
+            .flatten()
+            .filter(|w| w.state != State::Failed)
+            .max_by_key(|w| (w.state == State::Confirmed, w.state == State::Touched, w.points[4].0));
+        if let Some(mut w) = candidate {
+            for p in &mut w.points {
+                p.0 += offset;
+            }
+            w.line_13.0 += offset;
+            w.line_13.2 += offset;
+            w.line_24.0 += offset;
+            w.line_24.2 += offset;
+            w.epa_line.0 += offset;
+            w.epa_line.2 += offset;
+            let better = wolfe_best.as_ref().is_none_or(|cur| {
+                (w.state == State::Confirmed, w.state == State::Touched, w.points[4].0)
+                    > (cur.state == State::Confirmed, cur.state == State::Touched, cur.points[4].0)
+            });
+            if better {
+                wolfe_best = Some(w);
+            }
+        }
     }
-    let broadening = detect_broadening(candles);
+    let broadening = detect_broadening_scaled(candles, log_scale);
+    let channel = detect_parallel_channel(candles, log_scale);
+    let fvgs = detect_fvgs(candles);
     StructureOverlay {
         wolfe: wolfe_best,
         broadening,
+        channel,
+        fvgs,
     }
 }
 
@@ -223,87 +268,347 @@ pub fn detect_wolfe(candles: &[Candle]) -> Option<WolfeSignal> {
     detect_overlay(candles).wolfe
 }
 
-/// Detect macro or swing Ascending/Descending Broadening Wedge (megaphone / expanding channel).
-pub fn detect_broadening(candles: &[Candle]) -> Option<BroadeningSignal> {
-    if candles.len() < 28 {
+#[inline]
+fn to_space(p: f64, log_scale: bool) -> f64 {
+    if log_scale {
+        p.max(1e-12).ln()
+    } else {
+        p
+    }
+}
+
+#[inline]
+fn from_space(y: f64, log_scale: bool) -> f64 {
+    if log_scale {
+        y.clamp(-30.0, 30.0).exp()
+    } else {
+        y
+    }
+}
+
+/// Fit an active parallel trend channel (solid upper/lower rails + 50% dashed midline)
+/// in either linear or logarithmic price coordinates.
+pub fn detect_parallel_channel(candles: &[Candle], log_scale: bool) -> Option<ParallelChannelSignal> {
+    let n = candles.len();
+    if n < 24 {
         return None;
     }
+    let mut best: Option<(f64, ParallelChannelSignal)> = None;
+    for &win in &[36usize, 56, 84, 120, 180] {
+        if win > n {
+            continue;
+        }
+        let start = n - win;
+        let slice = &candles[start..];
+        if slice.iter().any(|c| !c.high.is_finite() || !c.low.is_finite() || c.low <= 0.0 || c.high <= 0.0) {
+            continue;
+        }
+        let mid_x = (win - 1) as f64 * 0.5;
+        let (mut cov, mut var, mut bar_span_sum) = (0.0, 0.0, 0.0);
+        for (i, c) in slice.iter().enumerate() {
+            let yh = to_space(c.high, log_scale);
+            let yl = to_space(c.low, log_scale);
+            let ym = 0.5 * (yh + yl);
+            let dx = i as f64 - mid_x;
+            cov += dx * ym;
+            var += dx * dx;
+            bar_span_sum += (yh - yl).max(1e-9);
+        }
+        if var <= 0.0 {
+            continue;
+        }
+        let slope = cov / var;
+        let mut up_res: Vec<f64> = slice
+            .iter()
+            .enumerate()
+            .map(|(i, c)| to_space(c.high, log_scale) - slope * i as f64)
+            .collect();
+        let mut lo_res: Vec<f64> = slice
+            .iter()
+            .enumerate()
+            .map(|(i, c)| to_space(c.low, log_scale) - slope * i as f64)
+            .collect();
+        up_res.sort_by(f64::total_cmp);
+        lo_res.sort_by(f64::total_cmp);
+        // Robust 96th / 4th percentile envelope prevents a single spike wick from ruining the channel.
+        let hi_idx = ((win as f64 * 0.96).floor() as usize).min(win - 1);
+        let lo_idx = ((win as f64 * 0.04).ceil() as usize).min(win - 1);
+        let up_b = up_res[hi_idx];
+        let lo_b = lo_res[lo_idx];
+        let chan_w = up_b - lo_b;
+        let avg_bar_span = (bar_span_sum / win as f64).max(1e-9);
+        if chan_w < avg_bar_span * 1.4 || chan_w > avg_bar_span * 16.0 {
+            continue;
+        }
+        let inside = slice
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| {
+                let yc = to_space(c.close, log_scale);
+                let u = up_b + slope * *i as f64;
+                let l = lo_b + slope * *i as f64;
+                let tol = chan_w * 0.08;
+                yc >= l - tol && yc <= u + tol
+            })
+            .count();
+        if inside * 100 < win * 84 {
+            continue;
+        }
+        // Check that both upper and lower halves are actually visited (real channel, not one-sided curve).
+        let touch_hi = slice
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| to_space(c.high, log_scale) >= up_b + slope * *i as f64 - chan_w * 0.16)
+            .count();
+        let touch_lo = slice
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| to_space(c.low, log_scale) <= lo_b + slope * *i as f64 + chan_w * 0.16)
+            .count();
+        if touch_hi < 2 || touch_lo < 2 {
+            continue;
+        }
+        let mid_b = 0.5 * (up_b + lo_b);
+        let dx_end = (win - 1) as f64;
+        let upper_start = from_space(up_b, log_scale);
+        let upper_end = from_space(up_b + slope * dx_end, log_scale);
+        let mid_start = from_space(mid_b, log_scale);
+        let mid_end = from_space(mid_b + slope * dx_end, log_scale);
+        let lower_start = from_space(lo_b, log_scale);
+        let lower_end = from_space(lo_b + slope * dx_end, log_scale);
+        if !(upper_start > lower_start && upper_end > lower_end && lower_start > 0.0 && lower_end > 0.0) {
+            continue;
+        }
+        let compactness = chan_w / avg_bar_span;
+        let score = (inside as f64 / win as f64) * 100.0 + (win as f64).ln() * 14.0 - compactness * 3.5;
+        let sig = ParallelChannelSignal {
+            descending: slope < 0.0,
+            log_fitted: log_scale,
+            start_idx: start,
+            end_idx: n - 1,
+            upper_start,
+            upper_end,
+            mid_start,
+            mid_end,
+            lower_start,
+            lower_end,
+        };
+        if best.as_ref().is_none_or(|(s, _)| score > *s) {
+            best = Some((score, sig));
+        }
+    }
+    best.map(|(_, sig)| sig)
+}
+
+/// Detect the nearest truly unmitigated 3-candle Fair Value Gaps (FVG / 未回补失衡缺口).
+/// Any portion later touched by subsequent candle highs/lows is trimmed away so the remaining
+/// zone `[bottom, top]` from `start_idx` rightward is guaranteed pure untouched empty space.
+pub fn detect_fvgs(candles: &[Candle]) -> Vec<FvgZone> {
     let n = candles.len();
-    let radius = if n >= 200 {
-        8
-    } else if n >= 90 {
-        4
-    } else {
-        2
-    };
-    let piv = pivots_with_radius(candles, radius);
+    if n < 16 {
+        return Vec::new();
+    }
+    let lookback_start = n.saturating_sub(120);
+    let mut tr_sum = 0.0;
+    let mut tr_cnt = 0usize;
+    for w in candles[n.saturating_sub(20)..].windows(2) {
+        let tr = true_range(w[0].close, &w[1]);
+        if tr.is_finite() && tr > 0.0 {
+            tr_sum += tr;
+            tr_cnt += 1;
+        }
+    }
+    let atr = if tr_cnt > 0 { tr_sum / tr_cnt as f64 } else { 0.0 };
+    if atr <= 0.0 {
+        return Vec::new();
+    }
+    let min_gap = atr * 0.30;
+    let last_close = candles[n - 1].close;
+    let mut found = Vec::new();
+    for i in (lookback_start + 1)..(n - 1) {
+        let prev = &candles[i - 1];
+        let next = &candles[i + 1];
+        if next.low > prev.high + min_gap {
+            let bottom = prev.high;
+            let mut top = next.low;
+            for c in &candles[i + 2..] {
+                top = top.min(c.low);
+                if top <= bottom + min_gap {
+                    break;
+                }
+            }
+            if top > bottom + min_gap {
+                found.push(FvgZone {
+                    bullish: true,
+                    start_idx: i + 1,
+                    top,
+                    bottom,
+                });
+            }
+        } else if next.high + min_gap < prev.low {
+            let mut bottom = next.high;
+            let top = prev.low;
+            for c in &candles[i + 2..] {
+                bottom = bottom.max(c.high);
+                if top <= bottom + min_gap {
+                    break;
+                }
+            }
+            if top > bottom + min_gap {
+                found.push(FvgZone {
+                    bullish: false,
+                    start_idx: i + 1,
+                    top,
+                    bottom,
+                });
+            }
+        }
+    }
+    // Keep up to 3 most relevant unmitigated FVGs closest to current price.
+    found.sort_by(|a, b| {
+        let da = (0.5 * (a.top + a.bottom) - last_close).abs();
+        let db = (0.5 * (b.top + b.bottom) - last_close).abs();
+        da.total_cmp(&db)
+    });
+    found.truncate(3);
+    found
+}
+
+fn find_broadening_in_window(
+    candles: &[Candle],
+    offset: usize,
+    radius: usize,
+    log_scale: bool,
+) -> Option<BroadeningSignal> {
+    let slice = &candles[offset..];
+    if slice.len() < 24 {
+        return None;
+    }
+    let piv = pivots_with_radius(slice, radius);
     let highs: Vec<Pivot> = piv.iter().copied().filter(|p| p.high).collect();
     let lows: Vec<Pivot> = piv.iter().copied().filter(|p| !p.high).collect();
     if highs.len() < 2 || lows.len() < 2 {
         return None;
     }
-    let last_idx = n - 1;
-    let last_close = candles[last_idx].close;
+    let last_local = slice.len() - 1;
+    let last_close = slice[last_local].close;
     if !last_close.is_finite() || last_close <= 0.0 {
         return None;
     }
-    let recent_highs = &highs[highs.len().saturating_sub(4)..];
-    let recent_lows = &lows[lows.len().saturating_sub(4)..];
 
-    // Check Ascending Broadening Wedge (upper slope > lower slope > 0, diverging upward)
-    // and Descending Broadening Wedge (lower slope < upper slope < 0, diverging downward).
-    let (h1, h2) = (recent_highs[0], *recent_highs.last()?);
-    let (l1, l2) = (recent_lows[0], *recent_lows.last()?);
-    if h2.index <= h1.index + 3 || l2.index <= l1.index + 3 {
+    // Search outer pivot pairs (not just the very last pivot, which may be a lower-high bounce
+    // after touching the upper rail—exactly like BTC 2026-09 $87k after 2025-10 $126k!).
+    let mut best: Option<(f64, BroadeningSignal)> = None;
+    let h_slice = &highs[highs.len().saturating_sub(8)..];
+    let l_slice = &lows[lows.len().saturating_sub(8)..];
+    for i in 0..h_slice.len() {
+        for j in (i + 1)..h_slice.len() {
+            let (h1, h2) = (h_slice[i], h_slice[j]);
+            if h2.index <= h1.index + 3 {
+                continue;
+            }
+            let h1_y = to_space(h1.price, log_scale);
+            let h2_y = to_space(h2.price, log_scale);
+            let up_slope = (h2_y - h1_y) / (h2.index - h1.index) as f64;
+            for a in 0..l_slice.len() {
+                for b in (a + 1)..l_slice.len() {
+                    let (l1, l2) = (l_slice[a], l_slice[b]);
+                    if l2.index <= l1.index + 3 {
+                        continue;
+                    }
+                    let l1_y = to_space(l1.price, log_scale);
+                    let l2_y = to_space(l2.price, log_scale);
+                    let lo_slope = (l2_y - l1_y) / (l2.index - l1.index) as f64;
+                    let ascending = up_slope > 0.0 && lo_slope > 0.0 && up_slope > lo_slope * 1.20;
+                    let descending = up_slope < 0.0 && lo_slope < 0.0 && lo_slope < up_slope * 1.20;
+                    if !ascending && !descending {
+                        continue;
+                    }
+                    let start_x = h1.index.min(l1.index);
+                    let end_anchor = h2.index.max(l2.index);
+                    let span = end_anchor.saturating_sub(start_x);
+                    if span < 12 || last_local.saturating_sub(end_anchor) > span.max(24) {
+                        continue;
+                    }
+                    let eval_up_y = |x: usize| h1_y + up_slope * (x as f64 - h1.index as f64);
+                    let eval_lo_y = |x: usize| l1_y + lo_slope * (x as f64 - l1.index as f64);
+                    let (up_start_y, lo_start_y) = (eval_up_y(start_x), eval_lo_y(start_x));
+                    let (up_now_y, lo_now_y) = (eval_up_y(last_local), eval_lo_y(last_local));
+                    if up_start_y <= lo_start_y || up_now_y <= lo_now_y {
+                        continue;
+                    }
+                    let widen_ratio = (up_now_y - lo_now_y) / (up_start_y - lo_start_y);
+                    if widen_ratio < 1.18 {
+                        continue;
+                    }
+                    let (up_now, lo_now) = (from_space(up_now_y, log_scale), from_space(lo_now_y, log_scale));
+                    if lo_now <= 0.0 || up_now <= lo_now {
+                        continue;
+                    }
+                    let window = &slice[start_x..=last_local];
+                    let inside = window
+                        .iter()
+                        .enumerate()
+                        .filter(|(k, bar)| {
+                            let x = start_x + k;
+                            let u = eval_up_y(x);
+                            let l = eval_lo_y(x);
+                            let tol = (u - l) * 0.10;
+                            let c = to_space(bar.close, log_scale);
+                            c >= l - tol && c <= u + tol
+                        })
+                        .count();
+                    if inside * 100 < window.len() * 78 {
+                        continue;
+                    }
+                    let containment = inside as f64 / window.len() as f64;
+                    let score = containment * 100.0 + (window.len() as f64).ln() * 12.0;
+                    let pos = ((to_space(last_close, log_scale) - lo_now_y) / (up_now_y - lo_now_y))
+                        .clamp(0.0, 1.0);
+                    let sig = BroadeningSignal {
+                        ascending,
+                        upper_line: (offset + h1.index, h1.price, offset + last_local, up_now),
+                        lower_line: (offset + l1.index, l1.price, offset + last_local, lo_now),
+                        upper_now: up_now,
+                        lower_now: lo_now,
+                        position: pos,
+                    };
+                    if best.as_ref().is_none_or(|(s, _)| score > *s) {
+                        best = Some((score, sig));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, sig)| sig)
+}
+
+/// Detect macro or swing Ascending/Descending Broadening Wedge (megaphone / expanding channel).
+pub fn detect_broadening(candles: &[Candle]) -> Option<BroadeningSignal> {
+    detect_broadening_scaled(candles, false)
+}
+
+pub fn detect_broadening_scaled(candles: &[Candle], log_scale: bool) -> Option<BroadeningSignal> {
+    if candles.len() < 24 {
         return None;
     }
-    let span = h2.index.max(l2.index).saturating_sub(h1.index.min(l1.index));
-    if span < 12 || last_idx.saturating_sub(h2.index.max(l2.index)) > span {
-        return None;
+    let n = candles.len();
+    // Try swing scale (recent 160 bars) AND macro scale (full history) so both small and large
+    // timeframes detect active broadening wedges reliably.
+    let mut configs: Vec<(usize, usize)> = Vec::new();
+    if n >= 200 {
+        configs.push((0, (n / 35).clamp(8, 16)));
     }
-    let up_slope = (h2.price - h1.price) / (h2.index - h1.index) as f64;
-    let lo_slope = (l2.price - l1.price) / (l2.index - l1.index) as f64;
-    let ascending = up_slope > 0.0 && lo_slope > 0.0 && up_slope > lo_slope * 1.35;
-    let descending = up_slope < 0.0 && lo_slope < 0.0 && lo_slope < up_slope * 1.35;
-    if !ascending && !descending {
-        return None;
+    if n >= 90 {
+        configs.push((n.saturating_sub(180), 4));
     }
-    let start_x = h1.index.min(l1.index);
-    let eval_up = |x: usize| h1.price + up_slope * (x as f64 - h1.index as f64);
-    let eval_lo = |x: usize| l1.price + lo_slope * (x as f64 - l1.index as f64);
-    let (up_start, lo_start) = (eval_up(start_x), eval_lo(start_x));
-    let (up_now, lo_now) = (eval_up(last_idx), eval_lo(last_idx));
-    if up_start <= lo_start || up_now <= lo_now || lo_now <= 0.0 {
-        return None;
+    configs.push((n.saturating_sub(120), 2));
+    for (offset, radius) in configs {
+        if let Some(sig) = find_broadening_in_window(candles, offset, radius, log_scale) {
+            return Some(sig);
+        }
     }
-    // Must visibly broaden (width at current bar >= 1.25x width at start) and keep >= 80% closes inside.
-    if (up_now - lo_now) < (up_start - lo_start) * 1.25 {
-        return None;
-    }
-    let window = &candles[start_x..=last_idx];
-    let inside = window
-        .iter()
-        .enumerate()
-        .filter(|(i, b)| {
-            let x = start_x + i;
-            let u = eval_up(x);
-            let l = eval_lo(x);
-            let tol = (u - l) * 0.08;
-            b.close >= l - tol && b.close <= u + tol
-        })
-        .count();
-    if inside * 100 < window.len() * 80 {
-        return None;
-    }
-    let pos = ((last_close - lo_now) / (up_now - lo_now)).clamp(0.0, 1.0);
-    Some(BroadeningSignal {
-        ascending,
-        upper_line: (h1.index, h1.price, last_idx, up_now),
-        lower_line: (l1.index, l1.price, last_idx, lo_now),
-        upper_now: up_now,
-        lower_now: lo_now,
-        position: pos,
-    })
+    None
 }
 
 fn flag(candles: &[Candle], dir: Direction) -> Option<Flag> {
@@ -494,7 +799,7 @@ fn wolfe(candles: &[Candle], pivots: &[Pivot], dir: Direction) -> Option<WolfeSi
             continue;
         }
         let [i1, i2, i3, i4, i5] = std::array::from_fn(|k| pts[k].index);
-        if last_idx.saturating_sub(i5) > 28 || i5.saturating_sub(i1) < 10 || i5.saturating_sub(i1) > 95 {
+        if last_idx.saturating_sub(i5) > 45 || i5.saturating_sub(i1) < 8 || i5.saturating_sub(i1) > 160 {
             continue;
         }
         let [p1, p2, p3, p4, p5] = std::array::from_fn(|k| s * pts[k].price);
@@ -511,8 +816,8 @@ fn wolfe(candles: &[Candle], pivots: &[Pivot], dir: Direction) -> Option<WolfeSi
         }
         let slope_13 = (p3 - p1) / d13;
         let slope_24 = (p4 - p2) / d24;
-        // Upper and lower rails must slope upward and converge or stay roughly parallel (not widening wildly).
-        if slope_13 <= 0.0 || slope_24 <= 0.0 || slope_24 < slope_13 * 0.60 || slope_24 > slope_13 * 2.8 {
+        // Upper and lower rails must slope upward and converge or stay roughly parallel.
+        if slope_13 <= 0.0 || slope_24 <= 0.0 || slope_24 < slope_13 * 0.40 || slope_24 > slope_13 * 3.5 {
             continue;
         }
         let eval_13 = |x: usize| p1 + slope_13 * (x as f64 - i1 as f64);
@@ -523,9 +828,9 @@ fn wolfe(candles: &[Candle], pivots: &[Pivot], dir: Direction) -> Option<WolfeSi
         if chan_h <= 0.0 {
             continue;
         }
-        // Point 5 must reach near or overshoot the 1-3 upper rail (Sweet Zone), without blowing far away.
+        // Point 5 must reach near or overshoot the 1-3 upper rail (Sweet Zone).
         let rail13_at_5 = eval_13(i5);
-        if p5 < rail13_at_5 - 0.18 * chan_h || p5 > rail13_at_5 + 0.55 * chan_h {
+        if p5 < rail13_at_5 - 0.35 * chan_h || p5 > rail13_at_5 + 0.85 * chan_h {
             continue;
         }
 
@@ -798,5 +1103,82 @@ mod tests {
         assert!(wedge.ascending);
         assert!(wedge.upper_now > 120_000.0);
         assert!(wedge.lower_now > 20_000.0 && wedge.lower_now < 45_000.0);
+    }
+
+    #[test]
+    fn detects_log_parallel_channel_and_unmitigated_fvg() {
+        // Exponentially decaying parallel descending channel (constant % decline per bar).
+        let mut candles = Vec::new();
+        for i in 0..64 {
+            let trend = 120_000.0 * (-0.012_f64 * i as f64).exp();
+            let osc = ((i as f64 * 0.7).sin()) * 0.08;
+            let close = trend * (1.0 + osc);
+            candles.push(Candle {
+                stamp: i as i64 * 86_400_000,
+                open: close * 1.005,
+                high: close * 1.025,
+                low: close * 0.975,
+                close,
+                volume: Some(1000.0),
+                taker_buy_volume: None,
+            });
+        }
+        let ch = detect_parallel_channel(&candles, true).expect("log descending channel");
+        assert!(ch.descending);
+        assert!(ch.log_fitted);
+        assert!(ch.upper_end > ch.mid_end && ch.mid_end > ch.lower_end);
+        // Geometric midline check in log space: mid^2 ≈ upper * lower
+        let geom = (ch.upper_end * ch.lower_end).sqrt();
+        assert!((ch.mid_end - geom).abs() / geom < 0.005);
+
+        // Inject a sharp unmitigated bearish FVG near the end
+        let mut fvg_bars = candles[..20].to_vec();
+        fvg_bars.push(Candle {
+            stamp: 20 * 86_400_000,
+            open: 90_000.0,
+            high: 91_000.0,
+            low: 88_000.0,
+            close: 89_000.0,
+            volume: Some(1000.0),
+            taker_buy_volume: None,
+        });
+        fvg_bars.push(Candle {
+            stamp: 21 * 86_400_000,
+            open: 89_000.0,
+            high: 89_200.0,
+            low: 76_000.0,
+            close: 77_000.0,
+            volume: Some(3000.0),
+            taker_buy_volume: None,
+        });
+        fvg_bars.push(Candle {
+            stamp: 22 * 86_400_000,
+            open: 77_000.0,
+            high: 80_000.0,
+            low: 75_000.0,
+            close: 76_000.0,
+            volume: Some(1500.0),
+            taker_buy_volume: None,
+        });
+        let fvgs = detect_fvgs(&fvg_bars);
+        assert!(
+            fvgs.iter().any(|z| !z.bullish && (z.top - 88_000.0).abs() < 1.0 && (z.bottom - 80_000.0).abs() < 1.0),
+            "expected unmitigated bearish FVG 80k..88k, got {fvgs:?}"
+        );
+        // Partial retest up to 84,000 must trim the filled lower half so only 84k..88k remains empty!
+        fvg_bars.push(Candle {
+            stamp: 23 * 86_400_000,
+            open: 76_000.0,
+            high: 84_000.0,
+            low: 75_500.0,
+            close: 78_000.0,
+            volume: Some(1200.0),
+            taker_buy_volume: None,
+        });
+        let trimmed = detect_fvgs(&fvg_bars);
+        assert!(
+            trimmed.iter().any(|z| !z.bullish && (z.top - 88_000.0).abs() < 1.0 && (z.bottom - 84_000.0).abs() < 1.0),
+            "expected partially-filled bearish FVG trimmed to 84k..88k, got {trimmed:?}"
+        );
     }
 }

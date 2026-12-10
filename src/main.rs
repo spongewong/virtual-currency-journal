@@ -1071,7 +1071,9 @@ struct WyckoffSnapshot {
 struct Diary {
     purchase: Option<purchase::Dialog>,
     wyckoff: [Option<WyckoffSnapshot>; 4],
-    show_structure: bool,
+    derivatives: HashMap<String, market::DerivativesSnapshot>,
+    structure_layers: chart::StructureLayers,
+    chart_log_scale: bool,
     home_analysis_mode: HomeAnalysisMode,
     resonance_period_idx: usize,
     dashboard_tab: DashboardTab,
@@ -1219,6 +1221,7 @@ impl Diary {
             .into_iter()
             .find(|period| config["_chart_period"].as_str() == Some(period.id()))
             .unwrap_or_default();
+        let chart_log_scale = config["_chart_log_scale"].as_bool().unwrap_or(true);
         let selection = Arc::new(Mutex::new(Selection {
             preferred: preferred.clone(),
             actual: String::new(),
@@ -1232,7 +1235,9 @@ impl Diary {
         Self {
             purchase: None,
             wyckoff: [None, None, None, None],
-            show_structure: true,
+            derivatives: HashMap::new(),
+            structure_layers: chart::StructureLayers::default(),
+            chart_log_scale,
             home_analysis_mode: HomeAnalysisMode::Wyckoff,
             resonance_period_idx: 0,
             dashboard_tab: DashboardTab::Holdings,
@@ -1367,6 +1372,13 @@ impl Diary {
                     });
                 }
                 self.recompute_resonance();
+            }
+            Event::Derivatives { asset, snapshot } => {
+                let is_active = asset == self.chart_asset;
+                self.derivatives.insert(asset, snapshot);
+                if is_active {
+                    self.recompute_resonance();
+                }
             }
             Event::Chart {
                 revision,
@@ -1776,6 +1788,7 @@ impl Diary {
             let mut next = self.config.clone();
             next["_chart_asset"] = json!(self.chart_asset);
             next["_chart_period"] = json!(self.chart_period.id());
+            next["_chart_log_scale"] = json!(self.chart_log_scale);
             match model::save(&next) {
                 Ok(()) => self.config = next,
                 Err(error) => self.notice = Some(format!("保存图表设置失败：{error}")),
@@ -1952,7 +1965,7 @@ impl Diary {
         let status_painter =
             canvas
                 .painter
-                .with_clip_rect(canvas.rect(17.0, 38.0, bounds.width() - 274.0, 20.0));
+                .with_clip_rect(canvas.rect(17.0, 38.0, bounds.width() - 328.0, 20.0));
         status_painter.text(
             canvas.pos(17.0, 41.0),
             egui::Align2::LEFT_TOP,
@@ -1960,21 +1973,115 @@ impl Diary {
             egui::FontId::proportional(11.0),
             DIM,
         );
-        let struct_btn = if self.show_structure {
-            primary_action("结构线")
+        let log_btn = if self.chart_log_scale {
+            primary_action("对数")
         } else {
-            action("结构线")
+            action("线性")
         };
         if ui
             .put(
-                canvas.rect(bounds.width() - 252.0, 38.0, 69.0, 21.0),
-                struct_btn,
+                canvas.rect(bounds.width() - 306.0, 38.0, 45.0, 21.0),
+                log_btn,
             )
-            .on_hover_text("叠加显示威科夫箱体、扩散楔形与沃尔夫浪(1-4 EPA)")
+            .on_hover_text("切换对数坐标 / 线性坐标（大周期通道强烈建议开启对数坐标）")
             .clicked()
         {
-            self.show_structure = !self.show_structure;
+            self.chart_log_scale = !self.chart_log_scale;
+            self.save_chart_preferences();
+            self.recompute_resonance();
         }
+        self.chart.ensure_overlay_scale(self.chart_log_scale);
+        let active_layers = self.structure_layers.active_count();
+        let struct_label = match active_layers {
+            0 | chart::StructureLayers::TOTAL => "结构线 ▾".to_owned(),
+            n => format!("结构({n}) ▾"),
+        };
+        let struct_btn = if active_layers > 0 {
+            primary_action(&struct_label)
+        } else {
+            action(&struct_label)
+        };
+        let struct_resp = ui
+            .put(
+                canvas.rect(bounds.width() - 256.0, 38.0, 73.0, 21.0),
+                struct_btn,
+            )
+            .on_hover_text("独立控制威科夫箱体、平行通道中轴、FVG 缺口、扩散楔形、沃尔夫浪(1–5)与 1-4 EPA");
+        let struct_popup_id = ui.make_persistent_id("chart structure layers");
+        if struct_resp.clicked() {
+            ui.memory_mut(|mem| mem.toggle_popup(struct_popup_id));
+        }
+        let (has_box, has_channel, has_fvg, has_wedge, has_wolfe) = self.chart.layer_status();
+        egui::popup_below_widget(
+            ui,
+            struct_popup_id,
+            &struct_resp,
+            egui::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                ui.set_min_width(244.0);
+                ui.horizontal(|ui| {
+                    if ui.add(action("全部显示")).clicked() {
+                        self.structure_layers.set_all(true);
+                    }
+                    if ui.add(action("全部隐藏")).clicked() {
+                        self.structure_layers.set_all(false);
+                    }
+                });
+                ui.separator();
+                let mut layer_row = |flag: &mut bool, color: Color32, text: &str, found: bool| {
+                    ui.horizontal(|ui| {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot_rect.center(), 3.6, color);
+                        ui.checkbox(flag, text);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(if found { "已识别" } else { "当前无" })
+                                    .size(10.0)
+                                    .color(if found { GAIN } else { MUTED }),
+                            );
+                        });
+                    });
+                };
+                layer_row(
+                    &mut self.structure_layers.wyckoff_box,
+                    ACCENT_LAVENDER,
+                    "威科夫箱体 (Creek/Ice)",
+                    has_box,
+                );
+                layer_row(
+                    &mut self.structure_layers.channel,
+                    ACCENT_AMBER,
+                    "平行通道 + 中轴虚线",
+                    has_channel,
+                );
+                layer_row(
+                    &mut self.structure_layers.fvg,
+                    GAIN,
+                    "FVG 未回补缺口",
+                    has_fvg,
+                );
+                layer_row(
+                    &mut self.structure_layers.broadening,
+                    ACCENT_CYAN,
+                    "扩散楔形上下轨",
+                    has_wedge,
+                );
+                layer_row(
+                    &mut self.structure_layers.wolfe_wave,
+                    Color32::WHITE,
+                    "沃尔夫浪 1–5 (白虚线)",
+                    has_wolfe,
+                );
+                layer_row(
+                    &mut self.structure_layers.epa_target,
+                    Color32::from_rgb(244, 114, 182),
+                    "1-4 EPA 目标 (粉虚线)",
+                    has_wolfe,
+                );
+            },
+        );
         if ui
             .put(
                 canvas.rect(bounds.width() - 178.0, 38.0, 69.0, 21.0),
@@ -1990,7 +2097,8 @@ impl Diary {
             area.hover_pos(),
             self.chart_asset.is_empty(),
             period,
-            self.show_structure,
+            self.structure_layers,
+            self.chart_log_scale,
         );
     }
 
@@ -2535,15 +2643,72 @@ impl Diary {
         let daily_bias = effective_bias(2).or(weekly_bias);
         let h4_bias = effective_bias(1).or(daily_bias);
         let macro_for = [h4_bias, daily_bias, weekly_bias];
+
+        let weekly_ch = self.wyckoff[3]
+            .as_ref()
+            .filter(matches)
+            .and_then(|s| resonance::macro_channel_levels(&s.bars, true));
+        let daily_ch = self.wyckoff[2]
+            .as_ref()
+            .filter(matches)
+            .and_then(|s| resonance::macro_channel_levels(&s.bars, true));
+        let h4_ch = self.wyckoff[1]
+            .as_ref()
+            .filter(matches)
+            .and_then(|s| resonance::macro_channel_levels(&s.bars, self.chart_log_scale));
+        let macro_channels = [
+            (h4_ch.or(daily_ch), if h4_ch.is_some() { "4H" } else { "日K" }),
+            (daily_ch.or(weekly_ch), if daily_ch.is_some() { "日K" } else { "周K" }),
+            (weekly_ch, "周K"),
+        ];
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let deriv = self
+            .derivatives
+            .get(&self.chart_asset)
+            .filter(|d| now_ms.saturating_sub(d.updated_stamp) <= 300_000)
+            .cloned();
         let labels = ["1H", "4H", "日K"];
         for i in 0..3 {
             if let Some(item) = self.wyckoff[i].as_mut() {
                 if item.asset == self.chart_asset && item.requested == market {
-                    item.resonance =
-                        resonance::analyze(&item.bars, &item.reading, macro_for[i], labels[i]);
+                    let ctx = resonance::AnalysisContext {
+                        macro_bias: macro_for[i],
+                        macro_channel: macro_channels[i].0,
+                        macro_period: macro_channels[i].1,
+                        derivatives: deriv.as_ref(),
+                        use_log: i >= 2 || self.chart_log_scale,
+                    };
+                    item.resonance = resonance::analyze_with_context(
+                        &item.bars,
+                        &item.reading,
+                        &ctx,
+                        labels[i],
+                    );
                 }
             }
         }
+    }
+
+    fn portfolio_usd(&self) -> Option<f64> {
+        if !self.unlocked {
+            return None;
+        }
+        let fx = self.rate.filter(|r| *r > 0.0)?;
+        let max_age = Duration::from_secs(60);
+        let mut prices: HashMap<_, _> = self
+            .supplemental
+            .iter()
+            .filter(|(_, q)| q.received.elapsed() <= max_age)
+            .map(|(asset, q)| (asset.clone(), q.price))
+            .collect();
+        prices.extend(
+            self.quotes
+                .iter()
+                .filter(|(_, q)| q.received.elapsed() <= max_age)
+                .map(|(asset, q)| (asset.clone(), q.price)),
+        );
+        let (cny_val, _, _) = self.cache.portfolio(&prices, self.rate);
+        cny_val.filter(|v| *v > 0.0).map(|v| v / fx)
     }
 
     fn wyckoff_panel(&mut self, ui: &mut egui::Ui, canvas: &Board) {
@@ -2564,7 +2729,7 @@ impl Diary {
             coin_accent(&self.chart_asset)
         };
         let panel_h = if self.home_analysis_mode == HomeAnalysisMode::Resonance {
-            342.0
+            382.0
         } else {
             274.0
         };
@@ -3256,7 +3421,7 @@ impl Diary {
                     wyckoff::Bias::Down => LOSS,
                     wyckoff::Bias::Neutral => ACCENT_LAVENDER,
                 };
-                let bc = if r.plan.chase_warning || r.plan.live_break_pending {
+                let bc = if r.plan.chase_warning || r.plan.live_break_pending || r.plan.resweep_warning {
                     ACCENT_AMBER
                 } else {
                     DIM
@@ -3377,6 +3542,94 @@ impl Diary {
                 }
             }
         }
+
+        // Bottom strip: Derivatives (Funding/OI) + Macro Log-Rail Confluence + 5%/30% Position Sizing
+        canvas.recessed(146.0, 392.0, 680.0, 32.0, 10.0);
+        let strip_rect = canvas.rect(146.0, 392.0, 680.0, 32.0);
+        let mut lx = strip_rect.left() + 10.0;
+        let ly = strip_rect.top() + 7.5;
+        if let Some(r) = report {
+            if let Some((ref tag, bias, caution)) = r.derivatives_tag {
+                let dc = if caution {
+                    ACCENT_AMBER
+                } else {
+                    match bias {
+                        wyckoff::Bias::Up => GAIN,
+                        wyckoff::Bias::Down => LOSS,
+                        wyckoff::Bias::Neutral => ACCENT_CYAN,
+                    }
+                };
+                let pw = canvas.pill_at(
+                    egui::pos2(lx, ly - 1.0),
+                    tag,
+                    dc,
+                    with_alpha(dc, 24),
+                    with_alpha(dc, 120),
+                );
+                lx += pw + 8.0;
+            } else {
+                canvas.text_at(egui::pos2(lx, ly + 1.0), "永续费率读取中…", 9.8, MUTED);
+                lx += 88.0;
+            }
+            if let Some(ref conf) = r.macro_confluence {
+                let max_conf_w = (strip_rect.right() - lx - 245.0).max(80.0);
+                canvas.detail_at(egui::pos2(lx, ly + 1.0), conf, ACCENT_AMBER, max_conf_w);
+            } else if let Some(ref detail) = r.derivatives_detail {
+                let max_d_w = (strip_rect.right() - lx - 245.0).max(80.0);
+                canvas.detail_at(egui::pos2(lx, ly + 1.0), detail, DIM, max_d_w);
+            }
+            let sizing_text = if let Some(usd) = self.portfolio_usd() {
+                let probe = usd * (r.plan.sizing.probe_pct / 100.0);
+                let cap = usd * (r.plan.sizing.max_pct / 100.0);
+                format!(
+                    "仓控: 首仓{:.0}%≈${probe:.0} · 补+{:.0}% · 上限{:.0}%≈${cap:.0}",
+                    r.plan.sizing.probe_pct, r.plan.sizing.add_pct, r.plan.sizing.max_pct,
+                )
+            } else {
+                format!(
+                    "仓控: 首仓{:.0}%试探 · 补仓+{:.0}% · 总仓≤{:.0}%",
+                    r.plan.sizing.probe_pct, r.plan.sizing.add_pct, r.plan.sizing.max_pct,
+                )
+            };
+            canvas.painter.text(
+                egui::pos2(strip_rect.right() - 12.0, strip_rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                sizing_text,
+                egui::FontId::proportional(9.8),
+                ACCENT_LAVENDER,
+            );
+        } else {
+            canvas.text_at(
+                egui::pos2(lx, ly + 1.0),
+                "等待永续资金费率、大周期对数通道共振与 5%/30% 分批仓控数据…",
+                9.8,
+                MUTED,
+            );
+        }
+        let strip_resp = ui.interact(
+            strip_rect,
+            ui.id().with(("resonance deriv sizing", idx)),
+            egui::Sense::hover(),
+        );
+        if let Some(r) = report {
+            strip_resp.on_hover_ui(|ui| {
+                ui.label(RichText::new("实战情绪与分批仓控（meeting_01 体系）").strong().color(ACCENT_LAVENDER));
+                if let Some(ref detail) = r.derivatives_detail {
+                    ui.label(detail);
+                }
+                if let Some(ref conf) = r.macro_confluence {
+                    ui.label(RichText::new(format!("大周期对数共振：{conf}")).color(ACCENT_AMBER));
+                }
+                if let Some(add_px) = r.plan.sizing.add_trigger {
+                    ui.label(format!(
+                        "仓位纪律：首仓 5% 试仓，若出现二次扫损至 {} 附近再补 5%，总仓严控 ≤30%（解锁总资产可自动换算 USDT 金额）",
+                        chart::price(add_px)
+                    ));
+                } else {
+                    ui.label("仓位纪律：首仓 5% 试仓，次级结构位补 5%，总仓严控 ≤30%");
+                }
+            });
+        }
     }
 
     fn dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -3451,7 +3704,7 @@ impl Diary {
             (window.bottom() - origin.y - DASHBOARD_BODY_TOP - 6.0).max(0.0),
         );
         let extra_h = if self.home_analysis_mode == HomeAnalysisMode::Resonance {
-            68.0
+            108.0
         } else {
             0.0
         };
