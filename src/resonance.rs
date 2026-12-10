@@ -81,6 +81,7 @@ pub struct AnalysisContext<'a> {
     pub macro_period: &'a str,
     pub derivatives: Option<&'a DerivativesSnapshot>,
     pub use_log: bool,
+    pub calibration: Option<crate::calibration::CalibrationProfile>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -89,6 +90,183 @@ pub struct PositionSizing {
     pub add_pct: f64,
     pub max_pct: f64,
     pub add_trigger: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OpportunityChecklist {
+    pub pillars_aligned: bool,
+    pub macro_aligned: bool,
+    pub right_side_confirmed: bool,
+    pub risk_gate_clear: bool,
+    pub funding_healthy: bool,
+    pub rr_qualified: bool,
+}
+
+impl OpportunityChecklist {
+    pub fn passed_count(self) -> u8 {
+        u8::from(self.pillars_aligned)
+            + u8::from(self.macro_aligned)
+            + u8::from(self.right_side_confirmed)
+            + u8::from(self.risk_gate_clear)
+            + u8::from(self.funding_healthy)
+            + u8::from(self.rr_qualified)
+    }
+
+    pub fn all_passed(self) -> bool {
+        self.passed_count() == 6
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpportunityTier {
+    Prepare,
+    Confirmed,
+}
+
+#[derive(Clone, Debug)]
+pub struct EntryOpportunity {
+    pub tier: OpportunityTier,
+    pub bullish: bool,
+    pub period: String,
+    pub headline: String,
+    pub action_summary: String,
+    pub trigger_price: Option<f64>,
+    pub target_1: f64,
+    pub target_2: f64,
+    pub invalidation: f64,
+    pub rr_ratio: f64,
+    pub trigger_reason: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrategyHorizon {
+    /// 1s–1H: 短线波段（持仓数小时～2天）
+    ShortTerm,
+    /// 4H: 现货中短波段（持仓3天～2周）
+    Swing4H,
+    /// 1D / 4D: 现货中长线（持仓2周～3月）
+    MidLongDaily,
+    /// 1W / 1M / 4M / 1Y: 现货长线大周期布局（持仓3月～1年+）
+    LongTermMacro,
+}
+
+impl StrategyHorizon {
+    pub fn from_period(period: crate::market::Period) -> Self {
+        use crate::market::Period;
+        match period {
+            Period::Second
+            | Period::Minute
+            | Period::FiveMinutes
+            | Period::HalfHour
+            | Period::Hour => Self::ShortTerm,
+            Period::FourHours => Self::Swing4H,
+            Period::Day | Period::FourDays => Self::MidLongDaily,
+            Period::Week | Period::Month | Period::FourMonths | Period::Year => {
+                Self::LongTermMacro
+            }
+        }
+    }
+
+    pub fn from_label(label: &str) -> Self {
+        match label {
+            "1秒" | "1秒钟" | "1分" | "1分钟" | "5分" | "5分钟" | "30分" | "30分钟"
+            | "1H" | "1小时" => Self::ShortTerm,
+            "4H" | "4小时" => Self::Swing4H,
+            "日K" | "1日" | "4日" => Self::MidLongDaily,
+            "周K" | "1周" | "月K" | "1月" | "4月" | "1年" => Self::LongTermMacro,
+            _ => Self::Swing4H,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ShortTerm => "短线波段",
+            Self::Swing4H => "4H现货波段",
+            Self::MidLongDaily => "中长线现货",
+            Self::LongTermMacro => "长线周期布局",
+        }
+    }
+
+    pub fn holding_span(self) -> &'static str {
+        match self {
+            Self::ShortTerm => "持仓数小时–2天",
+            Self::Swing4H => "持仓3天–2周",
+            Self::MidLongDaily => "持仓2周–3月",
+            Self::LongTermMacro => "持仓3月–1年+",
+        }
+    }
+
+    pub fn spot_sizing(self) -> (f64, f64, f64) {
+        match self {
+            Self::ShortTerm => (5.0, 5.0, 15.0),
+            Self::Swing4H => (10.0, 10.0, 30.0),
+            Self::MidLongDaily => (15.0, 15.0, 40.0),
+            Self::LongTermMacro => (20.0, 20.0, 60.0),
+        }
+    }
+
+    pub fn is_long_term(self) -> bool {
+        matches!(self, Self::MidLongDaily | Self::LongTermMacro)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpotMode {
+    /// 趋势偏多：回调低吸建仓 + 防扫加仓 + 宽防守止损 + 顺势止盈
+    TrendBuy,
+    /// 宽幅震荡/箱体：箱底低吸 + 插针黄金坑补仓 + 破箱右侧追强 + 箱顶高抛
+    RangeAccumulate,
+    /// 趋势偏空（现货防守视角）：不追高/不开空，给出左侧分批接货、深跌黄金坑、反抽减仓与右侧转强买点
+    BearDefense,
+}
+
+impl SpotMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TrendBuy => "顺势低吸",
+            Self::RangeAccumulate => "箱体高抛低吸",
+            Self::BearDefense => "偏空防守·左侧接货",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TradePlan {
+    pub period: String,
+    pub horizon: StrategyHorizon,
+    pub mode: SpotMode,
+    pub probe_pct: f64,
+    pub add_pct: f64,
+    pub max_pct: f64,
+    pub ambush_entry: f64,
+    pub ambush_basis: String,
+    pub confirm_entry: f64,
+    pub confirm_basis: String,
+    pub defense_add: f64,
+    pub defense_basis: String,
+    pub stop_loss: f64,
+    pub take_profit_1: f64,
+    pub take_profit_2: f64,
+    pub ambush_rr: f64,
+    pub confirm_rr: f64,
+    pub strategy_note: String,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BacktestStats {
+    pub total_signals: u16,
+    pub wins_t1: u16,
+    pub losses_sl: u16,
+    pub open_or_scratch: u16,
+    pub win_rate_pct: f64,
+    pub avg_rr: f64,
+    pub expectancy_r: f64,
+}
+
+impl BacktestStats {
+    pub fn closed_trades(self) -> u16 {
+        self.wins_t1 + self.losses_sl
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -100,12 +278,16 @@ pub struct ExecutionPlan {
     pub support: Option<f64>,
     pub resistance: Option<f64>,
     pub invalidation: Option<f64>,
+    pub trigger: Option<f64>,
+    pub target_1: Option<f64>,
+    pub target_2: Option<f64>,
     pub range_position: Option<f64>,
     pub rr_ratio: Option<f64>,
     pub chase_warning: bool,
     pub live_break_pending: bool,
     pub resweep_warning: bool,
     pub sizing: PositionSizing,
+    pub trade_plan: Option<TradePlan>,
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +304,10 @@ pub struct Report {
     pub macro_confluence: Option<String>,
     pub derivatives_tag: Option<(String, Bias, bool)>,
     pub derivatives_detail: Option<String>,
+    pub prz_note: Option<String>,
+    pub prz_in_zone: bool,
+    pub checklist: OpportunityChecklist,
+    pub opportunity: Option<EntryOpportunity>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -431,9 +617,9 @@ pub fn analyze_with_context(
     if raw.len() < 24 {
         return None;
     }
-    let mut buf = [Bar::default(); 120];
+    let mut buf = [Bar::default(); 180];
     let mut n = 0;
-    for c in &raw[raw.len().saturating_sub(120)..] {
+    for c in &raw[raw.len().saturating_sub(180)..] {
         if let Some(b) = Bar::sanitize(c) {
             buf[n] = b;
             n += 1;
@@ -445,8 +631,11 @@ pub fn analyze_with_context(
     let (closed, live) = (&buf[..n - 1], buf[n - 1]);
     let (atr, avg_vol, has_vol) = base_stats(closed, live.close);
 
+    let tail_180 = &raw[raw.len().saturating_sub(180)..];
     let wolfe = patterns::detect_wolfe(&raw[raw.len().saturating_sub(120)..]);
-    let pa = eval_price_action(closed, live, atr, avg_vol, wolfe, ctx.use_log);
+    let dual_prz = patterns::detect_dual_fib_prz(tail_180);
+    let fvgs = patterns::detect_fvgs(&tail_180[..tail_180.len().saturating_sub(1)]);
+    let pa = eval_price_action(closed, live, atr, avg_vol, wolfe, dual_prz.as_ref(), ctx.use_log);
     let vsa = eval_wyckoff_vsa(closed, wy, &pa, avg_vol, has_vol);
     let (liq_dim, up_pool, lo_pool, sweep_dir, sweep_113) =
         eval_liquidity(closed, live, &pa, avg_vol);
@@ -466,12 +655,29 @@ pub fn analyze_with_context(
         None => (None, None),
     };
 
+    let active_cal = ctx
+        .calibration
+        .filter(|c| c.active)
+        .map(crate::calibration::CalibrationProfile::sanitize);
+    let weights = active_cal.map_or([1.0, 1.0, 1.0], |c| c.pillar_weights);
     let votes = [pa.dim.bias, vsa.bias, liq_dim.bias];
     let up = votes.iter().filter(|&&b| b == Bias::Up).count() as u8;
     let dn = votes.iter().filter(|&&b| b == Bias::Down).count() as u8;
-    let consensus = if dn >= 2 && dn > up {
+    let up_w: f64 = votes
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == Bias::Up)
+        .map(|(i, _)| weights[i])
+        .sum();
+    let dn_w: f64 = votes
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == Bias::Down)
+        .map(|(i, _)| weights[i])
+        .sum();
+    let consensus = if dn >= 2 && dn > up && dn_w >= up_w + 0.35 {
         Bias::Down
-    } else if up >= 2 && up > dn {
+    } else if up >= 2 && up > dn && up_w >= dn_w + 0.35 {
         Bias::Up
     } else {
         Bias::Neutral
@@ -491,7 +697,7 @@ pub fn analyze_with_context(
         (Bias::Up, Some(Bias::Up)) | (Bias::Down, Some(Bias::Down))
     );
 
-    let (exec, plan) = eval_execution(
+    let (exec, mut plan) = eval_execution(
         closed,
         live,
         &pa,
@@ -501,40 +707,107 @@ pub fn analyze_with_context(
         period,
         sweep_dir,
         sweep_113,
+        dual_prz.as_ref(),
+        &fvgs,
+        active_cal,
     );
+    let prz_gate_active = dual_prz.as_ref().is_some_and(|p| {
+        p.state == patterns::State::Touched
+            && matches!(
+                (consensus, p.bullish),
+                (Bias::Up, false) | (Bias::Down, true)
+            )
+    });
+    let prz_confirmed_aligned = dual_prz.as_ref().is_some_and(|p| {
+        p.state == patterns::State::Confirmed
+            && matches!(
+                (consensus, p.bullish),
+                (Bias::Up, true) | (Bias::Down, false)
+            )
+    });
+    let (prz_note, prz_in_zone) = match dual_prz {
+        Some(ref prz) => {
+            let active = matches!(prz.state, patterns::State::Touched | patterns::State::Confirmed);
+            if active {
+                if let Some(sec) = prz.secondary {
+                    plan.sizing.add_trigger = Some(0.5 * (sec.low + sec.high));
+                }
+            }
+            let ratio_s = format!(
+                "{:.1}%×{:.1}%",
+                prz.primary.blue_ratio * 100.0,
+                prz.primary.white_ratio * 100.0
+            );
+            let zone_s = format!(
+                "{}–{}",
+                chart::price(prz.primary.low),
+                chart::price(prz.primary.high)
+            );
+            let note = if active {
+                let sec_s = prz.secondary.map_or_else(String::new, |s| {
+                    format!(" · 防扫补仓 {}", chart::price(0.5 * (s.low + s.high)))
+                });
+                format!(
+                    "触发双菲波PRZ红框({ratio_s}) {zone_s}{sec_s} · 目标 {}→{}",
+                    chart::price(prz.target_t1),
+                    chart::price(prz.target_t2)
+                )
+            } else {
+                let side = if prz.bullish { "下方" } else { "上方" };
+                format!("{side}双菲波PRZ红框({ratio_s}) {zone_s}")
+            };
+            (Some(note), active)
+        }
+        None => (None, false),
+    };
     let confirmed = pa.closed_break == consensus && consensus != Bias::Neutral;
     let strength = match (consensus, aligned, macro_conflict, plan.chase_warning || plan.live_break_pending) {
         (Bias::Neutral, _, _, _) => Strength::Weak,
         (_, 3, false, false) => Strength::Strong,
+        (_, 2, false, false) if prz_confirmed_aligned => Strength::Strong,
         (_, 3, _, _) | (_, 2, false, false) => Strength::Medium,
         _ => Strength::Weak,
     };
 
-    let verdict_badge = match (
-        consensus,
-        aligned,
-        confirmed,
-        plan.live_break_pending,
-        plan.chase_warning,
-        macro_conflict,
-    ) {
-        (Bias::Down, 3, true, _, _, false) => "强烈看空 · 已跌破注意防守",
-        (Bias::Up, 3, true, _, _, false) => "强烈看多 · 已突破可顺势看涨",
-        (Bias::Down, a, _, true, _, _) if a >= 2 => "偏空 · 刚跌破，等收盘确认",
-        (Bias::Up, a, _, true, _, _) if a >= 2 => "偏多 · 刚突破，等收盘确认",
-        (Bias::Down, _, _, _, true, _) => "偏空但位置低 · 别追空等反抽",
-        (Bias::Up, _, _, _, true, _) => "偏多但位置高 · 别追高等回踩",
-        (Bias::Down, 3, _, _, _, true) => "短线看空 · 逆大趋势需谨慎",
-        (Bias::Up, 3, _, _, _, true) => "短线看多 · 逆大趋势别重仓",
-        (Bias::Down, 3, false, _, _, false) => "三项看空 · 警惕跌破下方支撑",
-        (Bias::Up, 3, false, _, _, false) => "三项看多 · 关注突破上方阻力",
-        (Bias::Down, 2, _, _, _, true) => "短线偏空 · 大周期仍偏多",
-        (Bias::Up, 2, _, _, _, true) => "短线偏多 · 大周期仍偏空",
-        (Bias::Down, 2, true, _, _, false) => "偏空占优 · 已收破下方支撑",
-        (Bias::Up, 2, true, _, _, false) => "偏多占优 · 已收破上方阻力",
-        (Bias::Down, 2, false, _, _, false) => "偏空占优 · 等待跌破确认",
-        (Bias::Up, 2, false, _, _, false) => "偏多占优 · 等待突破确认",
-        _ => "多空胶着 · 先观望别急着动",
+    let verdict_badge = if prz_gate_active {
+        match consensus {
+            Bias::Up => "偏多抵PRZ红框 · 别追高先减仓",
+            Bias::Down => "偏空抵PRZ红框 · 别追空先减仓",
+            Bias::Neutral => "抵PRZ红框 · 观察是否受阻",
+        }
+    } else if prz_confirmed_aligned && !plan.chase_warning && !plan.live_break_pending {
+        match consensus {
+            Bias::Down => "双菲波PRZ确认看空 · 回踩看蓝100%",
+            Bias::Up => "双菲波PRZ确认看多 · 反抽看蓝100%",
+            Bias::Neutral => "多空胶着 · 先观望别急着动",
+        }
+    } else {
+        match (
+            consensus,
+            aligned,
+            confirmed,
+            plan.live_break_pending,
+            plan.chase_warning,
+            macro_conflict,
+        ) {
+            (Bias::Down, 3, true, _, _, false) => "强烈看空 · 已跌破注意防守",
+            (Bias::Up, 3, true, _, _, false) => "强烈看多 · 已突破可顺势看涨",
+            (Bias::Down, a, _, true, _, _) if a >= 2 => "偏空 · 刚跌破，等收盘确认",
+            (Bias::Up, a, _, true, _, _) if a >= 2 => "偏多 · 刚突破，等收盘确认",
+            (Bias::Down, _, _, _, true, _) => "偏空但位置低 · 别追空等反抽",
+            (Bias::Up, _, _, _, true, _) => "偏多但位置高 · 别追高等回踩",
+            (Bias::Down, 3, _, _, _, true) => "短线看空 · 逆大趋势需谨慎",
+            (Bias::Up, 3, _, _, _, true) => "短线看多 · 逆大趋势别重仓",
+            (Bias::Down, 3, false, _, _, false) => "三项看空 · 警惕跌破下方支撑",
+            (Bias::Up, 3, false, _, _, false) => "三项看多 · 关注突破上方阻力",
+            (Bias::Down, 2, _, _, _, true) => "短线偏空 · 大周期仍偏多",
+            (Bias::Up, 2, _, _, _, true) => "短线偏多 · 大周期仍偏空",
+            (Bias::Down, 2, true, _, _, false) => "偏空占优 · 已收破下方支撑",
+            (Bias::Up, 2, true, _, _, false) => "偏多占优 · 已收破上方阻力",
+            (Bias::Down, 2, false, _, _, false) => "偏空占优 · 等待跌破确认",
+            (Bias::Up, 2, false, _, _, false) => "偏多占优 · 等待突破确认",
+            _ => "多空胶着 · 先观望别急着动",
+        }
     }
     .into();
     let macro_note = if macro_conflict {
@@ -545,10 +818,152 @@ pub fn analyze_with_context(
         ""
     };
     let log_note = if ctx.use_log { "·对数" } else { "" };
+    let prz_chain = if prz_in_zone { "·PRZ红框" } else { "" };
+    let cal_note = match active_cal.map(|c| c.confidence_tier) {
+        Some(crate::calibration::ConfidenceTier::High) => "·★校准高置信",
+        Some(crate::calibration::ConfidenceTier::LowCaution) => "·⚠历史降级观察",
+        Some(crate::calibration::ConfidenceTier::Standard) => "·已校准",
+        None => "",
+    };
     let chain_note = format!(
-        "{} → {} → {} → {}{macro_note}{log_note}",
+        "{} → {} → {} → {}{macro_note}{log_note}{prz_chain}{cal_note}",
         pa.dim.tag, vsa.tag, liq_dim.tag, exec.tag
     );
+
+    // Two-Tier Entry Opportunity Evaluation:
+    //   Tier 2 (Confirmed, 6/6): all 6 factors pass -> high-conviction right-side entry / add.
+    //   Tier 1 (Prepare, 5/6 safe pre-alert): all hard baselines pass (trend + macro + funding + RR>=1.5
+    //     + no chase/PRZ-block/resweep trap), only awaiting candle close or breakout trigger -> 5% probe alert!
+    let funding_opposes = derivatives_tag.as_ref().is_some_and(|(_, d_bias, caution)| {
+        *caution
+            && matches!(
+                (consensus, *d_bias),
+                (Bias::Up, Bias::Down) | (Bias::Down, Bias::Up)
+            )
+    });
+    let min_rr = active_cal.map_or(1.5, |c| c.min_rr.max(1.5));
+    let low_conf_guard = active_cal
+        .is_some_and(|c| c.confidence_tier == crate::calibration::ConfidenceTier::LowCaution);
+    let checklist = OpportunityChecklist {
+        pillars_aligned: consensus != Bias::Neutral && aligned >= 2,
+        macro_aligned: consensus != Bias::Neutral && !macro_conflict,
+        right_side_confirmed: confirmed || prz_confirmed_aligned || (aligned == 3 && consensus != Bias::Neutral),
+        risk_gate_clear: !plan.chase_warning && !plan.live_break_pending && !plan.resweep_warning && !prz_gate_active,
+        funding_healthy: !funding_opposes,
+        rr_qualified: plan.invalidation.is_some() && plan.rr_ratio.is_some_and(|rr| rr >= min_rr),
+    };
+    let hard_baselines_ok = checklist.pillars_aligned
+        && checklist.macro_aligned
+        && checklist.funding_healthy
+        && checklist.rr_qualified
+        && !plan.chase_warning
+        && !prz_gate_active
+        && !plan.resweep_warning;
+    let opportunity = if checklist.all_passed() {
+        let bullish = consensus == Bias::Up;
+        let t1 = plan.target_1.unwrap_or(live.close);
+        let t2 = plan.target_2.unwrap_or(t1);
+        let inv = plan.invalidation.unwrap_or(live.close);
+        let rr = plan.rr_ratio.unwrap_or(1.5);
+        let trigger_reason = if prz_confirmed_aligned {
+            "双菲波PRZ红框确认"
+        } else if confirmed {
+            "收盘破位确认"
+        } else {
+            "三柱全票共振"
+        };
+        let (p_pct, a_pct, m_pct) = (plan.sizing.probe_pct, plan.sizing.add_pct, plan.sizing.max_pct);
+        let hz = StrategyHorizon::from_label(period);
+        let dir_txt = if bullish {
+            format!("{}现货建仓好机会", hz.label())
+        } else {
+            format!("{}现货防守/减仓预警", hz.label())
+        };
+        let headline = format!("{period} {dir_txt} · 全维 6/6 通过（{trigger_reason} · 盈亏比 {rr:.1}:1）");
+        let action_summary = if bullish {
+            format!(
+                "现货分批建仓 {p_pct:.0}%→{:.0}%（上限 ≤{m_pct:.0}%）· 止盈 {} → {} · 防守 {}",
+                p_pct + a_pct,
+                chart::price(t1),
+                chart::price(t2),
+                chart::price(inv),
+            )
+        } else {
+            format!(
+                "偏空优先减仓防守 · 左侧接货看下方 {} → {} · 站回 {} 右侧转强",
+                chart::price(t1),
+                chart::price(t2),
+                chart::price(inv),
+            )
+        };
+        Some(EntryOpportunity {
+            tier: OpportunityTier::Confirmed,
+            bullish,
+            period: period.to_owned(),
+            headline,
+            action_summary,
+            trigger_price: plan.trigger,
+            target_1: t1,
+            target_2: t2,
+            invalidation: inv,
+            rr_ratio: rr,
+            trigger_reason: trigger_reason.into(),
+        })
+    } else if !low_conf_guard
+        && hard_baselines_ok
+        && (!checklist.right_side_confirmed || plan.live_break_pending)
+    {
+        let bullish = consensus == Bias::Up;
+        let t1 = plan.target_1.unwrap_or(live.close);
+        let t2 = plan.target_2.unwrap_or(t1);
+        let inv = plan.invalidation.unwrap_or(live.close);
+        let rr = plan.rr_ratio.unwrap_or(1.5);
+        let trigger_reason = if plan.live_break_pending {
+            "盘中刚破轨·等本根收盘"
+        } else {
+            "箭在弦上·待破触发位"
+        };
+        let (p_pct, m_pct) = (plan.sizing.probe_pct, plan.sizing.max_pct);
+        let hz = StrategyHorizon::from_label(period);
+        let dir_txt = if bullish {
+            format!("{}现货准备低吸", hz.label())
+        } else {
+            format!("{}现货准备减仓防守", hz.label())
+        };
+        let trig_s = plan
+            .trigger
+            .map_or_else(String::new, |lv| format!(" · 触发 {}", chart::price(lv)));
+        let headline = format!("{period} {dir_txt} · {trigger_reason}（盈亏比 {rr:.1}:1）");
+        let action_summary = if bullish {
+            format!(
+                "提前盯盘 / 挂单首档 {p_pct:.0}%{trig_s} · 止盈 {} → {} · 防守 {} · 上限 ≤{m_pct:.0}%",
+                chart::price(t1),
+                chart::price(t2),
+                chart::price(inv),
+            )
+        } else {
+            format!(
+                "警惕破位{trig_s} · 持仓先控风险，空仓等左侧支撑 {} → {} 再接货",
+                chart::price(t1),
+                chart::price(t2),
+            )
+        };
+        Some(EntryOpportunity {
+            tier: OpportunityTier::Prepare,
+            bullish,
+            period: period.to_owned(),
+            headline,
+            action_summary,
+            trigger_price: plan.trigger,
+            target_1: t1,
+            target_2: t2,
+            invalidation: inv,
+            rr_ratio: rr,
+            trigger_reason: trigger_reason.into(),
+        })
+    } else {
+        None
+    };
 
     Some(Report {
         bias: consensus,
@@ -563,7 +978,97 @@ pub fn analyze_with_context(
         macro_confluence,
         derivatives_tag,
         derivatives_detail,
+        prz_note,
+        prz_in_zone,
+        checklist,
+        opportunity,
     })
+}
+
+/// Fast rolling self-check backtest over the recent ~90 closed bars to measure
+/// how accurately this asset + timeframe responded to our Two-Tier opportunities.
+pub fn backtest_recent(raw: &[Candle], use_log: bool, period: &str) -> BacktestStats {
+    let n = raw.len();
+    if n < 44 {
+        return BacktestStats::default();
+    }
+    let start = n.saturating_sub(96).max(36);
+    let end = n.saturating_sub(5);
+    let mut stats = BacktestStats::default();
+    let mut win_r_sum = 0.0_f64;
+    let mut t = start;
+    while t < end {
+        let prefix = &raw[..=t];
+        let wy = wyckoff::read(prefix);
+        let ctx = AnalysisContext {
+            macro_bias: Some(wyckoff::macro_trend_bias(prefix)).filter(|b| *b != Bias::Neutral),
+            use_log,
+            ..Default::default()
+        };
+        if let Some(rep) = analyze_with_context(prefix, &wy, &ctx, period) {
+            if let Some(opp) = rep.opportunity {
+                let entry = raw[t].close;
+                let risk = if opp.bullish {
+                    entry - opp.invalidation
+                } else {
+                    opp.invalidation - entry
+                };
+                let reward = if opp.bullish {
+                    opp.target_1 - entry
+                } else {
+                    entry - opp.target_1
+                };
+                if risk > 1e-9 && reward > 1e-9 {
+                    stats.total_signals += 1;
+                    let mut settled = false;
+                    let horizon = (t + 25).min(n);
+                    for bar in &raw[t + 1..horizon] {
+                        let sl_hit = if opp.bullish {
+                            bar.low <= opp.invalidation
+                        } else {
+                            bar.high >= opp.invalidation
+                        };
+                        let tp_hit = if opp.bullish {
+                            bar.high >= opp.target_1
+                        } else {
+                            bar.low <= opp.target_1
+                        };
+                        // Conservative tie-break: if both SL and TP occur in the same bar, count as SL.
+                        if sl_hit {
+                            stats.losses_sl += 1;
+                            settled = true;
+                            break;
+                        }
+                        if tp_hit {
+                            stats.wins_t1 += 1;
+                            win_r_sum += (reward / risk).clamp(0.5, 5.0);
+                            settled = true;
+                            break;
+                        }
+                    }
+                    if !settled {
+                        stats.open_or_scratch += 1;
+                    }
+                    t += 6;
+                    continue;
+                }
+            }
+        }
+        t += 1;
+    }
+    let closed = stats.closed_trades();
+    if closed > 0 {
+        let p_win = f64::from(stats.wins_t1) / f64::from(closed);
+        stats.win_rate_pct = p_win * 100.0;
+        let avg_win_r = if stats.wins_t1 > 0 {
+            win_r_sum / f64::from(stats.wins_t1)
+        } else {
+            0.0
+        };
+        stats.avg_rr = avg_win_r;
+        stats.expectancy_r = p_win * avg_win_r - (1.0 - p_win);
+    }
+    stats
 }
 
 fn base_stats(closed: &[Bar], ref_price: f64) -> (f64, f64, bool) {
@@ -625,6 +1130,7 @@ fn eval_price_action(
     atr: f64,
     avg_vol: f64,
     wolfe: Option<patterns::WolfeSignal>,
+    dual_prz: Option<&patterns::DualFibPrzSignal>,
     use_log: bool,
 ) -> PriceAction {
     let n = closed.len();
@@ -789,6 +1295,10 @@ fn eval_price_action(
         patterns::State::Touched => if w.bullish { 16 } else { -16 },
         _ => 0,
     });
+    // Right-side only: PRZ contributes directional vote ONLY after Confirmed rejection out of the Red Box.
+    // Waiting / Touched never pollute Pillar 1 trend direction (Touched is handled as a Pillar 4 chase gate).
+    let prz_confirmed_sig = dual_prz.filter(|p| p.state == patterns::State::Confirmed);
+    let prz_vote = prz_confirmed_sig.map_or(0, |p| if p.bullish { 22 } else { -22 });
 
     let vote = match pattern {
         Pattern::BearFlag => -32,
@@ -803,6 +1313,7 @@ fn eval_price_action(
     } + (i32::from(up_pole) - i32::from(down_pole)) * 14
         + (i32::from(failed_lower) - i32::from(failed_upper)) * 22
         + wolfe_vote
+        + prz_vote
         + match closed_break {
             Bias::Up => 28,
             Bias::Down => -28,
@@ -814,21 +1325,41 @@ fn eval_price_action(
         if down_pole { "大跌后" } else if up_pole { "大涨后" } else { "震荡中" },
     );
     let wolfe_note = wolfe.as_ref().filter(|w| matches!(w.state, patterns::State::Touched | patterns::State::Confirmed));
-    let (tag, summary) = match (closed_break, live_break, wolfe_note, failed_upper, failed_lower) {
-        (Bias::Down, _, _, _, _) => (format!("{pl}·已跌破"), format!("{bg}已收盘跌破下沿 {}，下跌延续", chart::price(lower_c))),
-        (Bias::Up, _, _, _, _) => (format!("{pl}·已突破"), format!("{bg}已收盘站上上沿 {}，上涨空间打开", chart::price(upper_c))),
-        (_, Bias::Down, _, _, _) => ("刚破下沿·待收盘".into(), format!("{bg}盘中刚跌破 {}，等收盘确认防假跌", chart::price(lower))),
-        (_, Bias::Up, _, _, _) => ("刚破上沿·待收盘".into(), format!("{bg}盘中刚冲破 {}，等收盘确认防假涨", chart::price(upper))),
-        (_, _, Some(w), _, _) if !w.bullish => (
+    let (tag, summary) = match (closed_break, live_break, wolfe_note, prz_confirmed_sig, failed_upper, failed_lower) {
+        (Bias::Down, _, _, _, _, _) => (format!("{pl}·已跌破"), format!("{bg}已收盘跌破下沿 {}，下跌延续", chart::price(lower_c))),
+        (Bias::Up, _, _, _, _, _) => (format!("{pl}·已突破"), format!("{bg}已收盘站上上沿 {}，上涨空间打开", chart::price(upper_c))),
+        (_, Bias::Down, _, _, _, _) => ("刚破下沿·待收盘".into(), format!("{bg}盘中刚跌破 {}，等收盘确认防假跌", chart::price(lower))),
+        (_, Bias::Up, _, _, _, _) => ("刚破上沿·待收盘".into(), format!("{bg}盘中刚冲破 {}，等收盘确认防假涨", chart::price(upper))),
+        (_, _, Some(w), _, _, _) if !w.bullish => (
             "沃尔夫浪·看空".into(),
             format!("5点上升通道触顶回落，1-4 目标(EPA) {} · 破 {} 加速", chart::price(w.epa_target), chart::price(w.trigger)),
         ),
-        (_, _, Some(w), _, _) if w.bullish => (
+        (_, _, Some(w), _, _, _) if w.bullish => (
             "沃尔夫浪·看多".into(),
             format!("5点下降通道探底拉回，1-4 目标(EPA) {} · 站上 {} 加速", chart::price(w.epa_target), chart::price(w.trigger)),
         ),
-        (_, _, _, true, _) => ("冲高乏力".into(), format!("{bg}还没摸到上沿就拐头，可能回踩 {}", chart::price(lower))),
-        (_, _, _, _, true) => ("跌不动了".into(), format!("{bg}还没摸到下沿就止跌，有望反抽 {}", chart::price(upper))),
+        (_, _, _, Some(p), _, _) if !p.bullish => (
+            "双菲波PRZ·受阻确认".into(),
+            format!(
+                "撞击红框({:.1}%×{:.1}%)后回落确认，回踩蓝100% {} → {}",
+                p.primary.blue_ratio * 100.0,
+                p.primary.white_ratio * 100.0,
+                chart::price(p.target_t1),
+                chart::price(p.target_t2)
+            ),
+        ),
+        (_, _, _, Some(p), _, _) if p.bullish => (
+            "双菲波PRZ·探底确认".into(),
+            format!(
+                "回踩红框({:.1}%×{:.1}%)后拉回确认，反抽蓝100% {} → {}",
+                p.primary.blue_ratio * 100.0,
+                p.primary.white_ratio * 100.0,
+                chart::price(p.target_t1),
+                chart::price(p.target_t2)
+            ),
+        ),
+        (_, _, _, _, true, _) => ("冲高乏力".into(), format!("{bg}还没摸到上沿就拐头，可能回踩 {}", chart::price(lower))),
+        (_, _, _, _, _, true) => ("跌不动了".into(), format!("{bg}还没摸到下沿就止跌，有望反抽 {}", chart::price(upper))),
         _ => (pl.into(), format!("{bg}处于{pl}，区间 {}–{}", chart::price(lower), chart::price(upper))),
     };
 
@@ -1224,7 +1755,12 @@ fn eval_execution(
     period: &str,
     sweep_dir: Bias,
     sweep_113: bool,
+    dual_prz: Option<&patterns::DualFibPrzSignal>,
+    fvgs: &[patterns::FvgZone],
+    cal: Option<crate::calibration::CalibrationProfile>,
 ) -> (Dimension, ExecutionPlan) {
+    let sl_mult = cal.map_or(1.0, |c| c.sl_buffer_mult);
+    let t1_mult = cal.map_or(1.0, |c| c.t1_mult);
     let (price, atr) = (live.close, pa.atr);
     let recent = &closed[closed.len().saturating_sub(14)..];
     let recent_hi = recent.iter().map(|b| b.high).fold(live.high, f64::max);
@@ -1232,36 +1768,157 @@ fn eval_execution(
     let (chan_sup, chan_res) = (pa.lower.min(pa.sr_sup), pa.upper.max(pa.sr_res));
     let span = (chan_res - chan_sup).max(atr);
     let pos = ((price - chan_sup) / span).clamp(0.0, 1.0);
+    let horizon = StrategyHorizon::from_label(period);
+    let (probe_pct, add_pct, max_pct) = horizon.spot_sizing();
+    let (swing_bars, base_sl_atr, t1_min_atr, t2_step_atr) = match horizon {
+        StrategyHorizon::ShortTerm => (28usize, 0.28_f64, 1.2_f64, 1.4_f64),
+        StrategyHorizon::Swing4H => (48usize, 0.40_f64, 1.6_f64, 1.8_f64),
+        StrategyHorizon::MidLongDaily => (96usize, 0.60_f64, 2.2_f64, 2.4_f64),
+        StrategyHorizon::LongTermMacro => (160usize, 0.80_f64, 2.8_f64, 3.2_f64),
+    };
+    let sl_atr = base_sl_atr * sl_mult;
+    let use_log_fib = horizon.is_long_term() || pa.use_log;
+    let log_ret_down = |lo: f64, hi: f64, r: f64| -> f64 {
+        if use_log_fib && lo > 0.0 && hi > lo {
+            (hi.ln() - r * (hi.ln() - lo.ln())).exp()
+        } else {
+            hi - r * (hi - lo)
+        }
+    };
+    let log_ext_up = |lo: f64, hi: f64, e: f64| -> f64 {
+        if use_log_fib && lo > 0.0 && hi > lo {
+            (lo.ln() + e * (hi.ln() - lo.ln())).exp()
+        } else {
+            lo + e * (hi - lo)
+        }
+    };
+    let macro_swing = &closed[closed.len().saturating_sub(swing_bars)..];
+    let macro_hi = macro_swing.iter().map(|b| b.high).fold(live.high, f64::max);
+    let macro_lo = macro_swing
+        .iter()
+        .map(|b| b.low)
+        .fold(live.low, f64::min)
+        .max(1e-9);
+    let macro_span = (macro_hi - macro_lo).max(atr * 1.8);
+
     let default_sizing = PositionSizing {
-        probe_pct: 5.0,
-        add_pct: 5.0,
-        max_pct: 30.0,
+        probe_pct,
+        add_pct,
+        max_pct,
         add_trigger: None,
     };
 
     if consensus == Bias::Neutral {
+        // Even in consolidation/neutral ranges, spot investors need an exact box-accumulation plan!
+        let (box_lo, box_hi) = if horizon.is_long_term() {
+            let lo = chan_sup.min(macro_lo + 0.12 * macro_span).max(1e-9);
+            let hi = chan_res.max(macro_hi - 0.12 * macro_span);
+            (lo, hi.max(lo + atr * 1.8))
+        } else {
+            (chan_sup.max(1e-9), chan_res.max(chan_sup + atr * 1.4))
+        };
+        let box_span = (box_hi - box_lo).max(atr * 1.5);
+        let bull_fvg_ce = fvgs
+            .iter()
+            .filter(|z| z.bullish)
+            .map(|z| 0.5 * (z.bottom + z.top))
+            .filter(|&ce| ce >= box_lo * 0.98 && ce < price - 0.15 * atr)
+            .min_by(|a, b| (*a - price).abs().total_cmp(&(*b - price).abs()));
+        let (raw_ambush, ambush_basis) = if let Some(ce) = bull_fvg_ce {
+            (ce, "箱底FVG中轴低吸".to_owned())
+        } else {
+            let base = (box_lo + 0.08 * box_span).min(price * 0.995);
+            (
+                base.max(box_lo),
+                if horizon.is_long_term() {
+                    "大箱体下沿定投低吸".to_owned()
+                } else {
+                    "箱体下沿低吸".to_owned()
+                },
+            )
+        };
+        let floor_ratio = if horizon.is_long_term() { 0.80 } else { 0.90 };
+        let stop_loss = (box_lo - (sl_atr + 0.30) * atr)
+            .min(raw_ambush - 0.45 * atr)
+            .max(raw_ambush * floor_ratio)
+            .max(1e-9);
+        let defense_add = (box_lo - 0.20 * atr).clamp(
+            stop_loss + (raw_ambush - stop_loss) * 0.25,
+            stop_loss + (raw_ambush - stop_loss) * 0.72,
+        );
+        let confirm_entry = (box_hi + 0.15 * atr).max(price * 1.005);
+        let take_profit_1 = box_hi.max(raw_ambush + t1_min_atr * atr);
+        let take_profit_2 = log_ext_up(box_lo, box_hi, if horizon == StrategyHorizon::LongTermMacro { 1.618 } else { 1.382 })
+            .max(take_profit_1 + t2_step_atr * atr);
+        let risk = (raw_ambush - stop_loss).max(atr * 0.4);
+        let ambush_rr = ((take_profit_1 - raw_ambush).max(0.0) / risk).clamp(0.0, 9.9);
+        let confirm_risk = (confirm_entry - box_lo).max(atr * 0.6);
+        let confirm_rr = ((take_profit_2 - confirm_entry).max(0.0) / confirm_risk).clamp(0.0, 9.9);
+        let strategy_note = format!(
+            "{period} {}（{}）：箱体震荡适合低吸高抛，下沿分批买 {:.0}%+{:.0}%，箱顶先兑现，放量突破 {} 再右侧追强",
+            horizon.label(),
+            horizon.holding_span(),
+            probe_pct,
+            add_pct,
+            chart::price(confirm_entry),
+        );
+        let neutral_plan = Some(TradePlan {
+            period: period.to_owned(),
+            horizon,
+            mode: SpotMode::RangeAccumulate,
+            probe_pct,
+            add_pct,
+            max_pct,
+            ambush_entry: raw_ambush,
+            ambush_basis,
+            confirm_entry,
+            confirm_basis: "放量破箱右侧追强".to_owned(),
+            defense_add,
+            defense_basis: if horizon.is_long_term() {
+                "插针黄金坑加仓".to_owned()
+            } else {
+                "下沿插针补仓".to_owned()
+            },
+            stop_loss,
+            take_profit_1,
+            take_profit_2,
+            ambush_rr,
+            confirm_rr,
+            strategy_note,
+        });
         return (
             Dimension {
                 bias: Bias::Neutral,
                 caution: false,
-                tag: "先观望·等方向".into(),
-                summary: format!("多空还没分出胜负，等站上 {} 或跌破 {} 再动", chart::price(chan_res), chart::price(chan_sup)),
-                detail: format!("当前在区间 {:.0}% 位置 · 上下边界 {}–{}", pos * 100.0, chart::price(chan_sup), chart::price(chan_res)),
+                tag: "震荡箱体·低吸高抛".into(),
+                summary: format!(
+                    "{period} 震荡区间 {}–{}，现货在下沿附近分批低吸、上沿高抛或等突破",
+                    chart::price(box_lo),
+                    chart::price(box_hi)
+                ),
+                detail: format!("当前在区间 {:.0}% 位置 · {}（{}）", pos * 100.0, horizon.label(), horizon.holding_span()),
             },
             ExecutionPlan {
                 scenario_a_label: "向上怎么看".into(),
-                scenario_a_text: format!("{period} 收盘放量站上 {} → 转强看涨，上看 {}", chart::price(chan_res), chart::price(chan_res + 1.5 * atr)),
+                scenario_a_text: format!("{period} 收盘放量站上 {} → 转强看涨，上看 {}", chart::price(box_hi), chart::price(take_profit_2)),
                 scenario_b_label: "向下怎么看".into(),
-                scenario_b_text: format!("{period} 收盘放量跌破 {} → 转弱防跌，下看 {}", chart::price(chan_sup), chart::price((chan_sup - 1.5 * atr).max(0.0))),
-                support: Some(chan_sup),
-                resistance: Some(chan_res.max(chan_sup * 1.001)),
-                invalidation: None,
+                scenario_b_text: format!("{period} 回踩 {} 附近分批低吸；有效跌破 {} 则暂停加仓防守", chart::price(raw_ambush), chart::price(stop_loss)),
+                support: Some(box_lo),
+                resistance: Some(box_hi.max(box_lo * 1.001)),
+                invalidation: Some(stop_loss),
+                trigger: Some(confirm_entry),
+                target_1: Some(take_profit_1),
+                target_2: Some(take_profit_2),
                 range_position: Some(pos),
-                rr_ratio: None,
+                rr_ratio: Some(ambush_rr),
                 chase_warning: false,
                 live_break_pending: false,
                 resweep_warning: false,
-                sizing: default_sizing,
+                sizing: PositionSizing {
+                    add_trigger: Some(defense_add),
+                    ..default_sizing
+                },
+                trade_plan: neutral_plan,
             },
         );
     }
@@ -1271,7 +1928,12 @@ fn eval_execution(
     let boundary = if bear { pa.lower } else { pa.upper };
     let confirmed = pa.closed_break == consensus;
     let live_pending = !confirmed && pa.live_break == consensus;
-    let chase_warning = (if bear { pos <= 0.24 } else { pos >= 0.76 }) && !confirmed && !live_pending;
+    // Layer A (Non-voting Gate): price just entered an opposing PRZ Red Box (Touched) -> block chasing!
+    let prz_gate = dual_prz.filter(|p| p.state == patterns::State::Touched && p.bullish == bear);
+    // Layer B (Right-side Confirmed): price rejected out of PRZ in consensus direction -> calibrate targets & stop!
+    let prz_confirmed = dual_prz.filter(|p| p.state == patterns::State::Confirmed && p.bullish != bear);
+    let chase_warning = prz_gate.is_some()
+        || ((if bear { pos <= 0.24 } else { pos >= 0.76 }) && !confirmed && !live_pending);
 
     // Swing Fibonacci 0.382 / 0.618 targets & secondary stop-hunt (1.272) reference
     let swing = &closed[closed.len().saturating_sub(28)..];
@@ -1283,6 +1945,12 @@ fn eval_execution(
     let chan_mid = 0.5 * (pa.upper + pa.lower);
 
     let trigger = (boundary + sign * 0.15 * atr).max(0.0);
+    let prz_t1 = prz_confirmed
+        .map(|p| p.target_t1)
+        .filter(|&v| (v - price) * sign > 0.25 * atr);
+    let prz_t2 = prz_confirmed
+        .map(|p| p.target_t2)
+        .filter(|&v| (v - price) * sign > 0.5 * atr);
     let wolfe_target = pa
         .wolfe
         .as_ref()
@@ -1294,21 +1962,37 @@ fn eval_execution(
         Pattern::BearFlag | Pattern::BullFlag | Pattern::RisingWedge | Pattern::FallingWedge
     )
     .then(|| (boundary + sign * (pa.pole_span * 0.65).clamp(1.2 * atr, 6.0 * atr)).max(boundary * 0.45));
-    let fib_t1 = ((fib_382 - trigger) * sign > 0.25 * atr).then_some(fib_382);
-    let fib_t2 = ((fib_618 - trigger) * sign > 0.60 * atr).then_some(fib_618);
-    let target_1 = wolfe_target
+    let fib_t1 = ((fib_382 - trigger) * sign > 0.25 * atr && (fib_382 - price) * sign >= 0.85 * atr).then_some(fib_382);
+    let fib_t2 = ((fib_618 - trigger) * sign > 0.60 * atr && (fib_618 - price) * sign >= 1.20 * atr).then_some(fib_618);
+    let raw_target_1 = prz_t1
+        .or(wolfe_target)
         .or(fib_t1)
         .or_else(|| {
             if bear { lo_pool } else { up_pool }
-                .filter(|&v| (v - trigger) * sign > 0.0)
+                .filter(|&v| (v - trigger) * sign > 0.0 && (v - price) * sign >= 1.0 * atr)
         })
         .or(measured_move)
         .unwrap_or((trigger + sign * 1.4 * atr).max(trigger * 0.8));
-    let target_2 = fib_t2
-        .filter(|&f| (f - target_1) * sign > 0.35 * atr)
+    let target_1 = if (t1_mult - 1.0).abs() > 1e-4 {
+        let dist = ((raw_target_1 - price) * sign).max(0.4 * atr) * t1_mult;
+        (price + sign * dist).max(price * 0.35)
+    } else {
+        raw_target_1
+    };
+    let target_2 = prz_t2
+        .filter(|&t| (t - target_1) * sign > 0.25 * atr)
+        .or_else(|| fib_t2.filter(|&f| (f - target_1) * sign > 0.35 * atr))
         .or_else(|| measured_move.filter(|&m| (m - target_1) * sign > 0.35 * atr))
         .unwrap_or((target_1 + sign * 1.5 * atr).max(target_1 * 0.75));
-    let invalidation = if bear { recent_hi.max(pa.sr_res) + 0.25 * atr } else { (recent_lo.min(pa.sr_sup) - 0.25 * atr).max(0.0) };
+    let base_invalidation = if bear {
+        recent_hi.max(pa.sr_res) + 0.25 * sl_mult * atr
+    } else {
+        (recent_lo.min(pa.sr_sup) - 0.25 * sl_mult * atr).max(0.0)
+    };
+    let invalidation = prz_confirmed
+        .map(|p| p.invalidation)
+        .filter(|&inv| (inv - price) * (-sign) > 0.2 * atr)
+        .unwrap_or(base_invalidation);
     let reclaim = (boundary - sign * 0.35 * span).clamp(chan_sup, chan_res);
     let rr = (((target_1 - price) * sign).max(0.0) / ((invalidation - price) * (-sign)).max(atr * 0.5)).clamp(0.0, 9.9);
 
@@ -1320,11 +2004,15 @@ fn eval_execution(
     let near_382 = (price - fib_382).abs() <= 0.85 * atr;
     let had_sweep = sweep_dir == consensus || (bear && pa.failed_upper) || (!bear && pa.failed_lower);
     let resweep_warning = !confirmed && (sweep_113 || had_sweep) && tight_sideways && near_382;
-    let add_trigger = if bear {
-        Some(sw_hi + sw_span * 0.14)
-    } else {
-        Some((sw_lo - sw_span * 0.14).max(price * 0.5))
-    };
+    let add_trigger = prz_confirmed
+        .and_then(|p| p.secondary.map(|s| 0.5 * (s.low + s.high)))
+        .or_else(|| {
+            if bear {
+                Some(sw_hi + sw_span * 0.14)
+            } else {
+                Some((sw_lo - sw_span * 0.14).max(price * 0.5))
+            }
+        });
 
     // S/R Flip invariant: broken boundaries flip roles and support strictly stays below resistance.
     let (mut sup, mut res) = match (bear, confirmed) {
@@ -1339,10 +2027,35 @@ fn eval_execution(
     }
 
     let (dir_w, brk_w, rail_w, chase_w) = if bear { ("偏空", "跌破", "下沿", "追空") } else { ("偏多", "突破", "上沿", "追高") };
-    let (exec_bias, caution, tag, summary) = if confirmed {
+    let (exec_bias, caution, tag, summary) = if let Some(p) = prz_gate {
+        (
+            Bias::Neutral,
+            true,
+            format!("抵PRZ红框·别{chase_w}"),
+            format!(
+                "已撞入双菲波PRZ红框（{}–{}），顺势先分批止盈防插针，切忌{chase_w}",
+                chart::price(p.primary.low),
+                chart::price(p.primary.high)
+            ),
+        )
+    } else if confirmed {
         (consensus, false, format!("已{brk_w}·信号确认"), format!("{period} 已收盘{brk_w} {}，看 {} → {}（认错 {}）", chart::price(boundary), chart::price(target_1), chart::price(target_2), chart::price(invalidation)))
     } else if live_pending {
         (Bias::Neutral, true, format!("刚破{rail_w}·等收盘"), format!("盘中刚穿破 {}，先等这根 {period} 收盘防假动作", chart::price(boundary)))
+    } else if let Some(p) = prz_confirmed {
+        (
+            consensus,
+            false,
+            "红框确认·右侧顺势".into(),
+            format!(
+                "双菲波红框（{}–{}）受阻确认，首仓5%看蓝100% {} → {}（认错 {}）",
+                chart::price(p.primary.low),
+                chart::price(p.primary.high),
+                chart::price(target_1),
+                chart::price(target_2),
+                chart::price(invalidation)
+            ),
+        )
     } else if resweep_warning {
         (Bias::Neutral, true, if bear { "横盘防二次扫高".into() } else { "横盘防二次扫低".into() }, format!("0.382（{}）附近横盘止跌，警惕主力二次扫损后再加速", chart::price(fib_382)))
     } else if chase_warning {
@@ -1351,12 +2064,37 @@ fn eval_execution(
         (consensus, false, format!("等{brk_w}再出手"), format!("等 {period} 收盘{brk_w} {} 再首仓5%跟进，盈亏比约 {rr:.1}:1", chart::price(trigger)))
     };
 
-    let scenario_a_text = if confirmed {
+    let scenario_a_text = if let Some(p) = prz_gate {
+        format!(
+            "顺势单在PRZ红框（{}–{}）先分批止盈；放量实体站稳 {} 则红框失效继续顺势",
+            chart::price(p.primary.low),
+            chart::price(p.primary.high),
+            chart::price(p.invalidation)
+        )
+    } else if prz_confirmed.is_some() {
+        format!(
+            "双菲波PRZ确认 → 首仓5%顺势看蓝100% {} · 二目标 {}（外侧失效 {}）",
+            chart::price(target_1),
+            chart::price(target_2),
+            chart::price(invalidation)
+        )
+    } else if confirmed {
         format!("已确认{brk_w}{rail_w} → 0.382/一目标 {} · 0.618/二目标 {}（认错 {}）", chart::price(target_1), chart::price(target_2), chart::price(invalidation))
     } else {
         format!("{period} 收盘{brk_w} {} 试仓5% → 看 {} / {}（中轴 {}）", chart::price(trigger), chart::price(target_1), chart::price(target_2), chart::price(chan_mid))
     };
-    let (scenario_b_label, scenario_b_text) = if resweep_warning {
+    let (scenario_b_label, scenario_b_text) = if let Some(p) = prz_gate {
+        let rev_verb = if bear { "探底拉回" } else { "插针跌回" };
+        let zone_edge = if bear { p.primary.high } else { p.primary.low };
+        (
+            "红框防反转".into(),
+            format!(
+                "若在红框内{rev_verb}脱离 {} → 防反转回踩蓝100%（{}），不重仓硬扛",
+                chart::price(zone_edge),
+                chart::price(p.target_t1)
+            ),
+        )
+    } else if resweep_warning {
         if bear {
             (
                 "剧本B·防扫高".into(),
@@ -1382,6 +2120,280 @@ fn eval_execution(
         ("走反怎么办".into(), format!("若冲高回落跌破 {} → 防假突破，退守支撑 {}", chart::price(reclaim), chart::price(recent_lo.min(chan_sup))))
     };
 
+    // Construct Spot-First, Horizon-Calibrated actionable TradePlan.
+    // Every mode (TrendBuy / BearDefense) obeys the clean spot geometry:
+    //   0 < stop_loss < defense_add < ambush_entry < take_profit_1 <= take_profit_2
+    let bull_fvg_ce = fvgs
+        .iter()
+        .filter(|z| z.bullish)
+        .map(|z| 0.5 * (z.bottom + z.top))
+        .filter(|&ce| {
+            let d = price - ce;
+            d >= 0.10 * atr && d <= 4.0 * atr
+        })
+        .min_by(|a, b| (*a - price).abs().total_cmp(&(*b - price).abs()));
+    let bear_fvg_ce = fvgs
+        .iter()
+        .filter(|z| !z.bullish)
+        .map(|z| 0.5 * (z.bottom + z.top))
+        .filter(|&ce| {
+            let d = ce - price;
+            d >= 0.10 * atr && d <= 4.0 * atr
+        })
+        .min_by(|a, b| (*a - price).abs().total_cmp(&(*b - price).abs()));
+
+    let trade_plan = if !bear {
+        // Spot TrendBuy: pullback accumulation + wide long-term defense + horizon-scaled targets.
+        let (mut ambush_entry, ambush_basis) = if let Some(p) = prz_confirmed {
+            (0.5 * (p.primary.low + p.primary.high), "回踩PRZ红框低吸".to_owned())
+        } else if let Some(ce) = bull_fvg_ce {
+            (ce, "回踩FVG中轴低吸".to_owned())
+        } else if confirmed && !horizon.is_long_term() {
+            (boundary, "回踩突破S/R低吸".to_owned())
+        } else if horizon.is_long_term() {
+            let log_382 = log_ret_down(macro_lo, macro_hi, 0.382);
+            let candidate = if log_382 < price - 0.25 * atr && log_382 > macro_lo {
+                log_382.max(pa.lower.max(chan_sup))
+            } else {
+                pa.lower.max(chan_sup)
+            };
+            (
+                candidate.min(price * 0.995).max(macro_lo),
+                if horizon == StrategyHorizon::LongTermMacro {
+                    "回踩大周期对数支撑/0.382低吸".to_owned()
+                } else {
+                    "回踩日线结构支撑低吸".to_owned()
+                },
+            )
+        } else {
+            (pa.lower.max(chan_sup), "回踩通道下沿低吸".to_owned())
+        };
+
+        let (confirm_entry, confirm_basis) = if confirmed || prz_confirmed.is_some() {
+            (price, "右侧多头已确认".to_owned())
+        } else {
+            (trigger, "收盘突破上沿右侧追强".to_owned())
+        };
+
+        // Long-term horizons widen stop_loss to structural/cycle support so normal noise never shakes out spot holders.
+        let wide_floor = match horizon {
+            StrategyHorizon::ShortTerm => invalidation,
+            StrategyHorizon::Swing4H => invalidation.min(chan_sup - sl_atr * atr),
+            StrategyHorizon::MidLongDaily => {
+                let log_618 = log_ret_down(macro_lo, macro_hi, 0.618);
+                invalidation
+                    .min(chan_sup - sl_atr * atr)
+                    .min(log_618.min(macro_lo + 0.15 * macro_span) - 0.35 * atr)
+            }
+            StrategyHorizon::LongTermMacro => {
+                (macro_lo.min(chan_sup) - sl_atr * atr).min(invalidation)
+            }
+        }
+        .max(ambush_entry * if horizon.is_long_term() { 0.55 } else { 0.78 })
+        .max(1e-9);
+
+        let stop_loss = wide_floor.min(ambush_entry - (sl_atr + 0.35) * atr).max(1e-9);
+        if ambush_entry <= stop_loss + 0.25 * atr {
+            ambush_entry = stop_loss + 0.50 * atr;
+        }
+
+        let (raw_def, defense_basis) =
+            if let Some(sec) = prz_confirmed.or(prz_gate).and_then(|p| p.secondary) {
+                (0.5 * (sec.low + sec.high), "双菲波防扫二档".to_owned())
+            } else if horizon.is_long_term() {
+                let log_50 = log_ret_down(macro_lo, macro_hi, 0.50);
+                (log_50, "对数0.50深回踩加仓".to_owned())
+            } else if let Some(at) = add_trigger {
+                (at, "1.13防扫接针位".to_owned())
+            } else {
+                (ambush_entry - 0.5 * atr, "次级补仓位".to_owned())
+            };
+        let defense_add = if raw_def > stop_loss + 0.15 * atr && raw_def < ambush_entry - 0.05 * atr
+        {
+            raw_def
+        } else {
+            stop_loss + (ambush_entry - stop_loss) * 0.45
+        };
+
+        let (take_profit_1, take_profit_2) = match horizon {
+            StrategyHorizon::ShortTerm => {
+                let tp1 = target_1.max(confirm_entry.max(ambush_entry) + 0.55 * atr);
+                let tp2 = target_2.max(tp1 + t2_step_atr * atr);
+                (tp1, tp2)
+            }
+            StrategyHorizon::Swing4H => {
+                let tp1 = target_1
+                    .max(confirm_entry.max(ambush_entry) + 0.60 * atr)
+                    .max(ambush_entry + t1_min_atr * atr);
+                let tp2 = target_2
+                    .max(macro_hi)
+                    .max(tp1 + t2_step_atr * atr);
+                (tp1, tp2)
+            }
+            StrategyHorizon::MidLongDaily => {
+                let tp1 = target_1
+                    .max(macro_hi)
+                    .max(confirm_entry.max(ambush_entry) + t1_min_atr * atr);
+                let tp2 = log_ext_up(macro_lo, macro_hi, 1.272)
+                    .max(target_2)
+                    .max(tp1 + t2_step_atr * atr);
+                (tp1, tp2)
+            }
+            StrategyHorizon::LongTermMacro => {
+                let tp1 = target_1
+                    .max(macro_hi)
+                    .max(confirm_entry.max(ambush_entry) + t1_min_atr * atr);
+                let tp2 = log_ext_up(macro_lo, macro_hi, 1.618)
+                    .max(target_2)
+                    .max(tp1 + t2_step_atr * atr);
+                (tp1, tp2)
+            }
+        };
+
+        let calc_rr = |ent: f64, tp: f64| {
+            let risk = (ent - stop_loss).max(atr * 0.4);
+            let reward = (tp - ent).max(0.0);
+            (reward / risk).clamp(0.0, 9.9)
+        };
+        let strategy_note = format!(
+            "{period} {}（{}）：多头趋势顺势回踩低吸 {:.0}%+{:.0}%（单币上限 {:.0}%），防守 {}，分批止盈 {} → {}",
+            horizon.label(),
+            horizon.holding_span(),
+            probe_pct,
+            add_pct,
+            max_pct,
+            chart::price(stop_loss),
+            chart::price(take_profit_1),
+            chart::price(take_profit_2),
+        );
+        Some(TradePlan {
+            period: period.to_owned(),
+            horizon,
+            mode: SpotMode::TrendBuy,
+            probe_pct,
+            add_pct,
+            max_pct,
+            ambush_entry,
+            ambush_basis,
+            confirm_entry,
+            confirm_basis,
+            defense_add,
+            defense_basis,
+            stop_loss,
+            take_profit_1,
+            take_profit_2,
+            ambush_rr: calc_rr(ambush_entry, take_profit_1),
+            confirm_rr: calc_rr(confirm_entry, take_profit_1),
+            strategy_note,
+        })
+    } else {
+        // Spot BearDefense: NEVER suggest opening a short!
+        // Provide exact left-side dip accumulation tiers BELOW price, rally trim T1 ABOVE price,
+        // right-side bullish reversal confirmation ABOVE price, and deep stop-buying floor.
+        let log_50 = log_ret_down(macro_lo, macro_hi, 0.50);
+        let log_618 = log_ret_down(macro_lo, macro_hi, 0.618);
+        let (ambush_entry, ambush_basis) = if horizon.is_long_term() {
+            let dip1 = target_1
+                .min(log_50.max(macro_lo))
+                .min(price - 0.50 * atr)
+                .max(macro_lo * 0.85)
+                .max(1e-9);
+            (
+                dip1,
+                if horizon == StrategyHorizon::LongTermMacro {
+                    "大周期左侧价值区接货".to_owned()
+                } else {
+                    "日线回调0.50/支撑左侧接货".to_owned()
+                },
+            )
+        } else {
+            let dip1 = target_1
+                .min(price - 0.35 * atr)
+                .max(price * 0.65)
+                .max(1e-9);
+            (dip1, "左侧强支撑/0.382接货".to_owned())
+        };
+
+        let raw_dip2 = if horizon.is_long_term() {
+            target_2
+                .min(log_618)
+                .min(ambush_entry - 0.60 * atr)
+                .max(ambush_entry * 0.62)
+        } else {
+            target_2
+                .min(ambush_entry - 0.45 * atr)
+                .max(ambush_entry * 0.78)
+        }
+        .max(1e-9);
+        let defense_add = raw_dip2.min(ambush_entry - 0.35 * atr).max(1e-9);
+        let defense_basis = if horizon.is_long_term() {
+            "深跌0.618/大下轨黄金坑".to_owned()
+        } else {
+            "深跌二档接针补仓".to_owned()
+        };
+
+        let stop_loss = (defense_add - (sl_atr + 0.45) * atr)
+            .min(defense_add * 0.94)
+            .max(defense_add * if horizon.is_long_term() { 0.72 } else { 0.86 })
+            .max(1e-9);
+
+        let rebound_res = if let Some(p) = prz_confirmed {
+            0.5 * (p.primary.low + p.primary.high)
+        } else if let Some(ce) = bear_fvg_ce {
+            ce
+        } else if confirmed {
+            boundary.max(chan_mid)
+        } else {
+            pa.upper.min(chan_res)
+        };
+        let take_profit_1 = rebound_res
+            .max(price + 0.25 * atr)
+            .max(ambush_entry + t1_min_atr * atr);
+        let confirm_entry = invalidation
+            .max(take_profit_1 * 1.005)
+            .max(price + 0.60 * atr);
+        let confirm_basis = "站回压力位·右侧转强买点".to_owned();
+        let take_profit_2 = macro_hi
+            .max(confirm_entry + t2_step_atr * atr)
+            .max(take_profit_1 + t2_step_atr * atr);
+
+        let risk = (ambush_entry - stop_loss).max(atr * 0.4);
+        let ambush_rr = ((take_profit_1 - ambush_entry).max(0.0) / risk).clamp(0.0, 9.9);
+        let confirm_risk = (confirm_entry - ambush_entry).max(atr * 0.6);
+        let confirm_rr = ((take_profit_2 - confirm_entry).max(0.0) / confirm_risk).clamp(0.0, 9.9);
+        let strategy_note = format!(
+            "{period} {}（{}）：偏空阶段切忌追高，有货反抽 {} 减仓；空仓等跌至 {} / {} 分批左侧接货，或等站回 {} 右侧转强",
+            horizon.label(),
+            horizon.holding_span(),
+            chart::price(take_profit_1),
+            chart::price(ambush_entry),
+            chart::price(defense_add),
+            chart::price(confirm_entry),
+        );
+        Some(TradePlan {
+            period: period.to_owned(),
+            horizon,
+            mode: SpotMode::BearDefense,
+            probe_pct,
+            add_pct,
+            max_pct,
+            ambush_entry,
+            ambush_basis,
+            confirm_entry,
+            confirm_basis,
+            defense_add,
+            defense_basis,
+            stop_loss,
+            take_profit_1,
+            take_profit_2,
+            ambush_rr,
+            confirm_rr,
+            strategy_note,
+        })
+    };
+
+    let plan_add_trigger = trade_plan.as_ref().map(|tp| tp.defense_add);
+
     (
         Dimension {
             bias: exec_bias,
@@ -1398,19 +2410,197 @@ fn eval_execution(
             support: Some(sup),
             resistance: Some(res),
             invalidation: Some(invalidation),
+            trigger: Some(trigger),
+            target_1: Some(target_1),
+            target_2: Some(target_2),
             range_position: Some(pos),
             rr_ratio: Some(rr),
             chase_warning,
             live_break_pending: live_pending,
             resweep_warning,
             sizing: PositionSizing {
-                probe_pct: 5.0,
-                add_pct: 5.0,
-                max_pct: 30.0,
-                add_trigger,
+                probe_pct,
+                add_pct,
+                max_pct,
+                add_trigger: plan_add_trigger,
             },
+            trade_plan,
         },
     )
+}
+
+/// Computes an exact horizon-calibrated Spot TradePlan directly from any chart timeframe's candles
+/// (`4小时` / `1日` / `4日` / `1周` / `1月` / `4月` / `1年` or intraday).
+/// Even when long-term Monthly/4-Month/Yearly charts have fewer than 24 bars (e.g. newer coins),
+/// falls back to a logarithmic cycle Spot strategy so long-term investors always get concrete levels.
+pub fn chart_trade_plan(
+    raw: &[Candle],
+    period: crate::market::Period,
+    ctx: &AnalysisContext<'_>,
+) -> Option<TradePlan> {
+    if raw.len() < 4 {
+        return None;
+    }
+    let horizon = StrategyHorizon::from_period(period);
+    let label = match period {
+        crate::market::Period::Hour => "1H",
+        crate::market::Period::FourHours => "4H",
+        crate::market::Period::Day => "日K",
+        crate::market::Period::Week => "周K",
+        crate::market::Period::Month => "月K",
+        other => other.label(),
+    };
+    if raw.len() >= 24 {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let reading = wyckoff::read_live(raw, period.duration_ms(), now_ms);
+        let mut eff_ctx = ctx.clone();
+        if horizon.is_long_term() {
+            eff_ctx.use_log = true;
+        }
+        if let Some(rep) = analyze_with_context(raw, &reading, &eff_ctx, label) {
+            if let Some(tp) = rep.plan.trade_plan {
+                return Some(tp);
+            }
+        }
+    }
+    macro_spot_fallback_plan(raw, horizon, label)
+}
+
+/// Logarithmic cycle-level Spot TradePlan for long-term timeframes with limited history (4–23 bars,
+/// such as Monthly / 4-Month / Yearly charts or recently listed tokens).
+fn macro_spot_fallback_plan(
+    raw: &[Candle],
+    horizon: StrategyHorizon,
+    period: &str,
+) -> Option<TradePlan> {
+    let mut bars = Vec::with_capacity(raw.len());
+    for c in raw {
+        if let Some(b) = Bar::sanitize(c) {
+            bars.push(b);
+        }
+    }
+    if bars.len() < 4 {
+        return None;
+    }
+    let live = *bars.last()?;
+    let price = live.close;
+    let hi = bars.iter().map(|b| b.high).fold(price, f64::max);
+    let lo = bars.iter().map(|b| b.low).fold(price, f64::min).max(1e-9);
+    if hi <= lo * 1.01 || !hi.is_finite() {
+        return None;
+    }
+    let (probe_pct, add_pct, max_pct) = horizon.spot_sizing();
+    let log_span = (hi.ln() - lo.ln()).max(0.05);
+    let log_pos = ((price.ln() - lo.ln()) / log_span).clamp(0.0, 1.0);
+    let log_ret = |r: f64| (hi.ln() - r * log_span).exp();
+    let log_ext = |e: f64| (lo.ln() + e * log_span).exp();
+    let tail_start = bars.len().saturating_sub(4);
+    let recent_up = price >= bars[tail_start].close * 1.03;
+    let recent_dn = price <= bars[tail_start].close * 0.95;
+
+    let mode = if recent_dn && log_pos < 0.55 {
+        SpotMode::BearDefense
+    } else if recent_up || log_pos >= 0.55 {
+        SpotMode::TrendBuy
+    } else {
+        SpotMode::RangeAccumulate
+    };
+
+    let (ambush_entry, ambush_basis, defense_add, defense_basis, stop_loss, confirm_entry, confirm_basis, take_profit_1, take_profit_2) =
+        match mode {
+            SpotMode::TrendBuy => {
+                let amb = log_ret(0.382).min(price * 0.96).max(lo * 1.02);
+                let def = log_ret(0.618).min(amb * 0.90).max(lo * 1.01);
+                let sl = (lo * 0.92).min(def * 0.88).max(1e-9);
+                let cfm = hi.max(price * 1.02);
+                let tp1 = hi.max(price * 1.18);
+                let tp2 = log_ext(1.382).max(tp1 * 1.25);
+                (
+                    amb,
+                    "对数0.382大周期回踩低吸".to_owned(),
+                    def,
+                    "对数0.618深回踩加仓".to_owned(),
+                    sl,
+                    cfm,
+                    "突破前高主升确认".to_owned(),
+                    tp1,
+                    tp2,
+                )
+            }
+            SpotMode::RangeAccumulate => {
+                let amb = log_ret(0.618).min(price * 0.96).max(lo * 1.03);
+                let def = log_ret(0.786).min(amb * 0.90).max(lo);
+                let sl = (lo * 0.90).min(def * 0.88).max(1e-9);
+                let cfm = hi * 1.02;
+                let tp1 = log_ret(0.236).max(price * 1.15);
+                let tp2 = log_ext(1.272).max(tp1 * 1.25);
+                (
+                    amb,
+                    "大箱体下沿价值低吸".to_owned(),
+                    def,
+                    "周期底黄金坑补仓".to_owned(),
+                    sl,
+                    cfm,
+                    "放量突破大箱体上沿".to_owned(),
+                    tp1,
+                    tp2,
+                )
+            }
+            SpotMode::BearDefense => {
+                let amb = log_ret(0.618).min(price * 0.92).max(lo * 1.02);
+                let def = log_ret(0.786).min(amb * 0.88).max(lo * 0.96);
+                let sl = (def * 0.86).max(1e-9);
+                let tp1 = log_ret(0.382).max(price * 1.12);
+                let cfm = log_ret(0.236).max(tp1 * 1.05);
+                let tp2 = hi.max(cfm * 1.15);
+                (
+                    amb,
+                    "左侧0.618价值区接货".to_owned(),
+                    def,
+                    "大周期底部黄金坑加仓".to_owned(),
+                    sl,
+                    cfm,
+                    "收复大周期压力右侧转强".to_owned(),
+                    tp1,
+                    tp2,
+                )
+            }
+        };
+
+    let risk = (ambush_entry - stop_loss).max(ambush_entry * 0.05);
+    let ambush_rr = ((take_profit_1 - ambush_entry).max(0.0) / risk).clamp(0.0, 9.9);
+    let confirm_risk = (confirm_entry - ambush_entry).max(confirm_entry * 0.06);
+    let confirm_rr = ((take_profit_2 - confirm_entry).max(0.0) / confirm_risk).clamp(0.0, 9.9);
+    let strategy_note = format!(
+        "{period} {}（{}）：对数周期低点 {} – 高点 {}，现货按 {:.0}%+{:.0}% 分批布局（上限 {:.0}%）",
+        horizon.label(),
+        horizon.holding_span(),
+        chart::price(lo),
+        chart::price(hi),
+        probe_pct,
+        add_pct,
+        max_pct,
+    );
+    Some(TradePlan {
+        period: period.to_owned(),
+        horizon,
+        mode,
+        probe_pct,
+        add_pct,
+        max_pct,
+        ambush_entry,
+        ambush_basis,
+        confirm_entry,
+        confirm_basis,
+        defense_add,
+        defense_basis,
+        stop_loss,
+        take_profit_1,
+        take_profit_2,
+        ambush_rr,
+        confirm_rr,
+        strategy_note,
+    })
 }
 
 #[cfg(test)]
@@ -1675,6 +2865,7 @@ mod tests {
             macro_period: "日K",
             derivatives: Some(&deriv),
             use_log: true,
+            calibration: None,
         };
         let rep = analyze_with_context(&bars, &wy, &ctx, "4H").expect("ctx report");
         assert!(
@@ -1686,7 +2877,255 @@ mod tests {
         assert!(tag.contains("费率负转正"), "unexpected funding tag: {tag}");
         assert_eq!(bias, Bias::Down);
         assert!(caution);
-        assert_eq!(rep.plan.sizing.probe_pct, 5.0);
+        assert_eq!(rep.plan.sizing.probe_pct, 10.0);
         assert_eq!(rep.plan.sizing.max_pct, 30.0);
+    }
+
+    #[test]
+    fn dual_fib_prz_layered_gate_and_confirmed_resonance() {
+        // Exact Dec 5-6 BTC X-A-B-C sequence producing Dual-127.2% Red Box ~$47,559–$47,808.
+        let build_seq = |tail: &[(f64, f64, f64, f64)]| -> Vec<Candle> {
+            let keyframes: [(usize, f64); 7] = [
+                (0, 49_000.0),
+                (4, 44_200.0),
+                (8, 46_121.73),  // X (Blue 100%)
+                (16, 40_838.57), // A (Blue 0% / White A)
+                (22, 44_997.96), // B (~78.6% of XA)
+                (28, 42_517.45), // C (~60% of AB)
+                (36, 46_400.0),  // breakout rally toward Red Box
+            ];
+            let mut series = Vec::new();
+            for w in keyframes.windows(2) {
+                let (i0, p0) = w[0];
+                let (i1, p1) = w[1];
+                let steps = i1 - i0;
+                for k in 0..steps {
+                    series.push(p0 + (p1 - p0) * (k as f64 / steps as f64));
+                }
+            }
+            series.push(46_400.0);
+            let mut bars: Vec<Candle> = series
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| {
+                    let prev = if i > 0 { series[i - 1] } else { p };
+                    let o = prev + (p - prev) * 0.25;
+                    mk_bar(i, o, p + 90.0, p - 90.0, p, 25_000.0)
+                })
+                .collect();
+            let base = bars.len();
+            for (k, &(o, h, l, c)) in tail.iter().enumerate() {
+                bars.push(mk_bar(base + k, o, h, l, c, 45_000.0));
+            }
+            bars
+        };
+
+        // 1) Touched layer: strong rally enters bearish Red Box ($47,680) -> Pillar 1-3 stay Up (unpolluted!),
+        //    while Pillar 4 blocks chasing with amber PRZ Red Box warning.
+        let touched_bars = build_seq(&[
+            (46_400.0, 47_200.0, 46_350.0, 47_150.0),
+            (47_150.0, 47_740.0, 47_100.0, 47_680.0),
+            (47_680.0, 47_790.0, 47_550.0, 47_690.0),
+        ]);
+        let mut wy_up = wyckoff::read(&touched_bars);
+        wy_up.bias = Bias::Up;
+        let rep_t = analyze(&touched_bars, &wy_up, None, "1H").expect("touched prz report");
+        assert_eq!(rep_t.bias, Bias::Up, "Touched PRZ must NOT pollute 3-pillar bull consensus");
+        assert!(rep_t.plan.chase_warning, "Touched PRZ must trigger Pillar 4 chase gate");
+        assert!(rep_t.dimensions[3].caution);
+        assert!(
+            rep_t.dimensions[3].tag.contains("PRZ红框"),
+            "expected PRZ gate tag, got {}",
+            rep_t.dimensions[3].tag
+        );
+        assert!(
+            rep_t.verdict_badge.contains("抵PRZ红框"),
+            "expected PRZ gate verdict, got {}",
+            rep_t.verdict_badge
+        );
+
+        // 2) Confirmed layer: after piercing Red Box ($47,780), heavy sell-off rejects back below $46,850
+        //    -> right-side PRZ reversal joins consensus & aligns defense sizing to secondary Dual-138.2%.
+        let confirmed_bars = build_seq(&[
+            (46_400.0, 47_350.0, 46_350.0, 47_300.0),
+            (47_300.0, 47_780.0, 47_100.0, 47_180.0),
+            (47_180.0, 47_220.0, 46_720.0, 46_800.0),
+            (46_800.0, 46_880.0, 46_650.0, 46_740.0),
+        ]);
+        let mut wy_dn = wyckoff::read(&confirmed_bars);
+        wy_dn.bias = Bias::Down;
+        let rep_c = analyze(&confirmed_bars, &wy_dn, None, "1H").expect("confirmed prz report");
+        assert_eq!(rep_c.bias, Bias::Down);
+        assert!(rep_c.prz_in_zone);
+        assert!(
+            rep_c.plan.sizing.add_trigger.is_some_and(|lv| lv > 47_900.0 && lv < 48_600.0),
+            "expected +5% defense add near Dual-138.2% (48,140–48,266), got {:?}",
+            rep_c.plan.sizing.add_trigger
+        );
+    }
+
+    #[test]
+    fn entry_opportunity_requires_all_six_checks_and_blocks_conflicts() {
+        // Strong bull flag confirmed breakout with clean R:R >= 1.5
+        let mut bars = Vec::new();
+        for i in 0..14 {
+            let p = 100.0 + i as f64 * 2.2;
+            bars.push(mk_bar(i, p - 0.8, p + 1.0, p - 1.1, p, 40_000.0));
+        }
+        for i in 0..16 {
+            let base = 130.0 - i as f64 * 0.25 + if i % 2 == 0 { 0.4 } else { -0.4 };
+            bars.push(mk_bar(14 + i, base + 0.1, base + 0.8, base - 0.8, base - 0.1, 16_000.0));
+        }
+        // Clean textbook confirmed breakout just above flag upper rail (good R:R, not chased!)
+        bars.push(mk_bar(30, 126.8, 129.2, 126.5, 128.9, 58_000.0));
+        bars.push(mk_bar(31, 128.9, 129.5, 128.4, 129.1, 42_000.0));
+        let mut wy = wyckoff::read(&bars);
+        wy.bias = Bias::Up;
+
+        let healthy_deriv = DerivativesSnapshot {
+            source: "Gate".into(),
+            funding_rate: 0.00002,
+            recent_rates: vec![0.00002, 0.00001],
+            open_interest_usd: Some(1_200_000_000.0),
+            updated_stamp: 0,
+        };
+        let ok_ctx = AnalysisContext {
+            macro_bias: Some(Bias::Up),
+            derivatives: Some(&healthy_deriv),
+            ..Default::default()
+        };
+        let rep_ok = analyze_with_context(&bars, &wy, &ok_ctx, "4H").expect("all-pass rep");
+        assert!(
+            rep_ok.checklist.all_passed(),
+            "expected 6/6 pass, got {:?} (rr={:?}, bias={:?}, aligned={})",
+            rep_ok.checklist,
+            rep_ok.plan.rr_ratio,
+            rep_ok.bias,
+            rep_ok.aligned
+        );
+        let opp = rep_ok.opportunity.expect("entry opportunity must fire on 6/6");
+        assert_eq!(opp.tier, OpportunityTier::Confirmed);
+        assert!(opp.bullish);
+        assert!(opp.rr_ratio >= 1.5);
+
+        // Tier 1 (Prepare): live intrabar breakout before close -> all hard baselines pass, only waiting candle close!
+        let mut live_bars = bars[..30].to_vec();
+        live_bars.push(mk_bar(30, 126.8, 129.1, 126.5, 128.9, 52_000.0));
+        let mut wy_live = wyckoff::read(&live_bars);
+        wy_live.bias = Bias::Up;
+        let rep_prep = analyze_with_context(&live_bars, &wy_live, &ok_ctx, "4H").expect("prep rep");
+        let prep_opp = rep_prep.opportunity.unwrap_or_else(|| {
+            panic!(
+                "Tier 1 Prepare failed: checklist={:?} bias={:?} aligned={} rr={:?} chase={} pending={} resweep={}",
+                rep_prep.checklist,
+                rep_prep.bias,
+                rep_prep.aligned,
+                rep_prep.plan.rr_ratio,
+                rep_prep.plan.chase_warning,
+                rep_prep.plan.live_break_pending,
+                rep_prep.plan.resweep_warning
+            )
+        });
+        assert_eq!(prep_opp.tier, OpportunityTier::Prepare);
+        assert!(prep_opp.bullish);
+        assert!(prep_opp.rr_ratio >= 1.5);
+
+        // Macro conflict must block opportunity even when lower TF is bullish
+        let conflict_ctx = AnalysisContext {
+            macro_bias: Some(Bias::Down),
+            derivatives: Some(&healthy_deriv),
+            ..Default::default()
+        };
+        let rep_conflict = analyze_with_context(&bars, &wy, &conflict_ctx, "4H").expect("conflict rep");
+        assert!(!rep_conflict.checklist.macro_aligned);
+        assert!(rep_conflict.opportunity.is_none());
+
+        // Overheated positive funding must block bullish entry opportunity
+        let crowded_deriv = DerivativesSnapshot {
+            source: "Gate".into(),
+            funding_rate: 0.00025,
+            recent_rates: vec![0.00025, 0.00020],
+            open_interest_usd: Some(2_000_000_000.0),
+            updated_stamp: 0,
+        };
+        let crowded_ctx = AnalysisContext {
+            macro_bias: Some(Bias::Up),
+            derivatives: Some(&crowded_deriv),
+            ..Default::default()
+        };
+        let rep_crowded = analyze_with_context(&bars, &wy, &crowded_ctx, "4H").expect("crowded rep");
+        assert!(!rep_crowded.checklist.funding_healthy);
+        assert!(rep_crowded.opportunity.is_none());
+
+        // Verify TradePlan logical ordering invariant (SL < defense_add < ambush_entry < TP1 < TP2 for bull)
+        let tp = rep_ok.plan.trade_plan.expect("trade plan present");
+        assert_eq!(tp.mode, SpotMode::TrendBuy);
+        assert!(tp.stop_loss < tp.defense_add && tp.defense_add < tp.ambush_entry);
+        assert!(tp.take_profit_1 > tp.confirm_entry && tp.take_profit_2 >= tp.take_profit_1);
+
+        // Verify rolling backtest executes cleanly on a 70-bar trend series
+        let mut bt_bars = bars.clone();
+        for k in 0..40 {
+            let p = 129.0 + k as f64 * 0.6;
+            bt_bars.push(mk_bar(32 + k, p - 0.3, p + 0.8, p - 0.5, p, 35_000.0));
+        }
+        let stats = backtest_recent(&bt_bars, false, "4H");
+        assert!(stats.win_rate_pct >= 0.0 && stats.win_rate_pct <= 100.0);
+    }
+
+    #[test]
+    fn spot_trade_plan_adapts_by_horizon_and_handles_long_term_weekly_monthly() {
+        use crate::market::Period;
+        // 1) Bullish multi-month trend series: compare ShortTerm (1H) vs MidLongDaily (日K) vs LongTermMacro (周K)
+        let mut up_bars = Vec::new();
+        for i in 0..70 {
+            let base = 20_000.0 * (1.018_f64).powi(i as i32);
+            let wave = if i % 6 == 0 { 0.96 } else { 1.0 };
+            let c = base * wave;
+            up_bars.push(mk_bar(i, c * 0.99, c * 1.025, c * 0.97, c, 50_000.0));
+        }
+        let ctx_lin = AnalysisContext::default();
+        let tp_1h = chart_trade_plan(&up_bars, Period::Hour, &ctx_lin).expect("1H plan");
+        let tp_4h = chart_trade_plan(&up_bars, Period::FourHours, &ctx_lin).expect("4H plan");
+        let tp_1d = chart_trade_plan(&up_bars, Period::Day, &ctx_lin).expect("1D plan");
+        let tp_1w = chart_trade_plan(&up_bars, Period::Week, &ctx_lin).expect("1W plan");
+
+        assert_eq!(tp_1h.horizon, StrategyHorizon::ShortTerm);
+        assert_eq!(tp_4h.horizon, StrategyHorizon::Swing4H);
+        assert_eq!(tp_1d.horizon, StrategyHorizon::MidLongDaily);
+        assert_eq!(tp_1w.horizon, StrategyHorizon::LongTermMacro);
+        assert!(tp_1h.probe_pct < tp_4h.probe_pct && tp_4h.probe_pct < tp_1d.probe_pct && tp_1d.probe_pct < tp_1w.probe_pct);
+        assert!(tp_1w.max_pct >= 60.0);
+        // Weekly long-term stop must be wider (lower) and macro T2 target higher than 1H short-term
+        assert!(tp_1w.stop_loss < tp_1h.stop_loss, "1W SL {} should be wider than 1H SL {}", tp_1w.stop_loss, tp_1h.stop_loss);
+        assert!(tp_1w.take_profit_2 > tp_1h.take_profit_2, "1W T2 {} should exceed 1H T2 {}", tp_1w.take_profit_2, tp_1h.take_profit_2);
+        for tp in [&tp_1h, &tp_4h, &tp_1d, &tp_1w] {
+            assert!(tp.stop_loss > 0.0 && tp.stop_loss < tp.defense_add && tp.defense_add < tp.ambush_entry);
+            assert!(tp.take_profit_1 > tp.ambush_entry && tp.take_profit_2 >= tp.take_profit_1);
+        }
+
+        // 2) Bearish trend produces Spot BearDefense (buy dips below price, trim/reversal above price)
+        let mut dn_bars = Vec::new();
+        for i in 0..45 {
+            let c = 100_000.0 * (0.985_f64).powi(i as i32);
+            dn_bars.push(mk_bar(i, c * 1.01, c * 1.02, c * 0.975, c, 45_000.0));
+        }
+        let last_px = dn_bars.last().unwrap().close;
+        let tp_bear = chart_trade_plan(&dn_bars, Period::Day, &ctx_lin).expect("daily bear spot plan");
+        assert!(tp_bear.stop_loss > 0.0 && tp_bear.stop_loss < tp_bear.defense_add && tp_bear.defense_add < tp_bear.ambush_entry);
+        assert!(tp_bear.ambush_entry < last_px, "spot bear ambush {} must sit below price {}", tp_bear.ambush_entry, last_px);
+        assert!(tp_bear.take_profit_1 > tp_bear.ambush_entry && tp_bear.take_profit_2 >= tp_bear.take_profit_1);
+
+        // 3) Short-history Monthly/Yearly chart (only 8 bars < 24) still produces valid LongTermMacro Spot plan
+        let short_monthly: Vec<Candle> = (0..8)
+            .map(|i| {
+                let c = 30_000.0 * (1.12_f64).powi(i as i32);
+                mk_bar(i, c * 0.94, c * 1.08, c * 0.90, c, 90_000.0)
+            })
+            .collect();
+        let tp_1m = chart_trade_plan(&short_monthly, Period::Month, &ctx_lin).expect("short-history 1M plan");
+        assert_eq!(tp_1m.horizon, StrategyHorizon::LongTermMacro);
+        assert!(tp_1m.stop_loss > 0.0 && tp_1m.stop_loss < tp_1m.defense_add && tp_1m.defense_add < tp_1m.ambush_entry);
+        assert!(tp_1m.take_profit_1 > tp_1m.ambush_entry && tp_1m.take_profit_2 >= tp_1m.take_profit_1);
     }
 }

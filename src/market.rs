@@ -30,6 +30,16 @@ pub struct DerivativesSnapshot {
     pub updated_stamp: i64,
 }
 
+#[derive(Clone, Debug)]
+pub struct ScanSnapshot {
+    pub asset: String,
+    pub period: Period,
+    pub price: f64,
+    pub checklist: crate::resonance::OpportunityChecklist,
+    pub opportunity: Option<crate::resonance::EntryOpportunity>,
+    pub updated_stamp: i64,
+}
+
 type Quotes = HashMap<String, Quote>;
 
 #[derive(Clone, Default)]
@@ -72,6 +82,7 @@ pub enum Event {
         asset: String,
         snapshot: DerivativesSnapshot,
     },
+    Scan(ScanSnapshot),
 }
 
 const BINANCE: [&str; 2] = [
@@ -1013,9 +1024,10 @@ pub fn start(
                 (Period::FourHours, 6_u64),
                 (Period::Day, 10_u64),
                 (Period::Week, 30_u64),
+                (Period::Month, 60_u64),
             ];
             let mut previous = (String::new(), String::new());
-            let mut next_at = [Instant::now(); 4];
+            let mut next_at = [Instant::now(); 5];
             let mut next_deriv = Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 let key = {
@@ -1028,7 +1040,7 @@ pub fn start(
                     (req.clone(), choice.chart_asset.clone())
                 };
                 if key != previous {
-                    next_at = [Instant::now(); 4];
+                    next_at = [Instant::now(); 5];
                     next_deriv = Instant::now();
                     previous = key.clone();
                 }
@@ -1068,7 +1080,11 @@ pub fn start(
                         for market in std::iter::once(key.0.as_str())
                             .chain(EXCHANGES.into_iter().filter(|m| *m != key.0))
                         {
-                            let limit = if period == Period::Week { 240 } else { 120 };
+                            let limit = match period {
+                                Period::Week => 240,
+                                Period::Day => 180,
+                                _ => 120,
+                            };
                             let bars = candle_window(&agent, market, &key.1, period, limit, 1, 1);
                             if bars.len() >= 2 {
                                 let now_ms = Utc::now().timestamp_millis();
@@ -1322,6 +1338,122 @@ pub fn start(
                     }
                 }
                 thread::sleep(Duration::from_secs(1));
+            }
+        });
+    }
+
+    // 3.5) Multi-asset portfolio/watchlist opportunity radar scanner (4H + 1D macro anchor).
+    {
+        let (tx, ctx, selection, stop) = (
+            tx.clone(),
+            ctx.clone(),
+            selection.clone(),
+            stop.clone(),
+        );
+        thread::spawn(move || {
+            let agent = agent();
+            let mut next_scan: HashMap<String, Instant> = HashMap::new();
+            // Gentle startup delay so primary quotes & active chart load immediately first.
+            thread::sleep(Duration::from_secs(4));
+            while !stop.load(Ordering::Relaxed) {
+                let (market, active_asset, targets) = {
+                    let choice = lock_mut(&selection);
+                    let req = if choice.actual.is_empty() {
+                        choice.preferred.clone()
+                    } else {
+                        choice.actual.clone()
+                    };
+                    let list: Vec<String> = choice
+                        .assets
+                        .iter()
+                        .filter(|a| a.as_str() != "USDT" && a.as_str() != choice.chart_asset.as_str())
+                        .take(12)
+                        .cloned()
+                        .collect();
+                    (req, choice.chart_asset.clone(), list)
+                };
+                if targets.is_empty() {
+                    thread::sleep(Duration::from_secs(3));
+                    continue;
+                }
+                let mut scanned_any = false;
+                for asset in targets {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if asset == active_asset {
+                        continue;
+                    }
+                    let now = Instant::now();
+                    if next_scan.get(&asset).is_some_and(|due| now < *due) {
+                        continue;
+                    }
+                    scanned_any = true;
+                    let mut h4_bars = Vec::new();
+                    let mut d1_bars = Vec::new();
+                    for m in std::iter::once(market.as_str())
+                        .chain(EXCHANGES.into_iter().filter(|e| *e != market.as_str()))
+                    {
+                        let bars = candle_window(&agent, m, &asset, Period::FourHours, 120, 1, 1);
+                        if bars.len() >= 30 {
+                            h4_bars = bars;
+                            d1_bars = candle_window(&agent, m, &asset, Period::Day, 120, 1, 1);
+                            break;
+                        }
+                    }
+                    next_scan.insert(
+                        asset.clone(),
+                        Instant::now() + Duration::from_secs(if h4_bars.is_empty() { 45 } else { 75 }),
+                    );
+                    if h4_bars.len() >= 30 {
+                        let now_ms = Utc::now().timestamp_millis();
+                        let wy_4h = crate::wyckoff::read_live(&h4_bars, Period::FourHours.duration_ms(), now_ms);
+                        let macro_bias = if d1_bars.len() >= 24 {
+                            let wy_1d = crate::wyckoff::read_live(&d1_bars, Period::Day.duration_ms(), now_ms);
+                            if wy_1d.bias != crate::wyckoff::Bias::Neutral {
+                                Some(wy_1d.bias)
+                            } else {
+                                let t = crate::wyckoff::macro_trend_bias(&d1_bars);
+                                (t != crate::wyckoff::Bias::Neutral).then_some(t)
+                            }
+                        } else {
+                            None
+                        };
+                        let macro_channel = crate::resonance::macro_channel_levels(&d1_bars, true);
+                        let deriv = fetch_derivatives(&agent, &market, &asset);
+                        let rctx = crate::resonance::AnalysisContext {
+                            macro_bias,
+                            macro_channel,
+                            macro_period: "日K",
+                            derivatives: deriv.as_ref(),
+                            use_log: true,
+                            calibration: None,
+                        };
+                        if let Some(rep) = crate::resonance::analyze_with_context(&h4_bars, &wy_4h, &rctx, "4H") {
+                            let snap = ScanSnapshot {
+                                asset: asset.clone(),
+                                period: Period::FourHours,
+                                price: h4_bars.last().map_or(0.0, |b| b.close),
+                                checklist: rep.checklist,
+                                opportunity: rep.opportunity,
+                                updated_stamp: now_ms,
+                            };
+                            if !emit(&tx, &ctx, Event::Scan(snap)) {
+                                return;
+                            }
+                        }
+                    }
+                    // Polite pause between coins to keep CPU & API load near zero.
+                    for _ in 0..10 {
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                }
+                if !scanned_any {
+                    thread::sleep(Duration::from_secs(2));
+                }
             }
         });
     }

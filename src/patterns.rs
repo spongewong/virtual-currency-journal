@@ -53,12 +53,36 @@ pub struct FvgZone {
     pub bottom: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct FibCluster {
+    pub blue_ratio: f64,
+    pub white_ratio: f64,
+    pub low: f64,
+    pub high: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct DualFibPrzSignal {
+    pub bullish: bool,
+    pub state: State,
+    pub point_x: (usize, f64),
+    pub point_a: (usize, f64),
+    pub point_b: (usize, f64),
+    pub point_c: (usize, f64),
+    pub primary: FibCluster,
+    pub secondary: Option<FibCluster>,
+    pub target_t1: f64,
+    pub target_t2: f64,
+    pub invalidation: f64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StructureOverlay {
     pub wolfe: Option<WolfeSignal>,
     pub broadening: Option<BroadeningSignal>,
     pub channel: Option<ParallelChannelSignal>,
     pub fvgs: Vec<FvgZone>,
+    pub dual_fib_prz: Option<DualFibPrzSignal>,
 }
 
 #[derive(Clone, Copy)]
@@ -206,7 +230,39 @@ pub fn report(candles: &[Candle]) -> Vec<String> {
             None => format!("{name} · 暂未识别"),
         });
     }
-    results.push("已覆盖旗形（短/中/长）、沃尔夫浪(1-2-3-4-5)、扩散楔形与谐波鲨鱼。".into());
+    if let Some(prz) = detect_dual_fib_prz(candles) {
+        let dir_label = if prz.bullish {
+            "多头双菲波共振 PRZ"
+        } else {
+            "空头双菲波共振 PRZ"
+        };
+        let status = match prz.state {
+            State::Confirmed => "红框受阻确认",
+            State::Touched => "已进入红框区",
+            State::Waiting => "逼近红框区",
+            State::Failed => "形态失效",
+        };
+        let sec = prz.secondary.map_or_else(String::new, |s| {
+            format!(
+                " · 防扫二档({:.1}%×{:.1}%) {}–{}",
+                s.blue_ratio * 100.0,
+                s.white_ratio * 100.0,
+                price(s.low),
+                price(s.high)
+            )
+        });
+        results.push(format!(
+            "{dir_label} · {status}｜红框({:.1}%×{:.1}%) {}–{}{sec} · 目标 {} → {} · 失效 {}",
+            prz.primary.blue_ratio * 100.0,
+            prz.primary.white_ratio * 100.0,
+            price(prz.primary.low),
+            price(prz.primary.high),
+            price(prz.target_t1),
+            price(prz.target_t2),
+            price(prz.invalidation),
+        ));
+    }
+    results.push("已覆盖旗形（短/中/长）、沃尔夫浪(1-2-3-4-5)、扩散楔形、双菲波PRZ与谐波鲨鱼。".into());
     results
 }
 
@@ -255,12 +311,290 @@ pub fn detect_overlay_scaled(candles: &[Candle], log_scale: bool) -> StructureOv
     let broadening = detect_broadening_scaled(candles, log_scale);
     let channel = detect_parallel_channel(candles, log_scale);
     let fvgs = detect_fvgs(candles);
+    let dual_fib_prz = detect_dual_fib_prz(candles);
     StructureOverlay {
         wolfe: wolfe_best,
         broadening,
         channel,
         fvgs,
+        dual_fib_prz,
     }
+}
+
+/// Detect active Dual-Fibonacci Confluence PRZ (2-pt X->A external Fib extension overlapped
+/// with 3-pt A->B->C trend-based Fib extension) in global `candles` coordinates.
+pub fn detect_dual_fib_prz(candles: &[Candle]) -> Option<DualFibPrzSignal> {
+    if candles.len() < 24 {
+        return None;
+    }
+    let mut best: Option<(f64, DualFibPrzSignal)> = None;
+    for &(win, radius) in &[(180usize, 2usize), (220, 3), (320, 5)] {
+        if candles.len() < radius * 2 + 16 {
+            continue;
+        }
+        let offset = candles.len().saturating_sub(win);
+        let slice = &candles[offset..];
+        let piv = pivots_with_radius(slice, radius);
+        if piv.len() < 4 {
+            continue;
+        }
+        for bullish in [false, true] {
+            if let Some((score, mut sig)) = find_dual_fib_prz_dir(slice, &piv, bullish) {
+                sig.point_x.0 += offset;
+                sig.point_a.0 += offset;
+                sig.point_b.0 += offset;
+                sig.point_c.0 += offset;
+                if best.as_ref().is_none_or(|(s, _)| score > *s) {
+                    best = Some((score, sig));
+                }
+            }
+        }
+    }
+    best.map(|(_, sig)| sig)
+}
+
+fn find_dual_fib_prz_dir(
+    slice: &[Candle],
+    pivots: &[Pivot],
+    bullish: bool,
+) -> Option<(f64, DualFibPrzSignal)> {
+    const BLUE_RATIOS: [f64; 4] = [1.13, 1.272, 1.382, 1.618];
+    const WHITE_RATIOS: [f64; 4] = [1.0, 1.272, 1.382, 1.618];
+
+    let n = slice.len();
+    let last_idx = n - 1;
+    let last_close = slice[last_idx].close;
+    if !last_close.is_finite() || last_close <= 0.0 {
+        return None;
+    }
+    let mut tr_sum = 0.0;
+    let mut tr_cnt = 0usize;
+    for w in slice[n.saturating_sub(20)..].windows(2) {
+        let tr = true_range(w[0].close, &w[1]);
+        if tr.is_finite() && tr > 0.0 {
+            tr_sum += tr;
+            tr_cnt += 1;
+        }
+    }
+    let atr = if tr_cnt > 0 {
+        (tr_sum / tr_cnt as f64).max(last_close * 0.002)
+    } else {
+        last_close * 0.005
+    };
+
+    // sign = +1 for BEAR reversal PRZ above price (X high -> A low -> B high -> C low -> rally into PRZ)
+    // sign = -1 for BULL reversal PRZ below price (X low -> A high -> B low -> C high -> drop into PRZ)
+    let sign = if bullish { -1.0 } else { 1.0 };
+    let x_is_high = !bullish;
+    let xs: Vec<Pivot> = pivots.iter().copied().filter(|p| p.high == x_is_high).collect();
+    let ys: Vec<Pivot> = pivots.iter().copied().filter(|p| p.high != x_is_high).collect();
+    if xs.len() < 2 || ys.len() < 2 {
+        return None;
+    }
+    let x_cand = &xs[xs.len().saturating_sub(10)..];
+    let y_cand = &ys[ys.len().saturating_sub(10)..];
+
+    let mut best: Option<(f64, DualFibPrzSignal)> = None;
+    for &px in x_cand {
+        for &pa in y_cand {
+            if pa.index <= px.index + 2 {
+                continue;
+            }
+            let xa = (px.price - pa.price) * sign;
+            if xa < 2.2 * atr {
+                continue;
+            }
+            // A must be the dominant extreme between X and A (no significantly deeper extreme right next to it).
+            let between_xa_ok = slice[px.index..=pa.index]
+                .iter()
+                .all(|bar| {
+                    let ext = if bullish { bar.high } else { bar.low };
+                    (ext - pa.price) * sign >= -0.15 * atr
+                });
+            if !between_xa_ok {
+                continue;
+            }
+            for &pb in x_cand {
+                if pb.index <= pa.index + 1 {
+                    continue;
+                }
+                let ab = (pb.price - pa.price) * sign;
+                if ab <= 0.0 {
+                    continue;
+                }
+                let b_ret = ab / xa;
+                if !(0.45..=0.93).contains(&b_ret) {
+                    continue;
+                }
+                for &pc in y_cand {
+                    if pc.index <= pb.index + 1 || last_idx.saturating_sub(pc.index) > 95 {
+                        continue;
+                    }
+                    // C must hold above A (in reflected space) and retrace a healthy 35%–86% of A->B.
+                    if (pc.price - pa.price) * sign <= 0.12 * xa {
+                        continue;
+                    }
+                    let c_ret = (pb.price - pc.price) * sign / ab;
+                    if !(0.35..=0.86).contains(&c_ret) {
+                        continue;
+                    }
+                    // No candle between A and C may break beyond A.
+                    let a_held = slice[pa.index..=pc.index].iter().all(|bar| {
+                        let ext = if bullish { bar.high } else { bar.low };
+                        (ext - pa.price) * sign >= -0.15 * atr
+                    });
+                    if !a_held {
+                        continue;
+                    }
+                    // Collect all tight Dual-Fib confluence clusters strictly beyond X (in direction `sign`).
+                    let mut clusters: Vec<FibCluster> = Vec::new();
+                    for &rb in &BLUE_RATIOS {
+                        let b_lvl = pa.price + sign * rb * xa;
+                        if b_lvl <= 0.0 {
+                            continue;
+                        }
+                        for &rw in &WHITE_RATIOS {
+                            let w_lvl = pc.price + sign * rw * ab;
+                            if w_lvl <= 0.0 {
+                                continue;
+                            }
+                            let lo = b_lvl.min(w_lvl);
+                            let hi = b_lvl.max(w_lvl);
+                            let gap_pct = (hi - lo) / lo.max(1e-9);
+                            if gap_pct <= 0.011 && (0.5 * (lo + hi) - px.price) * sign > 0.0 {
+                                clusters.push(FibCluster {
+                                    blue_ratio: rb,
+                                    white_ratio: rw,
+                                    low: lo,
+                                    high: hi,
+                                });
+                            }
+                        }
+                    }
+                    if clusters.is_empty() {
+                        continue;
+                    }
+                    // Order clusters progressively away from A (closest beyond X first).
+                    clusters.sort_by(|u, v| {
+                        let du = (0.5 * (u.low + u.high) - pa.price) * sign;
+                        let dv = (0.5 * (v.low + v.high) - pa.price) * sign;
+                        du.total_cmp(&dv)
+                    });
+                    // Prefer the iconic dual-1.272 (or 1.272x*) cluster when present; otherwise tightest first cluster.
+                    let prim_idx = clusters
+                        .iter()
+                        .position(|c| (c.blue_ratio - 1.272).abs() < 0.01 && (c.white_ratio - 1.272).abs() < 0.01)
+                        .or_else(|| {
+                            clusters.iter().position(|c| {
+                                (c.blue_ratio - 1.272).abs() < 0.01 || (c.white_ratio - 1.272).abs() < 0.01
+                            })
+                        })
+                        .unwrap_or(0);
+                    let primary = clusters[prim_idx];
+                    let prim_far = if bullish { primary.low } else { primary.high };
+                    let prim_near = if bullish { primary.high } else { primary.low };
+                    let secondary = clusters
+                        .iter()
+                        .skip(prim_idx + 1)
+                        .copied()
+                        .find(|c| {
+                            let c_near = if bullish { c.high } else { c.low };
+                            (c_near - prim_far) * sign > 0.002 * prim_far
+                        });
+                    let outer_edge = secondary.map_or(prim_far, |s| if bullish { s.low } else { s.high });
+                    let invalidation = (outer_edge + sign * 0.55 * atr).max(1e-9);
+
+                    // Check post-C price action: must not be invalidated or already collapsed below A.
+                    let post_c = &slice[pc.index + 1..];
+                    if post_c.is_empty() {
+                        continue;
+                    }
+                    let blown_past = post_c.iter().any(|bar| (bar.close - invalidation) * sign > 0.0);
+                    let broke_a = post_c.iter().any(|bar| {
+                        let ext = if bullish { bar.high } else { bar.low };
+                        (ext - pa.price) * sign < -0.25 * atr
+                    });
+                    if blown_past || broke_a {
+                        continue;
+                    }
+
+                    // Price must have actually launched past C toward B/X (approaching or testing PRZ).
+                    let max_progress = post_c
+                        .iter()
+                        .map(|bar| {
+                            let ext = if bullish { bar.low } else { bar.high };
+                            (ext - pa.price) * sign
+                        })
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    let prim_dist = (prim_near - pa.price) * sign;
+                    if max_progress < ab * 0.85 {
+                        continue;
+                    }
+
+                    let touched_prz = max_progress >= prim_dist - 0.30 * atr;
+                    let cur_dist = (last_close - pa.price) * sign;
+                    let in_zone_now = cur_dist >= prim_dist - 0.35 * atr
+                        && (last_close - invalidation) * sign <= 0.0;
+                    let state = if touched_prz && cur_dist < prim_dist - 0.45 * atr {
+                        State::Confirmed
+                    } else if in_zone_now {
+                        State::Touched
+                    } else if cur_dist >= ab * 0.72 {
+                        State::Waiting
+                    } else {
+                        continue;
+                    };
+
+                    // Score: reward active state, clean B/C Fib pre-validation, tight cluster, dual-127.2%, and recency.
+                    let b_fit = 1.0 - (b_ret - 0.786).abs().min((b_ret - 0.618).abs()) * 3.0;
+                    let c_fit = 1.0 - (c_ret - 0.618).abs().min((c_ret - 0.50).abs()) * 3.0;
+                    let gap_pct = (primary.high - primary.low) / primary.low.max(1e-9);
+                    let state_bonus = match state {
+                        State::Touched => 36.0,
+                        State::Confirmed => 30.0,
+                        State::Waiting => 18.0,
+                        State::Failed => -100.0,
+                    };
+                    let dual_1272_bonus = if (primary.blue_ratio - 1.272).abs() < 0.01
+                        && (primary.white_ratio - 1.272).abs() < 0.01
+                    {
+                        16.0
+                    } else {
+                        0.0
+                    };
+                    let sec_bonus = if secondary.is_some() { 10.0 } else { 0.0 };
+                    let recency = 12.0 - (last_idx.saturating_sub(pc.index) as f64) * 0.12;
+                    let prominence = (xa / atr).min(12.0) * 1.6;
+                    let score = state_bonus
+                        + dual_1272_bonus
+                        + sec_bonus
+                        + b_fit * 12.0
+                        + c_fit * 12.0
+                        + (0.012 - gap_pct) * 1200.0
+                        + recency
+                        + prominence;
+
+                    let sig = DualFibPrzSignal {
+                        bullish,
+                        state,
+                        point_x: (px.index, px.price),
+                        point_a: (pa.index, pa.price),
+                        point_b: (pb.index, pb.price),
+                        point_c: (pc.index, pc.price),
+                        primary,
+                        secondary,
+                        target_t1: px.price,
+                        target_t2: pb.price,
+                        invalidation,
+                    };
+                    if best.as_ref().is_none_or(|(s, _)| score > *s) {
+                        best = Some((score, sig));
+                    }
+                }
+            }
+        }
+    }
+    best
 }
 
 /// Detect active (non-failed) Wolfe Wave on the tail of a candle series for resonance integration.
@@ -1181,5 +1515,79 @@ mod tests {
             trimmed.iter().any(|z| !z.bullish && (z.top - 88_000.0).abs() < 1.0 && (z.bottom - 84_000.0).abs() < 1.0),
             "expected partially-filled bearish FVG trimmed to 84k..88k, got {trimmed:?}"
         );
+    }
+
+    #[test]
+    fn detects_dual_fib_prz_red_box_and_bullish_mirror() {
+        // Exact BTC Dec 5-6 structure from @老鸭头一森赫 chart:
+        // X = 46,121.73, A = 40,838.57, B = 44,997.96 (78.6% of XA), C = 42,517.45 (~60% of AB),
+        // then rally to 46,722 (AB=CD 100%) targeting Dual-127.2% Red Box 47,559–47,808 & Dual-138.2% 48,140–48,266.
+        let keyframes: [(usize, f64); 8] = [
+            (0, 49_000.0),
+            (4, 44_200.0),
+            (8, 46_121.73),  // X (Blue 100%)
+            (16, 40_838.57), // A (Blue 0% / White A)
+            (22, 44_997.96), // B (White B, ~78.6% of XA)
+            (28, 42_517.45), // C (White 0%, ~60% of AB)
+            (34, 45_200.0),
+            (38, 46_722.0),  // Approaching Red Box
+        ];
+        let mut series = Vec::new();
+        for w in keyframes.windows(2) {
+            let (i0, p0) = w[0];
+            let (i1, p1) = w[1];
+            let steps = i1 - i0;
+            for k in 0..steps {
+                series.push(p0 + (p1 - p0) * (k as f64 / steps as f64));
+            }
+        }
+        series.push(46_722.0);
+        let bear_bars: Vec<Candle> = series
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| Candle {
+                stamp: i as i64 * 900_000,
+                open: p,
+                high: p + 120.0,
+                low: p - 120.0,
+                close: p,
+                volume: Some(1000.0),
+                taker_buy_volume: None,
+            })
+            .collect();
+        let prz = detect_dual_fib_prz(&bear_bars).expect("bearish Dual-Fib PRZ");
+        assert!(!prz.bullish);
+        assert_eq!(prz.state, State::Waiting);
+        assert!((prz.primary.blue_ratio - 1.272).abs() < 0.01);
+        assert!((prz.primary.white_ratio - 1.272).abs() < 0.01);
+        assert!(
+            prz.primary.low > 47_200.0 && prz.primary.high < 48_100.0,
+            "expected Red Box near 47,559..47,808, got {:?}",
+            prz.primary
+        );
+        let sec = prz.secondary.expect("dual 138.2% secondary defense");
+        assert!(sec.low > prz.primary.high && sec.high < 48_600.0);
+
+        // Exact mirror -> Bullish Dual-Fib PRZ below price
+        let bull_bars: Vec<Candle> = series
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let mp = 100_000.0 - p;
+                Candle {
+                    stamp: i as i64 * 900_000,
+                    open: mp,
+                    high: mp + 120.0,
+                    low: mp - 120.0,
+                    close: mp,
+                    volume: Some(1000.0),
+                    taker_buy_volume: None,
+                }
+            })
+            .collect();
+        let bull_prz = detect_dual_fib_prz(&bull_bars).expect("bullish Dual-Fib PRZ mirror");
+        assert!(bull_prz.bullish);
+        assert!((bull_prz.primary.blue_ratio - 1.272).abs() < 0.01);
+        assert!((bull_prz.primary.white_ratio - 1.272).abs() < 0.01);
     }
 }

@@ -20,6 +20,8 @@ const VOL_MA_COLOR: Color32 = Color32::from_rgb(192, 174, 255);
 const WOLFE_WHITE: Color32 = Color32::from_rgb(255, 255, 255);
 const EPA_PINK: Color32 = Color32::from_rgb(244, 114, 182);
 const CHANNEL_GOLD: Color32 = Color32::from_rgb(245, 196, 108);
+const PRZ_RED: Color32 = Color32::from_rgb(239, 68, 68);
+const PRZ_BLUE: Color32 = Color32::from_rgb(88, 156, 255);
 const MIN_BARS: usize = 12;
 const MAX_BARS: usize = 240;
 const DEFAULT_BARS: usize = 60;
@@ -84,36 +86,27 @@ impl EmaLayers {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StructureLayers {
     pub wyckoff_box: bool,
     pub channel: bool,
     pub fvg: bool,
+    pub dual_fib_prz: bool,
+    pub trade_plan: bool,
     pub broadening: bool,
     pub wolfe_wave: bool,
     pub epa_target: bool,
 }
 
-impl Default for StructureLayers {
-    fn default() -> Self {
-        Self {
-            wyckoff_box: true,
-            channel: true,
-            fvg: true,
-            broadening: true,
-            wolfe_wave: true,
-            epa_target: true,
-        }
-    }
-}
-
 impl StructureLayers {
-    pub const TOTAL: usize = 6;
+    pub const TOTAL: usize = 8;
 
     pub fn active_count(self) -> usize {
         usize::from(self.wyckoff_box)
             + usize::from(self.channel)
             + usize::from(self.fvg)
+            + usize::from(self.dual_fib_prz)
+            + usize::from(self.trade_plan)
             + usize::from(self.broadening)
             + usize::from(self.wolfe_wave)
             + usize::from(self.epa_target)
@@ -127,6 +120,8 @@ impl StructureLayers {
         self.wyckoff_box = value;
         self.channel = value;
         self.fvg = value;
+        self.dual_fib_prz = value;
+        self.trade_plan = value;
         self.broadening = value;
         self.wolfe_wave = value;
         self.epa_target = value;
@@ -216,11 +211,20 @@ impl Chart {
         &self.source
     }
 
-    pub fn layer_status(&self) -> (bool, bool, bool, bool, bool) {
+    pub fn candles(&self) -> &[Candle] {
+        &self.candles
+    }
+
+    pub fn closed_key(&self) -> Option<(usize, i64)> {
+        self.closed_key
+    }
+
+    pub fn layer_status(&self) -> (bool, bool, bool, bool, bool, bool) {
         (
             self.cached_wyckoff_box.is_some(),
             self.cached_overlay.channel.is_some(),
             !self.cached_overlay.fvgs.is_empty(),
+            self.cached_overlay.dual_fib_prz.is_some(),
             self.cached_overlay.broadening.is_some(),
             self.cached_overlay.wolfe.is_some(),
         )
@@ -390,6 +394,7 @@ impl Chart {
         layers: StructureLayers,
         ema_layers: EmaLayers,
         log_scale: bool,
+        trade_plan: Option<&crate::resonance::TradePlan>,
     ) {
         let time_format = period.time_format();
         let font = FontId::proportional(10.0);
@@ -465,6 +470,20 @@ impl Chart {
                     "FVG",
                     GAIN,
                     30.0,
+                ),
+                (
+                    layers.dual_fib_prz,
+                    self.cached_overlay.dual_fib_prz.is_some(),
+                    "PRZ红框",
+                    PRZ_RED,
+                    48.0,
+                ),
+                (
+                    layers.trade_plan,
+                    trade_plan.is_some(),
+                    "挂单计划",
+                    SUPPORT,
+                    50.0,
                 ),
                 (
                     layers.broadening,
@@ -555,6 +574,26 @@ impl Chart {
         {
             low = low.min(level);
             high = high.max(level);
+        }
+        if layers.dual_fib_prz {
+            if let Some(ref prz) = self.cached_overlay.dual_fib_prz {
+                let vis_span = (high - low).max(high * 0.02);
+                if prz.primary.low >= low - vis_span * 0.35 && prz.primary.high <= high + vis_span * 0.35 {
+                    low = low.min(prz.primary.low);
+                    high = high.max(prz.primary.high);
+                }
+            }
+        }
+        if layers.trade_plan {
+            if let Some(tp) = trade_plan {
+                let vis_span = (high - low).max(high * 0.02);
+                for lv in [tp.ambush_entry, tp.stop_loss, tp.take_profit_1] {
+                    if lv > 0.0 && lv >= low - vis_span * 0.45 && lv <= high + vis_span * 0.45 {
+                        low = low.min(lv);
+                        high = high.max(lv);
+                    }
+                }
+            }
         }
         let padding = ((high - low) * 0.08).max(high * 0.00001).max(1e-12);
         let lin_low = low - padding;
@@ -917,6 +956,280 @@ impl Chart {
                             CHANNEL_GOLD,
                         );
                     }
+                }
+            }
+
+            // 1.9) Dual-Fibonacci Confluence PRZ Red Box (Blue X->A external ext × White A->B->C trend ext)
+            if layers.dual_fib_prz {
+                if let Some(ref prz) = self.cached_overlay.dual_fib_prz {
+                    let right_edge = (x_global(end.saturating_sub(1)) + width * 0.5).min(plot.right());
+                    let px = pos2(x_global(prz.point_x.0), y(prz.point_x.1));
+                    let pa = pos2(x_global(prz.point_a.0), y(prz.point_a.1));
+                    let pb = pos2(x_global(prz.point_b.0), y(prz.point_b.1));
+                    let pc = pos2(x_global(prz.point_c.0), y(prz.point_c.1));
+
+                    // Blue X -> A anchor & Blue 100% (T1 S/R target) reference line
+                    painter.extend(egui::Shape::dashed_line(
+                        &[px, pa],
+                        Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(88, 156, 255, 135)),
+                        5.0,
+                        4.0,
+                    ));
+                    let y_t1 = y(prz.target_t1);
+                    let t1_x0 = px.x.max(plot.left());
+                    if right_edge > t1_x0 + 8.0 {
+                        painter.extend(egui::Shape::dashed_line(
+                            &[pos2(t1_x0, y_t1), pos2(right_edge, y_t1)],
+                            Stroke::new(0.95_f32, Color32::from_rgba_unmultiplied(88, 156, 255, 125)),
+                            4.0,
+                            4.0,
+                        ));
+                        painter.text(
+                            pos2(right_edge - 4.0, y_t1 - 2.0),
+                            Align2::RIGHT_BOTTOM,
+                            format!("蓝100% 目标 {}", price(prz.target_t1)),
+                            FontId::proportional(8.6),
+                            Color32::from_rgba_unmultiplied(88, 156, 255, 210),
+                        );
+                    }
+
+                    // White A -> B -> C wave skeleton
+                    let white_stroke = Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 165));
+                    painter.extend(egui::Shape::dashed_line(&[pa, pb], white_stroke, 5.0, 3.5));
+                    painter.extend(egui::Shape::dashed_line(&[pb, pc], white_stroke, 5.0, 3.5));
+
+                    for (idx_g, pt, lbl, col, above) in [
+                        (prz.point_x.0, px, "X", PRZ_BLUE, !prz.bullish),
+                        (prz.point_a.0, pa, "A", WOLFE_WHITE, prz.bullish),
+                        (prz.point_b.0, pb, "B", WOLFE_WHITE, !prz.bullish),
+                        (prz.point_c.0, pc, "C", WOLFE_WHITE, prz.bullish),
+                    ] {
+                        if idx_g >= first && idx_g < end {
+                            painter.circle_filled(pt, 3.0, col);
+                            let offset_y = if above { -10.0 } else { 10.0 };
+                            painter.text(
+                                pt + vec2(0.0, offset_y),
+                                Align2::CENTER_CENTER,
+                                lbl,
+                                FontId::proportional(9.2),
+                                col,
+                            );
+                        }
+                    }
+
+                    // Primary Red Box (PRZ Confluence Zone)
+                    let box_x0 = pb.x.max(plot.left());
+                    let box_x1 = right_edge.max(box_x0 + 18.0);
+                    let mut y_hi = y(prz.primary.high);
+                    let mut y_lo = y(prz.primary.low);
+                    if (y_lo - y_hi).abs() < 6.0 {
+                        let mid = 0.5 * (y_hi + y_lo);
+                        y_hi = mid - 3.0;
+                        y_lo = mid + 3.0;
+                    }
+                    let prz_rect = Rect::from_min_max(pos2(box_x0, y_hi), pos2(box_x1, y_lo));
+                    painter.rect(
+                        prz_rect,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(PRZ_RED.r(), PRZ_RED.g(), PRZ_RED.b(), 34),
+                        Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(PRZ_RED.r(), PRZ_RED.g(), PRZ_RED.b(), 238)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let ratio_lbl = format!(
+                        "PRZ红框 {:.1}%×{:.1}% ({}–{})",
+                        prz.primary.blue_ratio * 100.0,
+                        prz.primary.white_ratio * 100.0,
+                        price(prz.primary.low),
+                        price(prz.primary.high),
+                    );
+                    painter.text(
+                        pos2(box_x1 - 4.0, y_hi - 3.0),
+                        Align2::RIGHT_BOTTOM,
+                        ratio_lbl,
+                        FontId::proportional(9.2),
+                        PRZ_RED,
+                    );
+
+                    // Optional Secondary Defense Band (e.g. Dual 138.2% stop-hunt buffer)
+                    if let Some(sec) = prz.secondary {
+                        let sy_mid = y(0.5 * (sec.low + sec.high));
+                        let sx0 = pc.x.max(plot.left());
+                        if box_x1 > sx0 + 10.0 {
+                            painter.extend(egui::Shape::dashed_line(
+                                &[pos2(sx0, sy_mid), pos2(box_x1, sy_mid)],
+                                Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(245, 158, 11, 180)),
+                                4.0,
+                                3.0,
+                            ));
+                            painter.text(
+                                pos2(box_x1 - 4.0, sy_mid - 2.0),
+                                Align2::RIGHT_BOTTOM,
+                                format!(
+                                    "防扫二档 {:.1}%×{:.1}% {}",
+                                    sec.blue_ratio * 100.0,
+                                    sec.white_ratio * 100.0,
+                                    price(0.5 * (sec.low + sec.high)),
+                                ),
+                                FontId::proportional(8.6),
+                                crate::ACCENT_AMBER,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // 1.95) Actionable Spot Multi-Horizon TradePlan Projection (TrendBuy / RangeAccumulate / BearDefense)
+            if layers.trade_plan {
+                if let Some(tp) = trade_plan {
+                    use crate::resonance::SpotMode;
+                    let x0 = plot.right() - (plot.width() * 0.42).clamp(155.0, 290.0);
+                    let x1 = plot.right() - 2.0;
+                    let y_ent = y(tp.ambush_entry);
+                    let y_sl = y(tp.stop_loss);
+                    let y_tp1 = y(tp.take_profit_1);
+                    let y_tp2 = y(tp.take_profit_2);
+                    let y_def = y(tp.defense_add);
+
+                    // Translucent Reward (green) & Risk/Defense (red) bands
+                    let reward_rect = Rect::from_min_max(
+                        pos2(x0, y_ent.min(y_tp1)),
+                        pos2(x1, y_ent.max(y_tp1)),
+                    );
+                    painter.rect_filled(
+                        reward_rect,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(TV_FVG_BULL.r(), TV_FVG_BULL.g(), TV_FVG_BULL.b(), 20),
+                    );
+                    let risk_rect = Rect::from_min_max(
+                        pos2(x0, y_ent.min(y_sl)),
+                        pos2(x1, y_ent.max(y_sl)),
+                    );
+                    painter.rect_filled(
+                        risk_rect,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(TV_FVG_BEAR.r(), TV_FVG_BEAR.g(), TV_FVG_BEAR.b(), 22),
+                    );
+
+                    // Header pill showing exact Period + Spot Horizon + Spot Mode
+                    let header_y = y_tp2.min(y_tp1).max(candle_rect.top() + 14.0);
+                    let header_color = match tp.mode {
+                        SpotMode::TrendBuy => GAIN,
+                        SpotMode::RangeAccumulate => crate::ACCENT_LAVENDER,
+                        SpotMode::BearDefense => crate::ACCENT_AMBER,
+                    };
+                    painter.text(
+                        pos2(x1 - 4.0, header_y - 3.0),
+                        Align2::RIGHT_BOTTOM,
+                        format!(
+                            "{}·{} ({}) · 上限{:.0}%",
+                            tp.period,
+                            tp.horizon.label(),
+                            tp.mode.label(),
+                            tp.max_pct
+                        ),
+                        FontId::proportional(8.8),
+                        header_color,
+                    );
+
+                    // Solid TP1 & SL, dashed TP2, cyan Ambush, amber Defense Add, optional white Confirm
+                    painter.line_segment([pos2(x0, y_tp1), pos2(x1, y_tp1)], Stroke::new(1.5_f32, GAIN));
+                    painter.extend(egui::Shape::dashed_line(
+                        &[pos2(x0, y_tp2), pos2(x1, y_tp2)],
+                        Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(GAIN.r(), GAIN.g(), GAIN.b(), 190)),
+                        5.0,
+                        3.5,
+                    ));
+                    painter.line_segment([pos2(x0, y_sl), pos2(x1, y_sl)], Stroke::new(1.5_f32, LOSS));
+                    painter.extend(egui::Shape::dashed_line(
+                        &[pos2(x0, y_ent), pos2(x1, y_ent)],
+                        Stroke::new(1.5_f32, crate::ACCENT_CYAN),
+                        6.0,
+                        3.0,
+                    ));
+                    painter.extend(egui::Shape::dashed_line(
+                        &[pos2(x0, y_def), pos2(x1, y_def)],
+                        Stroke::new(1.1_f32, CHANNEL_GOLD),
+                        3.5,
+                        3.0,
+                    ));
+                    let (amb_lbl, def_lbl, sl_lbl, tp1_lbl, tp2_lbl, cfm_lbl) = match tp.mode {
+                        SpotMode::TrendBuy => (
+                            format!("一档低吸{:.0}%", tp.probe_pct),
+                            format!("二档补仓+{:.0}%", tp.add_pct),
+                            if tp.horizon.is_long_term() { "宽防守止损" } else { "防守止损" },
+                            "止盈T1",
+                            "主升T2",
+                            format!("右侧确认{:.0}%", tp.probe_pct),
+                        ),
+                        SpotMode::RangeAccumulate => (
+                            format!("箱底低吸{:.0}%", tp.probe_pct),
+                            format!("插针补仓+{:.0}%", tp.add_pct),
+                            "破箱防守",
+                            "箱顶高抛T1",
+                            "突破主升T2",
+                            "破箱追强".to_owned(),
+                        ),
+                        SpotMode::BearDefense => (
+                            format!("左侧接货{:.0}%", tp.probe_pct),
+                            format!("深跌黄金坑+{:.0}%", tp.add_pct),
+                            "破位停买线",
+                            "反抽减仓T1",
+                            "反转目标T2",
+                            "右侧转强买点".to_owned(),
+                        ),
+                    };
+                    if (tp.confirm_entry - tp.ambush_entry).abs() / tp.ambush_entry.max(1e-9) > 0.0025 {
+                        let y_cfm = y(tp.confirm_entry);
+                        painter.extend(egui::Shape::dashed_line(
+                            &[pos2(x0, y_cfm), pos2(x1, y_cfm)],
+                            Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 195)),
+                            4.0,
+                            3.0,
+                        ));
+                        painter.text(
+                            pos2(x0 + 4.0, y_cfm - 2.0),
+                            Align2::LEFT_BOTTOM,
+                            format!("{cfm_lbl} {}", price(tp.confirm_entry)),
+                            FontId::proportional(8.6),
+                            WOLFE_WHITE,
+                        );
+                    }
+
+                    painter.text(
+                        pos2(x0 + 4.0, y_tp1 - 2.0),
+                        Align2::LEFT_BOTTOM,
+                        format!("{tp1_lbl} {}", price(tp.take_profit_1)),
+                        FontId::proportional(8.8),
+                        GAIN,
+                    );
+                    painter.text(
+                        pos2(x0 + 4.0, y_tp2 - 2.0),
+                        Align2::LEFT_BOTTOM,
+                        format!("{tp2_lbl} {}", price(tp.take_profit_2)),
+                        FontId::proportional(8.4),
+                        Color32::from_rgba_unmultiplied(GAIN.r(), GAIN.g(), GAIN.b(), 210),
+                    );
+                    painter.text(
+                        pos2(x0 + 4.0, y_ent - 2.0),
+                        Align2::LEFT_BOTTOM,
+                        format!("{amb_lbl} {} · {:.1}R", price(tp.ambush_entry), tp.ambush_rr),
+                        FontId::proportional(8.8),
+                        crate::ACCENT_CYAN,
+                    );
+                    painter.text(
+                        pos2(x0 + 4.0, y_def - 2.0),
+                        Align2::LEFT_BOTTOM,
+                        format!("{def_lbl} {}", price(tp.defense_add)),
+                        FontId::proportional(8.4),
+                        CHANNEL_GOLD,
+                    );
+                    painter.text(
+                        pos2(x0 + 4.0, y_sl + 2.0),
+                        Align2::LEFT_TOP,
+                        format!("{sl_lbl} {}", price(tp.stop_loss)),
+                        FontId::proportional(8.8),
+                        LOSS,
+                    );
                 }
             }
 

@@ -1,11 +1,13 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod analysis;
+mod calibration;
 mod chart;
 mod glass;
 mod icons;
 mod market;
 mod model;
+mod notify;
 mod patterns;
 mod purchase;
 mod purchase_ocr;
@@ -1064,19 +1066,34 @@ struct WyckoffSnapshot {
     bars: Vec<market::Candle>,
     reading: wyckoff::Reading,
     resonance: Option<resonance::Report>,
+    backtest: resonance::BacktestStats,
+    backtest_key: (usize, i64),
     received: Instant,
     updated_stamp: i64,
 }
 
+type ChartPlanKey = (String, Period, Option<(usize, i64)>, bool);
+
 struct Diary {
     purchase: Option<purchase::Dialog>,
-    wyckoff: [Option<WyckoffSnapshot>; 4],
+    wyckoff: [Option<WyckoffSnapshot>; 5],
+    chart_plan_cache_key: Option<ChartPlanKey>,
+    chart_plan_cache: Option<resonance::TradePlan>,
+    ledger: calibration::StrategyLedger,
+    calibration_open: bool,
+    calibration_period_idx: usize,
+    calibration_proposal: Option<calibration::CalibrationProposal>,
+    calibration_status: Option<String>,
     derivatives: HashMap<String, market::DerivativesSnapshot>,
+    scan_results: HashMap<String, market::ScanSnapshot>,
     structure_layers: chart::StructureLayers,
     ema_layers: chart::EmaLayers,
     chart_log_scale: bool,
+    alert_notify: bool,
+    notified_keys: HashMap<String, Instant>,
     home_analysis_mode: HomeAnalysisMode,
     resonance_period_idx: usize,
+    dismissed_opportunity_key: Option<String>,
     dashboard_tab: DashboardTab,
     holding_asset: Option<String>,
     holding_notice: String,
@@ -1223,6 +1240,7 @@ impl Diary {
             .find(|period| config["_chart_period"].as_str() == Some(period.id()))
             .unwrap_or_default();
         let chart_log_scale = config["_chart_log_scale"].as_bool().unwrap_or(true);
+        let alert_notify = config["_alert_notify"].as_bool().unwrap_or(true);
         let ema_layers = config["_chart_ema_layers"]
             .as_array()
             .filter(|arr| arr.len() == 4)
@@ -1247,13 +1265,24 @@ impl Diary {
         let rx = market::start(selection.clone(), stop.clone(), ctx.clone());
         Self {
             purchase: None,
-            wyckoff: [None, None, None, None],
+            wyckoff: [None, None, None, None, None],
+            chart_plan_cache_key: None,
+            chart_plan_cache: None,
+            ledger: calibration::StrategyLedger::load(),
+            calibration_open: false,
+            calibration_period_idx: 1,
+            calibration_proposal: None,
+            calibration_status: None,
             derivatives: HashMap::new(),
+            scan_results: HashMap::new(),
             structure_layers: chart::StructureLayers::default(),
             ema_layers,
             chart_log_scale,
+            alert_notify,
+            notified_keys: HashMap::new(),
             home_analysis_mode: HomeAnalysisMode::Wyckoff,
             resonance_period_idx: 0,
+            dismissed_opportunity_key: None,
             dashboard_tab: DashboardTab::Holdings,
             holding_asset: None,
             holding_notice: String::new(),
@@ -1373,6 +1402,39 @@ impl Diary {
                     reading = wyckoff::read_live(&bars, period.duration_ms(), now_ms);
                 }
                 if index < self.wyckoff.len() {
+                    let closed_len = bars.len().saturating_sub(1);
+                    let closed_stamp = closed_len
+                        .checked_sub(1)
+                        .and_then(|i| bars.get(i))
+                        .map_or(0, |b| b.stamp);
+                    let bt_key = (closed_len, closed_stamp);
+                    let lbl = ["1H", "4H", "日K", "周K", "月K"][index.min(4)];
+                    let settled = self.ledger.update_with_bars(&asset, lbl, &bars, now_ms);
+                    if settled > 0 && self.ledger.auto_calibrate {
+                        if let Some(prop) = self.ledger.maybe_auto_calibrate(
+                            &asset,
+                            lbl,
+                            &bars,
+                            index >= 2 || self.chart_log_scale,
+                        ) {
+                            self.calibration_status = Some(format!(
+                                "自动温和校准已更新：{asset} {lbl}（盲测期望 {:+.2}R）",
+                                prop.candidate_oos.expectancy_r
+                            ));
+                        }
+                    }
+                    let backtest = if index < 5 {
+                        if let Some(prev) = self.wyckoff[index]
+                            .as_ref()
+                            .filter(|p| p.asset == asset && p.backtest_key == bt_key)
+                        {
+                            prev.backtest
+                        } else {
+                            resonance::backtest_recent(&bars, index >= 2 || self.chart_log_scale, lbl)
+                        }
+                    } else {
+                        resonance::BacktestStats::default()
+                    };
                     self.wyckoff[index] = Some(WyckoffSnapshot {
                         asset,
                         requested,
@@ -1381,6 +1443,8 @@ impl Diary {
                         bars,
                         reading,
                         resonance: None,
+                        backtest,
+                        backtest_key: bt_key,
                         received: Instant::now(),
                         updated_stamp: now_ms,
                     });
@@ -1393,6 +1457,10 @@ impl Diary {
                 if is_active {
                     self.recompute_resonance();
                 }
+            }
+            Event::Scan(snap) => {
+                self.scan_results.insert(snap.asset.clone(), snap);
+                self.maybe_notify_opportunity();
             }
             Event::Chart {
                 revision,
@@ -1474,6 +1542,7 @@ impl Diary {
             && self.purchase.is_none()
             && self.password.is_none()
             && !self.analysis.open
+            && !self.calibration_open
             && self.config_error.is_none()
         {
             let mut draft = Draft::new(&self.config, &self.view);
@@ -1774,6 +1843,9 @@ impl Diary {
             return;
         }
         self.chart_asset = base.into();
+        self.dismissed_opportunity_key = None;
+        self.chart_plan_cache_key = None;
+        self.chart_plan_cache = None;
         self.chart.clear();
         {
             let mut selection = lock_mut(&self.selection);
@@ -1788,6 +1860,15 @@ impl Diary {
             return;
         }
         self.chart_period = period;
+        self.chart_plan_cache_key = None;
+        self.chart_plan_cache = None;
+        self.resonance_period_idx = match period {
+            Period::FourHours => 1,
+            Period::Day | Period::FourDays => 2,
+            Period::Week => 3,
+            Period::Month | Period::FourMonths | Period::Year => 4,
+            _ => 0,
+        };
         self.chart.clear();
         {
             let mut selection = lock_mut(&self.selection);
@@ -1804,6 +1885,7 @@ impl Diary {
             next["_chart_period"] = json!(self.chart_period.id());
             next["_chart_log_scale"] = json!(self.chart_log_scale);
             next["_chart_ema_layers"] = json!(self.ema_layers.to_array());
+            next["_alert_notify"] = json!(self.alert_notify);
             match model::save(&next) {
                 Ok(()) => self.config = next,
                 Err(error) => self.notice = Some(format!("保存图表设置失败：{error}")),
@@ -1918,7 +2000,7 @@ impl Diary {
         if zoom_in || zoom_out {
             self.chart.zoom(zoom_in);
         }
-        let plot = canvas.rect(16.0, 80.0, bounds.width() - 107.0, bounds.height() - 111.0);
+        let plot = canvas.rect(16.0, 80.0, bounds.width() - 107.0, bounds.height() - 147.0);
         let area = ui.interact(
             plot,
             ui.id().with("candlestick plot"),
@@ -2080,12 +2162,14 @@ impl Diary {
                 canvas.rect(bounds.width() - 256.0, 38.0, 73.0, 21.0),
                 struct_btn,
             )
-            .on_hover_text("独立控制威科夫箱体、平行通道中轴、FVG 缺口、扩散楔形、沃尔夫浪(1–5)与 1-4 EPA");
+            .on_hover_text("独立控制威科夫箱体、平行通道中轴、FVG 缺口、双菲波PRZ红框、扩散楔形、沃尔夫浪(1–5)与 1-4 EPA");
         let struct_popup_id = ui.make_persistent_id("chart structure layers");
         if struct_resp.clicked() {
             ui.memory_mut(|mem| mem.toggle_popup(struct_popup_id));
         }
-        let (has_box, has_channel, has_fvg, has_wedge, has_wolfe) = self.chart.layer_status();
+        let (has_box, has_channel, has_fvg, has_prz, has_wedge, has_wolfe) = self.chart.layer_status();
+        let active_tp = self.active_chart_trade_plan();
+        let has_trade_plan = active_tp.is_some();
         egui::popup_below_widget(
             ui,
             struct_popup_id,
@@ -2137,6 +2221,18 @@ impl Diary {
                     has_fvg,
                 );
                 layer_row(
+                    &mut self.structure_layers.dual_fib_prz,
+                    Color32::from_rgb(239, 68, 68),
+                    "双菲波共振 (PRZ红框)",
+                    has_prz,
+                );
+                layer_row(
+                    &mut self.structure_layers.trade_plan,
+                    GAIN,
+                    "挂单点位计划 (现货低吸/防守/止盈)",
+                    has_trade_plan,
+                );
+                layer_row(
                     &mut self.structure_layers.broadening,
                     ACCENT_CYAN,
                     "扩散楔形上下轨",
@@ -2174,10 +2270,204 @@ impl Diary {
             self.structure_layers,
             self.ema_layers,
             self.chart_log_scale,
+            active_tp.as_ref(),
         );
+
+        // Bottom Spot Strategy Strip tailored to the currently viewed K-line period (4H / 1D / 1W / 1M / etc.)
+        let strip_y = bounds.height() - 37.0;
+        let strip_w = (bounds.width() - 32.0).max(200.0);
+        let strip_rect = canvas.rect(16.0, strip_y, strip_w, 29.0);
+        canvas.recessed(16.0, strip_y, strip_w, 29.0, 9.0);
+        let toggle_w = 78.0;
+        let cal_btn_w = 46.0;
+        let toggle_rect = egui::Rect::from_min_size(
+            egui::pos2(strip_rect.right() - toggle_w - 6.0, strip_rect.top() + 4.0),
+            Vec2::new(toggle_w, 21.0),
+        );
+        let cal_btn_rect = egui::Rect::from_min_size(
+            egui::pos2(toggle_rect.left() - cal_btn_w - 5.0, strip_rect.top() + 4.0),
+            Vec2::new(cal_btn_w, 21.0),
+        );
+        if let Some(ref tp) = active_tp {
+            use resonance::SpotMode;
+            let mode_color = match tp.mode {
+                SpotMode::TrendBuy => GAIN,
+                SpotMode::RangeAccumulate => ACCENT_LAVENDER,
+                SpotMode::BearDefense => ACCENT_AMBER,
+            };
+            let pill_txt = format!("{}·{} {}", period.label(), tp.horizon.label(), tp.mode.label());
+            let mut sx = strip_rect.left() + 8.0;
+            let pw = canvas.pill_at(
+                egui::pos2(sx, strip_rect.top() + 5.0),
+                &pill_txt,
+                mode_color,
+                with_alpha(mode_color, 26),
+                with_alpha(mode_color, 130),
+            );
+            sx += pw + 10.0;
+            let summary_line = match tp.mode {
+                SpotMode::TrendBuy => format!(
+                    "一档低吸({:.0}%) {} · 二档补(+{:.0}%) {} · {} {} · 止盈 T1 {} → T2 {}（上限{:.0}%）",
+                    tp.probe_pct,
+                    chart::price(tp.ambush_entry),
+                    tp.add_pct,
+                    chart::price(tp.defense_add),
+                    if tp.horizon.is_long_term() { "宽防守" } else { "防守" },
+                    chart::price(tp.stop_loss),
+                    chart::price(tp.take_profit_1),
+                    chart::price(tp.take_profit_2),
+                    tp.max_pct,
+                ),
+                SpotMode::RangeAccumulate => format!(
+                    "箱底低吸({:.0}%) {} · 插针补(+{:.0}%) {} · 破箱防守 {} · 高抛 T1 {} → 突破 T2 {}（上限{:.0}%）",
+                    tp.probe_pct,
+                    chart::price(tp.ambush_entry),
+                    tp.add_pct,
+                    chart::price(tp.defense_add),
+                    chart::price(tp.stop_loss),
+                    chart::price(tp.take_profit_1),
+                    chart::price(tp.take_profit_2),
+                    tp.max_pct,
+                ),
+                SpotMode::BearDefense => format!(
+                    "偏空防守：反抽减仓 {} · 左侧接货({:.0}%) {} · 深跌黄金坑(+{:.0}%) {} · 站回 {} 转强",
+                    chart::price(tp.take_profit_1),
+                    tp.probe_pct,
+                    chart::price(tp.ambush_entry),
+                    tp.add_pct,
+                    chart::price(tp.defense_add),
+                    chart::price(tp.confirm_entry),
+                ),
+            };
+            let max_text_w = (cal_btn_rect.left() - sx - 8.0).max(60.0);
+            canvas.detail_at(
+                egui::pos2(sx, strip_rect.top() + 7.5),
+                &summary_line,
+                INK,
+                max_text_w,
+            );
+            let slot_lbl = calibration::period_slot_label(period);
+            let cal_active = self.ledger.active_profile(&self.chart_asset, slot_lbl).is_some();
+            let cal_btn = if cal_active {
+                primary_action("已校准")
+            } else {
+                action("校准")
+            };
+            let cal_resp = ui
+                .put(cal_btn_rect, cal_btn)
+                .on_hover_text("打开本地策略自检账本与 Walk-Forward 盲测校准");
+            if cal_resp.clicked() {
+                self.open_calibration_modal(Some(self.resonance_period_idx.min(4)));
+            }
+            let btn_lbl = if self.structure_layers.trade_plan {
+                "隐藏计划线"
+            } else {
+                "画上K线"
+            };
+            let btn = if self.structure_layers.trade_plan {
+                primary_action(btn_lbl)
+            } else {
+                action(btn_lbl)
+            };
+            let btn_resp = ui
+                .put(toggle_rect, btn)
+                .on_hover_text("在当前周期 K 线图上直接显示或隐藏现货分批挂单点位计划");
+            let toggle_hovered = btn_resp.hovered() || cal_resp.hovered();
+            if btn_resp.clicked() {
+                self.structure_layers.trade_plan = !self.structure_layers.trade_plan;
+            }
+            if !toggle_hovered {
+                let info_rect = egui::Rect::from_min_max(
+                    strip_rect.min,
+                    egui::pos2(cal_btn_rect.left() - 2.0, strip_rect.bottom()),
+                );
+                ui.interact(
+                    info_rect,
+                    ui.id().with(("chart spot strategy strip", period.id())),
+                    egui::Sense::hover(),
+                )
+                .on_hover_ui(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {} {}（{} · {}）",
+                            self.chart_asset,
+                            period.label(),
+                            tp.horizon.label(),
+                            tp.horizon.holding_span(),
+                            tp.mode.label(),
+                        ))
+                        .strong()
+                        .color(mode_color),
+                    );
+                    ui.label(RichText::new(&tp.strategy_note).small().color(INK));
+                    ui.separator();
+                    ui.label(format!(
+                        "① 一档挂单({:.0}%)：{}（{} · 盈亏比 {:.2}:1）",
+                        tp.probe_pct,
+                        chart::price(tp.ambush_entry),
+                        tp.ambush_basis,
+                        tp.ambush_rr,
+                    ));
+                    ui.label(format!(
+                        "② 二档补仓(+{:.0}%)：{}（{}）",
+                        tp.add_pct,
+                        chart::price(tp.defense_add),
+                        tp.defense_basis,
+                    ));
+                    ui.label(format!(
+                        "③ 右侧确认位：{}（{} · 盈亏比 {:.2}:1）",
+                        chart::price(tp.confirm_entry),
+                        tp.confirm_basis,
+                        tp.confirm_rr,
+                    ));
+                    ui.label(format!(
+                        "④ 防守/止损：{} · 止盈/减仓 T1 {} → T2 {}",
+                        chart::price(tp.stop_loss),
+                        chart::price(tp.take_profit_1),
+                        chart::price(tp.take_profit_2),
+                    ));
+                    if self.unlocked {
+                        if let Some(eq) = self.portfolio_usd() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "现货仓位参考：一档 {:.0}% ≈ ${:.0} · 二档 +{:.0}% ≈ ${:.0} · 单币上限 {:.0}% ≈ ${:.0}",
+                                    tp.probe_pct,
+                                    eq * (tp.probe_pct / 100.0),
+                                    tp.add_pct,
+                                    eq * (tp.add_pct / 100.0),
+                                    tp.max_pct,
+                                    eq * (tp.max_pct / 100.0),
+                                ))
+                                .small()
+                                .color(ACCENT_AMBER),
+                            );
+                        }
+                    }
+                });
+            }
+        } else {
+            let hz = resonance::StrategyHorizon::from_period(period);
+            canvas.detail_at(
+                egui::pos2(strip_rect.left() + 10.0, strip_rect.top() + 7.5),
+                format!(
+                    "{} · {}（{}）：等待 K 线数据同步以生成对应周期现货挂单计划…",
+                    period.label(),
+                    hz.label(),
+                    hz.holding_span(),
+                ),
+                MUTED,
+                (strip_rect.width() - 20.0).max(80.0),
+            );
+        }
     }
 
-    fn account_toolbar(&mut self, ui: &mut egui::Ui, canvas: &Board, ctx: &egui::Context) {
+    fn account_toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        canvas: &Board,
+        ctx: &egui::Context,
+        best_opp: Option<&(usize, String, resonance::EntryOpportunity)>,
+    ) {
         let bar = canvas.rect(132.0, 12.0, 708.0, ROW_HEIGHT);
         let y = bar.top();
         let mut lx = bar.left();
@@ -2238,6 +2528,42 @@ impl Diary {
         let mini_w = 98.0;
         let pin_x = bar.right() - pin_w;
         let mini_x = pin_x - 8.0 - mini_w;
+        let radar_avail = mini_x - 8.0 - lx;
+        if radar_avail >= 86.0 {
+            let show_bell = radar_avail >= 120.0;
+            let bell_w = if show_bell { 28.0 } else { 0.0 };
+            let gap = if show_bell { 6.0 } else { 0.0 };
+            let radar_w = (radar_avail - bell_w - gap).min(126.0);
+            let radar_x = mini_x - 8.0 - radar_w;
+            let radar_rect = egui::Rect::from_min_size(
+                egui::pos2(radar_x, y),
+                Vec2::new(radar_w, ROW_HEIGHT),
+            );
+            self.toolbar_radar(ui, canvas, radar_rect, best_opp);
+            if show_bell {
+                let bell_rect = egui::Rect::from_min_size(
+                    egui::pos2(radar_x - gap - bell_w, y),
+                    Vec2::new(bell_w, ROW_HEIGHT),
+                );
+                let bell_btn = if self.alert_notify {
+                    primary_action("🔔")
+                } else {
+                    action("🔕")
+                };
+                if ui
+                    .put(bell_rect, bell_btn)
+                    .on_hover_text(if self.alert_notify {
+                        "桌面弹窗 + 提示音已开启（点击静音）"
+                    } else {
+                        "桌面弹窗提醒已关闭（点击开启）"
+                    })
+                    .clicked()
+                {
+                    self.alert_notify = !self.alert_notify;
+                    self.save_chart_preferences();
+                }
+            }
+        }
         if ui
             .put(
                 egui::Rect::from_min_size(egui::pos2(mini_x, y), Vec2::new(mini_w, ROW_HEIGHT)),
@@ -2714,11 +3040,16 @@ impl Diary {
                 (trend != wyckoff::Bias::Neutral).then_some(trend)
             }
         };
-        let weekly_bias = effective_bias(3);
+        let monthly_bias = effective_bias(4);
+        let weekly_bias = effective_bias(3).or(monthly_bias);
         let daily_bias = effective_bias(2).or(weekly_bias);
         let h4_bias = effective_bias(1).or(daily_bias);
-        let macro_for = [h4_bias, daily_bias, weekly_bias];
+        let macro_for = [h4_bias, daily_bias, weekly_bias, monthly_bias, None];
 
+        let monthly_ch = self.wyckoff[4]
+            .as_ref()
+            .filter(matches)
+            .and_then(|s| resonance::macro_channel_levels(&s.bars, true));
         let weekly_ch = self.wyckoff[3]
             .as_ref()
             .filter(matches)
@@ -2734,7 +3065,9 @@ impl Diary {
         let macro_channels = [
             (h4_ch.or(daily_ch), if h4_ch.is_some() { "4H" } else { "日K" }),
             (daily_ch.or(weekly_ch), if daily_ch.is_some() { "日K" } else { "周K" }),
-            (weekly_ch, "周K"),
+            (weekly_ch.or(monthly_ch), if weekly_ch.is_some() { "周K" } else { "月K" }),
+            (monthly_ch, "月K"),
+            (None, ""),
         ];
         let now_ms = chrono::Utc::now().timestamp_millis();
         let deriv = self
@@ -2742,16 +3075,19 @@ impl Diary {
             .get(&self.chart_asset)
             .filter(|d| now_ms.saturating_sub(d.updated_stamp) <= 300_000)
             .cloned();
-        let labels = ["1H", "4H", "日K"];
-        for i in 0..3 {
+        let labels = ["1H", "4H", "日K", "周K", "月K"];
+        let mut to_record: Vec<(String, String, f64, resonance::Report)> = Vec::new();
+        for i in 0..5 {
             if let Some(item) = self.wyckoff[i].as_mut() {
                 if item.asset == self.chart_asset && item.requested == market {
+                    let cal = self.ledger.active_profile(&self.chart_asset, labels[i]);
                     let ctx = resonance::AnalysisContext {
                         macro_bias: macro_for[i],
                         macro_channel: macro_channels[i].0,
                         macro_period: macro_channels[i].1,
                         derivatives: deriv.as_ref(),
                         use_log: i >= 2 || self.chart_log_scale,
+                        calibration: cal,
                     };
                     item.resonance = resonance::analyze_with_context(
                         &item.bars,
@@ -2759,9 +3095,161 @@ impl Diary {
                         &ctx,
                         labels[i],
                     );
+                    if let Some(ref rep) = item.resonance {
+                        if rep.opportunity.is_some() {
+                            if let Some(px) = item.bars.last().map(|b| b.close) {
+                                to_record.push((
+                                    self.chart_asset.clone(),
+                                    labels[i].to_owned(),
+                                    px,
+                                    rep.clone(),
+                                ));
+                            }
+                        }
+                    }
                 }
             }
         }
+        for (asset, period_lbl, px, rep) in to_record {
+            self.ledger
+                .record_report_opportunity(&asset, &period_lbl, px, &rep, now_ms);
+        }
+        self.chart_plan_cache_key = None;
+        self.maybe_notify_opportunity();
+    }
+
+    fn active_chart_trade_plan(&mut self) -> Option<resonance::TradePlan> {
+        let market = self.wyckoff_market().to_owned();
+        let exact_slot = match self.chart_period {
+            Period::Hour => Some(0),
+            Period::FourHours => Some(1),
+            Period::Day => Some(2),
+            Period::Week => Some(3),
+            Period::Month => Some(4),
+            _ => None,
+        };
+        if let Some(slot) = exact_slot {
+            if let Some(tp) = self.wyckoff[slot]
+                .as_ref()
+                .filter(|s| s.asset == self.chart_asset && s.requested == market)
+                .and_then(|s| s.resonance.as_ref())
+                .and_then(|r| r.plan.trade_plan.as_ref())
+            {
+                return Some(tp.clone());
+            }
+        }
+
+        // Compute directly from the active chart's OWN candles (covers 4D / 4M / 1Y / 30m / 5m
+        // and short-history Monthly charts with 4–23 bars, cached per closed bar).
+        let candles = self.chart.candles();
+        if candles.len() >= 4 {
+            let key = (
+                self.chart_asset.clone(),
+                self.chart_period,
+                self.chart.closed_key(),
+                self.chart_log_scale,
+            );
+            if self.chart_plan_cache_key.as_ref() == Some(&key) {
+                return self.chart_plan_cache.clone();
+            }
+            let matches = |s: &&WyckoffSnapshot| s.asset == self.chart_asset && s.requested == market;
+            let parent_slot = match self.chart_period {
+                Period::Second | Period::Minute | Period::FiveMinutes | Period::HalfHour | Period::Hour => Some(1),
+                Period::FourHours => Some(2),
+                Period::Day | Period::FourDays => Some(3),
+                Period::Week => Some(4),
+                Period::Month | Period::FourMonths | Period::Year => None,
+            };
+            let macro_bias = parent_slot.and_then(|slot| {
+                let s = self.wyckoff[slot].as_ref().filter(matches)?;
+                if s.reading.bias != wyckoff::Bias::Neutral {
+                    Some(s.reading.bias)
+                } else {
+                    let t = wyckoff::macro_trend_bias(&s.bars);
+                    (t != wyckoff::Bias::Neutral).then_some(t)
+                }
+            });
+            let (macro_channel, macro_period) = match parent_slot {
+                Some(slot) => {
+                    let lbl = ["1H", "4H", "日K", "周K", "月K"][slot];
+                    let ch = self.wyckoff[slot]
+                        .as_ref()
+                        .filter(matches)
+                        .and_then(|s| resonance::macro_channel_levels(&s.bars, slot >= 2 || self.chart_log_scale));
+                    (ch, lbl)
+                }
+                None => (None, ""),
+            };
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let deriv = self
+                .derivatives
+                .get(&self.chart_asset)
+                .filter(|d| now_ms.saturating_sub(d.updated_stamp) <= 300_000)
+                .cloned();
+            let cal = self
+                .ledger
+                .active_profile(&self.chart_asset, calibration::period_slot_label(self.chart_period));
+            let ctx = resonance::AnalysisContext {
+                macro_bias,
+                macro_channel,
+                macro_period,
+                derivatives: deriv.as_ref(),
+                use_log: resonance::StrategyHorizon::from_period(self.chart_period).is_long_term()
+                    || self.chart_log_scale,
+                calibration: cal,
+            };
+            let computed = resonance::chart_trade_plan(candles, self.chart_period, &ctx);
+            self.chart_plan_cache_key = Some(key);
+            self.chart_plan_cache = computed.clone();
+            return computed;
+        }
+
+        // Fallback while chart candles are still loading: use matching Wyckoff slot or macro fallback.
+        if let Some(slot) = exact_slot {
+            if let Some(snap) = self.wyckoff[slot]
+                .as_ref()
+                .filter(|s| s.asset == self.chart_asset && s.requested == market)
+            {
+                let ctx = resonance::AnalysisContext {
+                    use_log: slot >= 2 || self.chart_log_scale,
+                    ..Default::default()
+                };
+                if let Some(tp) = resonance::chart_trade_plan(&snap.bars, snap.period, &ctx) {
+                    return Some(tp);
+                }
+            }
+        }
+        None
+    }
+
+    fn maybe_notify_opportunity(&mut self) {
+        if !self.alert_notify {
+            return;
+        }
+        let Some((_, asset, opp)) = self.best_entry_opportunity() else {
+            return;
+        };
+        let key = format!("{asset}:{}:{}:{:?}", opp.period, opp.bullish, opp.tier);
+        let now = Instant::now();
+        if self
+            .notified_keys
+            .get(&key)
+            .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(1800))
+        {
+            return;
+        }
+        self.notified_keys.insert(key, now);
+        let tag = if opp.tier == resonance::OpportunityTier::Confirmed {
+            "★ 全维 6/6 好机会"
+        } else {
+            "⚡ 准备试仓预警"
+        };
+        notify::send(
+            &format!("虚拟日记 · {tag}"),
+            &format!("[{asset}] {}", opp.headline),
+            &opp.action_summary,
+            true,
+        );
     }
 
     fn portfolio_usd(&self) -> Option<f64> {
@@ -2854,11 +3342,11 @@ impl Diary {
         }
 
         if self.home_analysis_mode == HomeAnalysisMode::Resonance {
-            for (idx, label) in ["1H", "4H", "日K"].into_iter().enumerate() {
+            for (idx, label) in ["1H", "4H", "日K", "周K", "月K"].into_iter().enumerate() {
                 let active = self.resonance_period_idx == idx;
                 let btn = egui::Button::new(
                     RichText::new(label)
-                        .size(10.5)
+                        .size(10.0)
                         .color(if active { INK } else { DIM }),
                 )
                 .fill(if active {
@@ -2877,20 +3365,42 @@ impl Diary {
                 .corner_radius(6.0);
                 if ui
                     .put(
-                        egui::Rect::from_min_size(egui::pos2(hx, hy + 1.5), Vec2::new(32.0, 21.0)),
+                        egui::Rect::from_min_size(egui::pos2(hx, hy + 1.5), Vec2::new(29.0, 21.0)),
                         btn,
                     )
                     .clicked()
                 {
                     self.resonance_period_idx = idx;
                 }
-                hx += 36.0;
+                hx += 32.0;
             }
-            hx += 6.0;
+            hx += 5.0;
         }
 
-        let overview_w = 92.0;
+        let overview_w = 78.0;
         let overview_x = panel.right() - 14.0 - overview_w;
+        let cal_w = 72.0;
+        let cal_x = overview_x - 6.0 - cal_w;
+        let active_slot_lbl = ["1H", "4H", "日K", "周K", "月K"][self.resonance_period_idx.min(4)];
+        let has_cal = self
+            .ledger
+            .active_profile(&self.chart_asset, active_slot_lbl)
+            .is_some();
+        let cal_btn = if has_cal {
+            primary_action("已校准 ✓")
+        } else {
+            action("策略校准")
+        };
+        if ui
+            .put(
+                egui::Rect::from_min_size(egui::pos2(cal_x, hy), Vec2::new(cal_w, 25.0)),
+                cal_btn,
+            )
+            .on_hover_text("打开本地策略自检账本与 Walk-Forward 盲测校准（支持自动温和校准与导出复盘摘要）")
+            .clicked()
+        {
+            self.open_calibration_modal(Some(self.resonance_period_idx.min(4)));
+        }
         if ui
             .put(
                 egui::Rect::from_min_size(egui::pos2(overview_x, hy), Vec2::new(overview_w, 25.0)),
@@ -2910,12 +3420,30 @@ impl Diary {
                     && item.received.elapsed() <= Duration::from_secs(max_age)
             })
         };
-        let snapshots = [snap_at(0, 45), snap_at(1, 45), snap_at(2, 45)];
-        let weekly_snap = snap_at(3, 120);
+        let snapshots_5 = [
+            snap_at(0, 45),
+            snap_at(1, 45),
+            snap_at(2, 60),
+            snap_at(3, 150),
+            snap_at(4, 240),
+        ];
+        let snapshots = [snapshots_5[0], snapshots_5[1], snapshots_5[2]];
+        let weekly_snap = snapshots_5[3];
         let latest_stamp = snapshots.iter().flatten().map(|s| s.updated_stamp).max();
 
         if self.home_analysis_mode == HomeAnalysisMode::Resonance {
-            self.resonance_panel_body(ui, canvas, panel, hx, hy + 2.5, &snapshots, waiting, live_price);
+            if self.resonance_panel_body(ui, canvas, panel, hx, hy + 2.5, &snapshots_5, waiting, live_price) {
+                self.structure_layers.trade_plan = true;
+                self.dashboard_tab = DashboardTab::Chart;
+                let target_p = match self.resonance_period_idx.min(4) {
+                    0 => Period::Hour,
+                    1 => Period::FourHours,
+                    2 => Period::Day,
+                    3 => Period::Week,
+                    _ => Period::Month,
+                };
+                self.set_chart_period(target_p);
+            }
             return;
         }
 
@@ -3303,13 +3831,25 @@ impl Diary {
         panel: egui::Rect,
         verdict_x: f32,
         verdict_y: f32,
-        snapshots: &[Option<&WyckoffSnapshot>; 3],
+        snapshots: &[Option<&WyckoffSnapshot>; 5],
         waiting: &'static str,
         live_price: Option<f64>,
-    ) {
-        let idx = self.resonance_period_idx.min(2);
+    ) -> bool {
+        let mut draw_plan_on_chart = false;
+        let idx = self.resonance_period_idx.min(4);
         let active = snapshots[idx];
         let report = active.and_then(|s| s.resonance.as_ref());
+        let fallback_plan = if report.and_then(|r| r.plan.trade_plan.as_ref()).is_none() {
+            active.and_then(|s| {
+                let ctx = resonance::AnalysisContext {
+                    use_log: idx >= 2 || self.chart_log_scale,
+                    ..Default::default()
+                };
+                resonance::chart_trade_plan(&s.bars, s.period, &ctx)
+            })
+        } else {
+            None
+        };
 
         let dim_color = |dim: &resonance::Dimension| -> Color32 {
             if dim.caution {
@@ -3339,7 +3879,7 @@ impl Diary {
             }
             None => ("等待共振数据", MUTED),
         };
-        if verdict_x + 120.0 < panel.right() - 110.0 {
+        if verdict_x + 110.0 < panel.right() - 180.0 {
             canvas.pill_at(
                 egui::pos2(verdict_x, verdict_y),
                 verdict_text,
@@ -3370,13 +3910,24 @@ impl Diary {
 
         let right_meta = match (active, report) {
             (Some(snap), Some(r)) => {
+                let bt = snap.backtest;
+                let bt_s = if bt.closed_trades() > 0 {
+                    format!(
+                        " · 近90K自检{}次 胜率{:.0}%({:+.1}R)",
+                        bt.closed_trades(),
+                        bt.win_rate_pct,
+                        bt.expectancy_r
+                    )
+                } else {
+                    String::new()
+                };
                 let src = if snap.source.is_empty() {
                     String::new()
                 } else {
                     format!(" · {}", snap.source)
                 };
                 format!(
-                    "{}/{} 项一致 · 信号{} · {}{src}",
+                    "{}/{}一致 · 信号{}{bt_s} · {}{src}",
                     r.aligned,
                     r.total,
                     r.strength.label(),
@@ -3386,13 +3937,57 @@ impl Diary {
             (Some(snap), None) => format!("更新 {} · 至少需 24 根 K 线", beijing(snap.updated_stamp, "%H:%M:%S")),
             (None, _) => waiting.into(),
         };
+        let meta_color = active
+            .filter(|s| s.backtest.closed_trades() >= 3)
+            .map_or(MUTED, |s| {
+                if s.backtest.win_rate_pct >= 60.0 {
+                    GAIN
+                } else if s.backtest.win_rate_pct < 45.0 {
+                    ACCENT_AMBER
+                } else {
+                    DIM
+                }
+            });
+        let meta_pos = egui::pos2(panel.right() - 16.0, sy);
         canvas.painter.text(
-            egui::pos2(panel.right() - 16.0, sy),
+            meta_pos,
             egui::Align2::RIGHT_TOP,
-            right_meta,
+            &right_meta,
             egui::FontId::proportional(10.0),
-            MUTED,
+            meta_color,
         );
+        if let Some(snap) = active {
+            let meta_rect = egui::Rect::from_min_size(
+                egui::pos2(panel.right() - 330.0, sy - 2.0),
+                Vec2::new(316.0, 16.0),
+            );
+            ui.interact(
+                meta_rect,
+                ui.id().with(("resonance bt hover", idx)),
+                egui::Sense::hover(),
+            )
+            .on_hover_ui(|ui| {
+                let bt = snap.backtest;
+                ui.label(RichText::new("近 90 根 K 线历史胜率自检回测").strong().color(ACCENT_LAVENDER));
+                if bt.total_signals == 0 {
+                    ui.label("近 90 根 K 线内暂无满足两级雷达条件的历史信号（过滤严格）");
+                } else {
+                    ui.label(format!(
+                        "共触发 {} 次信号：命中 T1 {} 次 · 触发止损 {} 次 · 未结算 {} 次",
+                        bt.total_signals, bt.wins_t1, bt.losses_sl, bt.open_or_scratch
+                    ));
+                    if bt.closed_trades() > 0 {
+                        ui.label(format!(
+                            "已结算胜率：{:.1}% · 平均获胜盈亏比：{:.2}:1 · 单笔数学期望：{:+.2}R",
+                            bt.win_rate_pct, bt.avg_rr, bt.expectancy_r
+                        ));
+                        if bt.win_rate_pct < 45.0 && bt.closed_trades() >= 3 {
+                            ui.label(RichText::new("⚠ 该币种近期走势杂乱、回测胜率偏低，建议降仓或观望").color(ACCENT_AMBER));
+                        }
+                    }
+                }
+            });
+        }
 
         // 2x2 grid of the 4 analysis pillars (native inner padding, responsive outer width).
         for (i, pillar) in resonance::PILLARS.iter().enumerate() {
@@ -3556,64 +4151,220 @@ impl Diary {
             });
         }
 
-        // Bottom 3 key structural & risk reference cards with native-pixel inner alignment.
-        let key_levels = [
-            ("下方支撑", report.and_then(|r| r.plan.support), GAIN),
-            ("止损 / 认错位", report.and_then(|r| r.plan.invalidation), ALERT),
-            ("上方阻力", report.and_then(|r| r.plan.resistance), ACCENT_CYAN),
-        ];
-        for (i, (label, level, accent)) in key_levels.into_iter().enumerate() {
-            let bx = 146.0 + i as f32 * 230.0;
-            let b = canvas.rect(bx, 344.0, 220.0, 42.0);
-            canvas.recessed(bx, 344.0, 220.0, 42.0, 10.0);
+        // Bottom 4 actionable Spot Trade Plan cards tailored by horizon (1H / 4H / 日K / 周K / 月K).
+        let trade_plan = report
+            .and_then(|r| r.plan.trade_plan.as_ref())
+            .or(fallback_plan.as_ref());
+        let cards: [(String, Option<f64>, String, Color32); 4] = if let Some(tp) = trade_plan {
+            use resonance::SpotMode;
+            match tp.mode {
+                SpotMode::TrendBuy => [
+                    (
+                        format!("一档低吸({:.0}%)", tp.probe_pct),
+                        Some(tp.ambush_entry),
+                        format!("{} · {:.1}R", tp.horizon.label(), tp.ambush_rr),
+                        ACCENT_CYAN,
+                    ),
+                    (
+                        format!("确认 / 补+{:.0}%", tp.add_pct),
+                        Some(tp.confirm_entry),
+                        format!("二档 {}", chart::price(tp.defense_add)),
+                        ACCENT_AMBER,
+                    ),
+                    (
+                        if tp.horizon.is_long_term() {
+                            "宽防守止损".into()
+                        } else {
+                            "防守止损".into()
+                        },
+                        Some(tp.stop_loss),
+                        format!("上限{:.0}% · {:.1}:1", tp.max_pct, tp.confirm_rr),
+                        ALERT,
+                    ),
+                    (
+                        "止盈 T1".into(),
+                        Some(tp.take_profit_1),
+                        format!("主升T2 {}", chart::price(tp.take_profit_2)),
+                        GAIN,
+                    ),
+                ],
+                SpotMode::RangeAccumulate => [
+                    (
+                        format!("箱底低吸({:.0}%)", tp.probe_pct),
+                        Some(tp.ambush_entry),
+                        format!("{} · {:.1}R", tp.horizon.label(), tp.ambush_rr),
+                        ACCENT_CYAN,
+                    ),
+                    (
+                        format!("破箱 / 补+{:.0}%", tp.add_pct),
+                        Some(tp.confirm_entry),
+                        format!("插针 {}", chart::price(tp.defense_add)),
+                        ACCENT_AMBER,
+                    ),
+                    (
+                        "破箱防守".into(),
+                        Some(tp.stop_loss),
+                        format!("上限{:.0}% · 震荡", tp.max_pct),
+                        ALERT,
+                    ),
+                    (
+                        "箱顶高抛 T1".into(),
+                        Some(tp.take_profit_1),
+                        format!("突破T2 {}", chart::price(tp.take_profit_2)),
+                        GAIN,
+                    ),
+                ],
+                SpotMode::BearDefense => [
+                    (
+                        format!("左侧接货({:.0}%)", tp.probe_pct),
+                        Some(tp.ambush_entry),
+                        format!("{} · {:.1}R", tp.horizon.label(), tp.ambush_rr),
+                        ACCENT_CYAN,
+                    ),
+                    (
+                        format!("转强 / 坑+{:.0}%", tp.add_pct),
+                        Some(tp.confirm_entry),
+                        format!("黄金坑 {}", chart::price(tp.defense_add)),
+                        ACCENT_AMBER,
+                    ),
+                    (
+                        "破位停买线".into(),
+                        Some(tp.stop_loss),
+                        format!("偏空防守 · ≤{:.0}%", tp.max_pct),
+                        ALERT,
+                    ),
+                    (
+                        "反抽减仓 T1".into(),
+                        Some(tp.take_profit_1),
+                        format!("反转T2 {}", chart::price(tp.take_profit_2)),
+                        GAIN,
+                    ),
+                ],
+            }
+        } else {
+            [
+                ("下方支撑".into(), report.and_then(|r| r.plan.support), "等待周期数据".into(), GAIN),
+                ("当前区间位置".into(), live_price, report.and_then(|r| r.plan.range_position).map_or_else(|| "观望".into(), |p| format!("位置 {:.0}%", p * 100.0)), ACCENT_LAVENDER),
+                ("防守 / 认错位".into(), report.and_then(|r| r.plan.invalidation), "未触发方向".into(), ALERT),
+                ("上方阻力".into(), report.and_then(|r| r.plan.resistance), "等突破/跌破".into(), ACCENT_CYAN),
+            ]
+        };
+        for (i, (label, level, sub, accent)) in cards.into_iter().enumerate() {
+            let bx = 146.0 + i as f32 * 172.0;
+            let b = canvas.rect(bx, 344.0, 164.0, 42.0);
+            canvas.recessed(bx, 344.0, 164.0, 42.0, 10.0);
             let dot_c = if level.is_some() { accent } else { MUTED };
-            canvas.dot_at(egui::pos2(b.left() + 12.0, b.top() + 12.5), 2.1, dot_c);
-            canvas.text_at(egui::pos2(b.left() + 21.0, b.top() + 6.0), label, 10.0, DIM);
-            if let Some(d) = level.zip(live_price).filter(|(lv, _)| *lv > 0.0).map(|(lv, p)| (p / lv - 1.0) * 100.0) {
-                let arrow = if d >= 0.0 { "↗" } else { "↘" };
+            canvas.dot_at(egui::pos2(b.left() + 10.0, b.top() + 11.5), 2.1, dot_c);
+            canvas.text_at(egui::pos2(b.left() + 18.0, b.top() + 5.5), &label, 9.6, DIM);
+            let mut btn_hovered = false;
+            if i == 3 && trade_plan.is_some() {
+                let btn_resp = ui
+                    .put(
+                        egui::Rect::from_min_size(
+                            egui::pos2(b.right() - 48.0, b.top() + 4.0),
+                            Vec2::new(42.0, 16.0),
+                        ),
+                        action("画K线"),
+                    )
+                    .on_hover_text("切换到对应周期 K 线图，并画出该周期现货分批低吸/防守/止盈线");
+                btn_hovered = btn_resp.hovered();
+                if btn_resp.clicked() {
+                    draw_plan_on_chart = true;
+                }
+            } else if let Some(d) = level
+                .zip(live_price)
+                .filter(|(lv, _)| *lv > 0.0)
+                .map(|(lv, p)| (lv / p - 1.0) * 100.0)
+            {
                 canvas.painter.text(
-                    egui::pos2(b.right() - 12.0, b.top() + 6.0),
+                    egui::pos2(b.right() - 8.0, b.top() + 5.5),
                     egui::Align2::RIGHT_TOP,
-                    format!("{d:+.2}% {arrow}"),
-                    egui::FontId::proportional(9.8),
-                    DIM,
+                    format!("{d:+.1}%"),
+                    egui::FontId::proportional(9.2),
+                    MUTED,
                 );
             }
             canvas.text_at(
-                egui::pos2(b.left() + 12.0, b.top() + 22.0),
+                egui::pos2(b.left() + 10.0, b.top() + 21.5),
                 level.map_or_else(|| "—".into(), chart::price),
-                13.0,
+                12.2,
                 if level.is_some() { INK } else { MUTED },
             );
-            if let Some(r) = report {
-                if i == 1 {
-                    if let Some(rr) = r.plan.rr_ratio {
-                        canvas.painter.text(
-                            egui::pos2(b.right() - 12.0, b.top() + 24.0),
-                            egui::Align2::RIGHT_TOP,
-                            format!("盈亏比 {rr:.1}:1"),
-                            egui::FontId::proportional(9.8),
-                            if rr >= 1.5 { GAIN } else { ACCENT_AMBER },
+            canvas.painter.text(
+                egui::pos2(b.right() - 8.0, b.top() + 23.5),
+                egui::Align2::RIGHT_TOP,
+                sub,
+                egui::FontId::proportional(9.0),
+                if i == 2 && trade_plan.is_some_and(|t| t.confirm_rr >= 1.5) {
+                    GAIN
+                } else {
+                    MUTED
+                },
+            );
+            if !btn_hovered {
+                if let Some(tp) = trade_plan {
+                    let card_resp = ui.interact(
+                        b,
+                        ui.id().with(("trade_plan_card", idx, i)),
+                        egui::Sense::hover(),
+                    );
+                    card_resp.on_hover_ui(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {}（{} · {}）",
+                                tp.period,
+                                tp.horizon.label(),
+                                tp.horizon.holding_span(),
+                                tp.mode.label(),
+                            ))
+                            .strong()
+                            .color(ACCENT_CYAN),
                         );
-                    }
-                } else if i == 0 {
-                    if let Some(pos) = r.plan.range_position {
-                        let pct = pos * 100.0;
-                        let zone = if pct <= 28.0 {
-                            "偏低"
-                        } else if pct >= 72.0 {
-                            "偏高"
-                        } else {
-                            "中位"
-                        };
-                        canvas.painter.text(
-                            egui::pos2(b.right() - 12.0, b.top() + 24.0),
-                            egui::Align2::RIGHT_TOP,
-                            format!("{zone} {pct:.0}%"),
-                            egui::FontId::proportional(9.8),
-                            MUTED,
-                        );
-                    }
+                        ui.label(RichText::new(&tp.strategy_note).small().color(INK));
+                        ui.separator();
+                        ui.label(format!(
+                            "① 一档挂单({:.0}%)：{}（{} · 盈亏比 {:.2}:1）",
+                            tp.probe_pct,
+                            chart::price(tp.ambush_entry),
+                            tp.ambush_basis,
+                            tp.ambush_rr
+                        ));
+                        ui.label(format!(
+                            "② 二档补仓(+{:.0}%)：{}（{}）",
+                            tp.add_pct,
+                            chart::price(tp.defense_add),
+                            tp.defense_basis
+                        ));
+                        ui.label(format!(
+                            "③ 右侧确认位：{}（{} · 盈亏比 {:.2}:1）",
+                            chart::price(tp.confirm_entry),
+                            tp.confirm_basis,
+                            tp.confirm_rr
+                        ));
+                        ui.label(format!(
+                            "④ 防守/止损：{} · 止盈/减仓 T1 {} / T2 {}",
+                            chart::price(tp.stop_loss),
+                            chart::price(tp.take_profit_1),
+                            chart::price(tp.take_profit_2)
+                        ));
+                        if self.unlocked {
+                            if let Some(eq) = self.portfolio_usd() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "现货仓位参考：一档 {:.0}% ≈ ${:.0} · 二档 +{:.0}% ≈ ${:.0} · 建议上限 {:.0}% ≈ ${:.0}",
+                                        tp.probe_pct,
+                                        eq * (tp.probe_pct / 100.0),
+                                        tp.add_pct,
+                                        eq * (tp.add_pct / 100.0),
+                                        tp.max_pct,
+                                        eq * (tp.max_pct / 100.0),
+                                    ))
+                                    .small()
+                                    .color(ACCENT_AMBER),
+                                );
+                            }
+                        }
+                    });
                 }
             }
         }
@@ -3646,7 +4397,15 @@ impl Diary {
                 canvas.text_at(egui::pos2(lx, ly + 1.0), "永续费率读取中…", 9.8, MUTED);
                 lx += 88.0;
             }
-            if let Some(ref conf) = r.macro_confluence {
+            if let Some(ref prz) = r.prz_note {
+                let max_w = (strip_rect.right() - lx - 245.0).max(80.0);
+                let col = if r.prz_in_zone {
+                    Color32::from_rgb(239, 68, 68)
+                } else {
+                    ACCENT_AMBER
+                };
+                canvas.detail_at(egui::pos2(lx, ly + 1.0), prz, col, max_w);
+            } else if let Some(ref conf) = r.macro_confluence {
                 let max_conf_w = (strip_rect.right() - lx - 245.0).max(80.0);
                 canvas.detail_at(egui::pos2(lx, ly + 1.0), conf, ACCENT_AMBER, max_conf_w);
             } else if let Some(ref detail) = r.derivatives_detail {
@@ -3692,19 +4451,423 @@ impl Diary {
                 if let Some(ref detail) = r.derivatives_detail {
                     ui.label(detail);
                 }
+                if let Some(ref prz) = r.prz_note {
+                    ui.label(
+                        RichText::new(format!("双菲波共振：{prz}"))
+                            .color(Color32::from_rgb(239, 68, 68)),
+                    );
+                }
                 if let Some(ref conf) = r.macro_confluence {
                     ui.label(RichText::new(format!("大周期对数共振：{conf}")).color(ACCENT_AMBER));
                 }
                 if let Some(add_px) = r.plan.sizing.add_trigger {
                     ui.label(format!(
-                        "仓位纪律：首仓 5% 试仓，若出现二次扫损至 {} 附近再补 5%，总仓严控 ≤30%（解锁总资产可自动换算 USDT 金额）",
-                        chart::price(add_px)
+                        "仓位纪律：本周期首档 {:.0}% 建仓，二档防扫/深跌至 {} 附近再补 {:.0}%，单币严控 ≤{:.0}%（解锁总资产可自动换算 USDT 金额）",
+                        r.plan.sizing.probe_pct,
+                        chart::price(add_px),
+                        r.plan.sizing.add_pct,
+                        r.plan.sizing.max_pct,
                     ));
                 } else {
-                    ui.label("仓位纪律：首仓 5% 试仓，次级结构位补 5%，总仓严控 ≤30%");
+                    ui.label(format!(
+                        "仓位纪律：本周期首档 {:.0}% 建仓，次级结构位补 {:.0}%，单币严控 ≤{:.0}%",
+                        r.plan.sizing.probe_pct,
+                        r.plan.sizing.add_pct,
+                        r.plan.sizing.max_pct,
+                    ));
                 }
             });
         }
+        draw_plan_on_chart
+    }
+
+    fn best_entry_opportunity(&self) -> Option<(usize, String, resonance::EntryOpportunity)> {
+        let market = self.wyckoff_market();
+        let mut best: Option<(u8, bool, f64, usize, String, resonance::EntryOpportunity)> = None;
+        let mut consider = |slot: usize, asset: String, is_active: bool, opp: resonance::EntryOpportunity| {
+            let tier_rank = match opp.tier {
+                resonance::OpportunityTier::Confirmed => 2,
+                resonance::OpportunityTier::Prepare => 1,
+            };
+            let better = best.as_ref().is_none_or(|cur| {
+                (tier_rank, is_active, opp.rr_ratio > cur.2)
+                    > (cur.0, cur.1, false)
+            });
+            if better {
+                best = Some((tier_rank, is_active, opp.rr_ratio, slot, asset, opp));
+            }
+        };
+        // 1) Active chart asset across 月K -> 周K -> 日K -> 4H -> 1H
+        for (idx, max_age) in [(4usize, 240u64), (3, 150), (2, 75), (1, 60), (0, 60)] {
+            if let Some(snap) = self.wyckoff[idx].as_ref().filter(|item| {
+                item.asset == self.chart_asset
+                    && item.requested == market
+                    && item.received.elapsed() <= Duration::from_secs(max_age)
+            }) {
+                if let Some(opp) = snap.resonance.as_ref().and_then(|r| r.opportunity.as_ref()) {
+                    consider(idx, snap.asset.clone(), true, opp.clone());
+                }
+            }
+        }
+        // 2) Multi-asset background scanner across all portfolio/watched coins (4H)
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        for snap in self.scan_results.values() {
+            if snap.asset == self.chart_asset || now_ms.saturating_sub(snap.updated_stamp) > 240_000 {
+                continue;
+            }
+            if let Some(ref opp) = snap.opportunity {
+                let slot = match snap.period {
+                    Period::Day => 2,
+                    Period::FourHours => 1,
+                    _ => 0,
+                };
+                consider(slot, snap.asset.clone(), false, opp.clone());
+            }
+        }
+        best.map(|(_, _, _, slot, asset, opp)| (slot, asset, opp))
+    }
+
+    fn toolbar_radar(
+        &mut self,
+        ui: &mut egui::Ui,
+        canvas: &Board,
+        rect: egui::Rect,
+        best_opp: Option<&(usize, String, resonance::EntryOpportunity)>,
+    ) {
+        let market = self.wyckoff_market();
+        let labels = [
+            ("1H", 60u64),
+            ("4H", 60),
+            ("日K", 75),
+            ("周K", 150),
+            ("月K", 240),
+        ];
+        let mut statuses: Vec<(usize, &'static str, resonance::OpportunityChecklist, bool)> = Vec::new();
+        for (idx, (lbl, max_age)) in labels.into_iter().enumerate() {
+            if let Some(snap) = self.wyckoff[idx].as_ref().filter(|item| {
+                item.asset == self.chart_asset
+                    && item.requested == market
+                    && item.received.elapsed() <= Duration::from_secs(max_age)
+            }) {
+                if let Some(rep) = snap.resonance.as_ref() {
+                    statuses.push((idx, lbl, rep.checklist, rep.opportunity.is_some()));
+                }
+            }
+        }
+
+        let (accent, text) = if let Some((_, opp_asset, opp)) = best_opp {
+            let coin_tag = if opp_asset != &self.chart_asset {
+                format!("{opp_asset} ")
+            } else {
+                String::new()
+            };
+            match opp.tier {
+                resonance::OpportunityTier::Confirmed => {
+                    let c = if opp.bullish { GAIN } else { LOSS };
+                    (c, format!("★ {coin_tag}好机会 {}", opp.period))
+                }
+                resonance::OpportunityTier::Prepare => {
+                    (ACCENT_AMBER, format!("⚡ {coin_tag}试仓 {}", opp.period))
+                }
+            }
+        } else if let Some((_, lbl, cl, _)) = statuses
+            .iter()
+            .max_by_key(|(idx, _, cl, _)| (cl.passed_count(), *idx == self.resonance_period_idx, *idx))
+        {
+            (
+                if cl.passed_count() >= 5 { ACCENT_AMBER } else { ACCENT_LAVENDER },
+                format!("雷达 {lbl} {}/6", cl.passed_count()),
+            )
+        } else {
+            (MUTED, "进场雷达".to_owned())
+        };
+
+        let fill = if best_opp.is_some() {
+            with_alpha(accent, 30)
+        } else {
+            BUTTON_FILL
+        };
+        let border = if best_opp.is_some() {
+            with_alpha(accent, 195)
+        } else {
+            BORDER_SUBTLE
+        };
+        let resp = ui.interact(
+            rect,
+            ui.id().with("toolbar entry radar"),
+            egui::Sense::click(),
+        );
+        let bg = if resp.hovered() && best_opp.is_none() {
+            ELEVATED
+        } else {
+            fill
+        };
+        let stroke_c = if resp.hovered() && best_opp.is_none() {
+            with_alpha(ACCENT_VIOLET, 165)
+        } else {
+            border
+        };
+        canvas.painter.rect(
+            rect,
+            9.0,
+            bg,
+            Stroke::new(1.0_f32, stroke_c),
+            egui::StrokeKind::Inside,
+        );
+        canvas.dot_at(
+            egui::pos2(rect.left() + 11.0, rect.center().y),
+            if best_opp.is_some() { 3.0 } else { 2.4 },
+            accent,
+        );
+        let text_color = if best_opp.is_some() {
+            accent
+        } else if resp.hovered() {
+            INK
+        } else {
+            BUTTON_TEXT
+        };
+        canvas.painter.text(
+            egui::pos2(rect.left() + 20.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            &text,
+            egui::FontId::proportional(11.5),
+            text_color,
+        );
+
+        if resp.clicked() {
+            self.home_analysis_mode = HomeAnalysisMode::Resonance;
+            if let Some((idx, opp_asset, _)) = best_opp {
+                if opp_asset != &self.chart_asset {
+                    self.select_chart_asset(opp_asset);
+                }
+                self.resonance_period_idx = *idx;
+                self.dismissed_opportunity_key = None;
+            }
+        }
+        resp.on_hover_ui(|ui| {
+            ui.label(
+                RichText::new(format!("{} 两级进场雷达（⚡5/6准备试仓 · ★6/6最佳进场）", self.chart_asset))
+                    .strong()
+                    .color(accent),
+            );
+            if let Some((_, opp_asset, opp)) = best_opp {
+                ui.label(
+                    RichText::new(format!("[{opp_asset}] {}", opp.headline))
+                        .small()
+                        .strong()
+                        .color(accent),
+                );
+                ui.label(RichText::new(&opp.action_summary).small().color(INK));
+            }
+            if statuses.is_empty() {
+                ui.label(RichText::new("正在同步 1H / 4H / 日K / 周K / 月K 实时数据…").small().color(MUTED));
+            } else {
+                for (_, lbl, cl, all_ok) in &statuses {
+                    let mark = |ok: bool| if ok { "✓" } else { "✗" };
+                    let line = format!(
+                        "{lbl} ({}/6)：{}共振 {}大周期 {}右侧 {}闸门 {}费率 {}盈亏比",
+                        cl.passed_count(),
+                        mark(cl.pillars_aligned),
+                        mark(cl.macro_aligned),
+                        mark(cl.right_side_confirmed),
+                        mark(cl.risk_gate_clear),
+                        mark(cl.funding_healthy),
+                        mark(cl.rr_qualified),
+                    );
+                    ui.label(
+                        RichText::new(line)
+                            .small()
+                            .color(if *all_ok { accent } else { DIM }),
+                    );
+                }
+            }
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let mut watched: Vec<&market::ScanSnapshot> = self
+                .scan_results
+                .values()
+                .filter(|s| s.asset != self.chart_asset && now_ms.saturating_sub(s.updated_stamp) <= 240_000)
+                .collect();
+            if !watched.is_empty() {
+                watched.sort_by(|a, b| {
+                    b.opportunity
+                        .is_some()
+                        .cmp(&a.opportunity.is_some())
+                        .then_with(|| b.checklist.passed_count().cmp(&a.checklist.passed_count()))
+                        .then_with(|| a.asset.cmp(&b.asset))
+                });
+                ui.separator();
+                ui.label(RichText::new("全持仓/自选 4H 自动巡检雷达：").small().color(ACCENT_LAVENDER));
+                for s in watched.into_iter().take(6) {
+                    let badge = match s.opportunity.as_ref().map(|o| o.tier) {
+                        Some(resonance::OpportunityTier::Confirmed) => "★ 6/6 好机会",
+                        Some(resonance::OpportunityTier::Prepare) => "⚡ 5/6 准备试仓",
+                        None => "监控中",
+                    };
+                    let col = if s.opportunity.is_some() { ACCENT_AMBER } else { MUTED };
+                    ui.label(
+                        RichText::new(format!(
+                            "{} ({}) · {}/6 · {badge}",
+                            s.asset,
+                            chart::price(s.price),
+                            s.checklist.passed_count()
+                        ))
+                        .small()
+                        .color(col),
+                    );
+                }
+            }
+            ui.label(
+                RichText::new("点击快速切换至机会币种共振详情；左侧铃铛开关系统弹窗提醒")
+                    .small()
+                    .color(MUTED),
+            );
+        });
+    }
+
+    fn entry_opportunity_banner(
+        &mut self,
+        ui: &mut egui::Ui,
+        canvas: &Board,
+        slot_idx: usize,
+        asset: &str,
+        opp: &resonance::EntryOpportunity,
+        opp_key: &str,
+    ) {
+        let is_confirmed = opp.tier == resonance::OpportunityTier::Confirmed;
+        let accent = if is_confirmed {
+            if opp.bullish { GAIN } else { LOSS }
+        } else {
+            ACCENT_AMBER
+        };
+        let banner = canvas.rect(132.0, 50.0, 708.0, 50.0);
+        canvas.panel_styled(132.0, 50.0, 708.0, 50.0, with_alpha(accent, 195), Some(accent));
+        // Subtle tinted glow wash + crisp left accent bar
+        canvas.painter.rect_filled(
+            banner.shrink(1.0),
+            15.0,
+            with_alpha(accent, if is_confirmed { 18 } else { 14 }),
+        );
+        canvas.painter.rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(banner.left() + 5.0, banner.top() + 9.0),
+                Vec2::new(3.2, 32.0),
+            ),
+            2.0,
+            accent,
+        );
+
+        // Row 1: glowing badge + asset + headline + right-side quick actions
+        let mut x = banner.left() + 16.0;
+        let y1 = banner.top() + 7.5;
+        canvas.dot_at(egui::pos2(x + 4.0, y1 + 7.5), 4.5, with_alpha(accent, 55));
+        canvas.dot_at(egui::pos2(x + 4.0, y1 + 7.5), 2.5, accent);
+        x += 14.0;
+        let pill_label = if is_confirmed {
+            format!("★ {asset} 好机会")
+        } else {
+            format!("⚡ {asset} 准备试仓")
+        };
+        let pill_w = canvas.pill_at(
+            egui::pos2(x, y1 - 1.0),
+            &pill_label,
+            accent,
+            with_alpha(accent, 34),
+            with_alpha(accent, 175),
+        );
+        x += pill_w + 8.0;
+
+        let actions_w = 152.0;
+        let title_max_w = (banner.right() - x - actions_w - 10.0).max(160.0);
+        canvas.detail_at(egui::pos2(x, y1 + 0.5), &opp.headline, INK, title_max_w);
+
+        let btn_y = banner.top() + 6.5;
+        if ui
+            .put(
+                egui::Rect::from_min_size(
+                    egui::pos2(banner.right() - 152.0, btn_y),
+                    Vec2::new(62.0, 20.0),
+                ),
+                primary_action("看共振"),
+            )
+            .clicked()
+        {
+            if asset != self.chart_asset {
+                self.select_chart_asset(asset);
+            }
+            self.home_analysis_mode = HomeAnalysisMode::Resonance;
+            self.resonance_period_idx = slot_idx;
+        }
+        if ui
+            .put(
+                egui::Rect::from_min_size(
+                    egui::pos2(banner.right() - 86.0, btn_y),
+                    Vec2::new(54.0, 20.0),
+                ),
+                action("看K线"),
+            )
+            .clicked()
+        {
+            if asset != self.chart_asset {
+                self.select_chart_asset(asset);
+            }
+            self.structure_layers.trade_plan = true;
+            self.dashboard_tab = DashboardTab::Chart;
+            let target_period = match slot_idx {
+                0 => Period::Hour,
+                1 => Period::FourHours,
+                2 => Period::Day,
+                3 => Period::Week,
+                _ => Period::Month,
+            };
+            self.set_chart_period(target_period);
+        }
+        if ui
+            .put(
+                egui::Rect::from_min_size(
+                    egui::pos2(banner.right() - 28.0, btn_y),
+                    Vec2::new(20.0, 20.0),
+                ),
+                action("×"),
+            )
+            .on_hover_text("暂时收起本条提示（点击顶部「进场雷达」可随时重新展开）")
+            .clicked()
+        {
+            self.dismissed_opportunity_key = Some(opp_key.to_owned());
+        }
+
+        // Row 2: tier-specific execution summary + exact sizing/target/stop line
+        let probe_amt = self
+            .portfolio_usd()
+            .map(|usd| format!("(≈${:.0})", usd * 0.05))
+            .unwrap_or_default();
+        let line2 = if is_confirmed {
+            format!(
+                "✓ 6项全通（{}）｜ 正式进场 / 5%{probe_amt}→10% 加仓 · 目标 {} → {} · 止损 {} · 盈亏比 {:.1}:1 · 总仓 ≤30%",
+                opp.trigger_reason,
+                chart::price(opp.target_1),
+                chart::price(opp.target_2),
+                chart::price(opp.invalidation),
+                opp.rr_ratio,
+            )
+        } else {
+            let trig_s = opp
+                .trigger_price
+                .map_or_else(String::new, |lv| format!(" · 触发 {}", chart::price(lv)));
+            format!(
+                "⚡ 硬底线全通（{}）｜ 提前盯盘 / 首仓 5%{probe_amt} 试探{trig_s} · 目标 {} → {} · 止损 {} · 总仓 ≤30%",
+                opp.trigger_reason,
+                chart::price(opp.target_1),
+                chart::price(opp.target_2),
+                chart::price(opp.invalidation),
+            )
+        };
+        let max_line2_w = (banner.width() - 28.0).max(200.0);
+        canvas.detail_at(
+            egui::pos2(banner.left() + 16.0, banner.top() + 29.5),
+            &line2,
+            DIM,
+            max_line2_w,
+        );
     }
 
     fn dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -3753,6 +4916,17 @@ impl Diary {
                 canvas.painter.rect_filled(bar, 2.0, ACCENT_LAVENDER);
             }
         }
+        let best_opp = self.best_entry_opportunity();
+        let opp_key = best_opp
+            .as_ref()
+            .map(|(_, asset, opp)| format!("{asset}:{}:{}:{:?}", opp.period, opp.bullish, opp.tier));
+        if opp_key != self.dismissed_opportunity_key && opp_key.is_none() {
+            self.dismissed_opportunity_key = None;
+        }
+        let show_opp_banner = match (&best_opp, &opp_key) {
+            (Some(_), Some(key)) => self.dismissed_opportunity_key.as_deref() != Some(key.as_str()),
+            _ => false,
+        };
         canvas.line(
             &[
                 (20.0, sidebar_height - ROW_HEIGHT - 12.0),
@@ -3771,18 +4945,20 @@ impl Diary {
         {
             self.open_editor();
         }
-        self.account_toolbar(ui, &canvas, ctx);
+        self.account_toolbar(ui, &canvas, ctx, best_opp.as_ref());
         let area = canvas.rect(
             DASHBOARD_GUTTER,
             DASHBOARD_BODY_TOP,
             base_content,
             (window.bottom() - origin.y - DASHBOARD_BODY_TOP - 6.0).max(0.0),
         );
-        let extra_h = if self.home_analysis_mode == HomeAnalysisMode::Resonance {
-            108.0
-        } else {
-            0.0
-        };
+        let banner_h = if show_opp_banner { 60.0 } else { 0.0 };
+        let extra_h = banner_h
+            + if self.home_analysis_mode == HomeAnalysisMode::Resonance {
+                108.0
+            } else {
+                0.0
+            };
         let sections_y = 207.0 + extra_h;
         let chart_start = sections_y + 312.0 - DASHBOARD_BODY_TOP;
         let chart_height = (area.height() - chart_start - 10.0).max(291.0);
@@ -3811,7 +4987,17 @@ impl Diary {
                         origin: content.min - Vec2::new(DASHBOARD_GUTTER, DASHBOARD_BODY_TOP),
                         content_scale_x,
                     };
-                    self.wyckoff_panel(ui, &canvas);
+                    if show_opp_banner {
+                        if let (Some((slot_idx, asset, opp)), Some(key)) = (&best_opp, &opp_key) {
+                            self.entry_opportunity_banner(ui, &canvas, *slot_idx, asset, opp, key);
+                        }
+                    }
+                    let wyckoff_canvas = Board {
+                        painter: canvas.painter.clone(),
+                        origin: canvas.pos(0.0, banner_h),
+                        content_scale_x,
+                    };
+                    self.wyckoff_panel(ui, &wyckoff_canvas);
                     self.dashboard_sections(
                         ui,
                         &Board {
@@ -4701,6 +5887,461 @@ impl Diary {
         }
     }
 
+    fn open_calibration_modal(&mut self, slot: Option<usize>) {
+        if self.editor.is_some()
+            || self.purchase.is_some()
+            || self.password.is_some()
+            || self.analysis.open
+            || self.config_error.is_some()
+        {
+            return;
+        }
+        if let Some(idx) = slot {
+            self.calibration_period_idx = idx.min(4);
+        }
+        self.calibration_open = true;
+        self.calibration_status = None;
+        self.run_calibration_for_slot(self.calibration_period_idx);
+    }
+
+    fn run_calibration_for_slot(&mut self, idx: usize) {
+        let idx = idx.min(4);
+        let lbl = ["1H", "4H", "日K", "周K", "月K"][idx];
+        let market = self.wyckoff_market();
+        let bars: Vec<market::Candle> = self.wyckoff[idx]
+            .as_ref()
+            .filter(|s| s.asset == self.chart_asset && s.requested == market)
+            .map(|s| s.bars.clone())
+            .or_else(|| {
+                let matches_chart = calibration::period_slot_label(self.chart_period) == lbl;
+                (matches_chart && !self.chart.candles().is_empty())
+                    .then(|| self.chart.candles().to_vec())
+            })
+            .unwrap_or_default();
+        if bars.is_empty() || self.chart_asset.is_empty() || self.chart_asset == "USDT" {
+            self.calibration_proposal = None;
+            return;
+        }
+        let use_log = idx >= 2 || self.chart_log_scale;
+        let prop = calibration::run_walk_forward_calibration(
+            &self.chart_asset,
+            lbl,
+            &bars,
+            use_log,
+            &self.ledger,
+        );
+        self.calibration_proposal = Some(prop);
+    }
+
+    fn calibration_dialog(&mut self, ctx: &egui::Context) {
+        if !self.calibration_open {
+            return;
+        }
+        let labels = ["1H", "4H", "日K", "周K", "月K"];
+        let mut selected_idx = self.calibration_period_idx.min(4);
+        let active_lbl = labels[selected_idx];
+        let asset = self.chart_asset.clone();
+        let active_profile = self.ledger.active_profile(&asset, active_lbl);
+        let (total_rec, open_rec, settled_rec, live_wr, live_exp) =
+            self.ledger.overall_live_summary();
+
+        let mut want_apply = false;
+        let mut want_reset = false;
+        let mut want_track_now = false;
+        let mut want_export = false;
+        let mut want_clear_settled = false;
+        let mut auto_cal = self.ledger.auto_calibrate;
+
+        let popup_act = Self::popup(
+            &self.glass,
+            ctx,
+            "strategy calibration modal",
+            "策略自检与盲测校准（本地验证闭环）",
+            "关闭",
+            "运行盲测校准",
+            |ui| {
+                // Row 1: Asset + Period Tabs + Auto-Calibrate Toggle
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("当前币种：{asset}"))
+                            .strong()
+                            .color(ACCENT_CYAN),
+                    );
+                    ui.separator();
+                    for (i, lbl) in labels.into_iter().enumerate() {
+                        if ui.selectable_label(selected_idx == i, lbl).clicked() {
+                            selected_idx = i;
+                        }
+                    }
+                    ui.separator();
+                    ui.checkbox(&mut auto_cal, "达标后自动温和校准")
+                        .on_hover_text(
+                            "开启后，每当某币种×周期新结算满5笔且总样本≥10笔时，自动跑样本外盲测；仅在严格跑赢默认基准且在护栏范围内时才平滑更新",
+                        );
+                });
+
+                ui.add_space(4.0);
+                // Row 2: Active calibration status + quick buttons
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(prof) = active_profile {
+                        ui.label(
+                            RichText::new(format!(
+                                "当前生效 [{}]：止损缓冲 {:.2}x · T1 {:.2}x · 权重 [{:.2}/{:.2}/{:.2}] · 最小RR {:.2}",
+                                prof.confidence_tier.label(),
+                                prof.sl_buffer_mult,
+                                prof.t1_mult,
+                                prof.pillar_weights[0],
+                                prof.pillar_weights[1],
+                                prof.pillar_weights[2],
+                                prof.min_rr,
+                            ))
+                            .small()
+                            .color(GAIN),
+                        );
+                        if ui.add(action("恢复默认基准")).clicked() {
+                            want_reset = true;
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("当前生效：默认基准参数（未修改 · 严格防过拟合保护）")
+                                .small()
+                                .color(DIM),
+                        );
+                    }
+                    if ui
+                        .add(action("追踪当前计划"))
+                        .on_hover_text("立即把当前币种/周期的现货挂单计划录入本地验证账本，后续自动跟踪结算 MAE/MFE 与 T1/T2")
+                        .clicked()
+                    {
+                        want_track_now = true;
+                    }
+                    if ui
+                        .add(action("导出复盘摘要"))
+                        .on_hover_text("导出脱敏 Markdown 复盘摘要（不含资金与私钥），自动保存本地并复制到剪贴板，可直接发给 AI 迭代算法")
+                        .clicked()
+                    {
+                        want_export = true;
+                    }
+                });
+
+                if let Some(ref msg) = self.calibration_status {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(msg).small().color(ACCENT_AMBER));
+                }
+
+                ui.separator();
+                // Section 1: Walk-Forward Out-of-Sample Blind Test Results
+                ui.label(
+                    RichText::new(format!(
+                        "一、Walk-Forward 样本外盲测对比（前 65% 诊断训练 → 后 35% 最新行情盲测 · {asset} {active_lbl}）"
+                    ))
+                    .strong(),
+                );
+                if let Some(ref prop) = self.calibration_proposal {
+                    let sum_color = if prop.approved_by_oos
+                        && prop.candidate.confidence_tier != calibration::ConfidenceTier::LowCaution
+                    {
+                        GAIN
+                    } else if prop.candidate.confidence_tier == calibration::ConfidenceTier::LowCaution {
+                        ACCENT_AMBER
+                    } else {
+                        DIM
+                    };
+                    ui.label(RichText::new(&prop.summary).color(sum_color));
+                    ui.label(
+                        RichText::new(format!(
+                            "样本分布：历史训练 {} 笔 · 最新盲测 {} 笔 · 本地实盘已结算 {} 笔",
+                            prop.sample_in, prop.sample_oos, prop.live_settled
+                        ))
+                        .small()
+                        .color(MUTED),
+                    );
+                    ui.add_space(4.0);
+                    egui::Grid::new("oos compare grid")
+                        .striped(true)
+                        .spacing([14.0, 4.0])
+                        .show(ui, |ui| {
+                            for hdr in ["方案", "盲测样本", "盲测胜率", "单笔期望", "平均MAE/MFE", "扫损反拉率"] {
+                                ui.label(RichText::new(hdr).small().color(DIM));
+                            }
+                            ui.end_row();
+                            let b = prop.baseline_oos;
+                            ui.label(RichText::new("默认基准").small().color(INK));
+                            ui.label(RichText::new(format!("{}笔({}胜/{}负)", b.total, b.wins, b.losses)).small());
+                            ui.label(RichText::new(format!("{:.1}%", b.win_rate_pct)).small());
+                            ui.label(RichText::new(format!("{:+.2}R", b.expectancy_r)).small());
+                            ui.label(RichText::new(format!("{:.2}R / {:.2}R", b.avg_mae_r, b.avg_mfe_r)).small());
+                            ui.label(RichText::new(format!("{:.0}%", b.near_miss_pct)).small());
+                            ui.end_row();
+
+                            let c = prop.candidate_oos;
+                            ui.label(
+                                RichText::new(format!("校准候选 ({})", prop.candidate.confidence_tier.label()))
+                                    .small()
+                                    .color(if prop.approved_by_oos { GAIN } else { DIM }),
+                            );
+                            ui.label(RichText::new(format!("{}笔({}胜/{}负)", c.total, c.wins, c.losses)).small());
+                            ui.label(
+                                RichText::new(format!("{:.1}%", c.win_rate_pct))
+                                    .small()
+                                    .color(if c.win_rate_pct > b.win_rate_pct { GAIN } else { INK }),
+                            );
+                            ui.label(
+                                RichText::new(format!("{:+.2}R", c.expectancy_r))
+                                    .small()
+                                    .color(if c.expectancy_r > b.expectancy_r { GAIN } else { INK }),
+                            );
+                            ui.label(RichText::new(format!("{:.2}R / {:.2}R", c.avg_mae_r, c.avg_mfe_r)).small());
+                            ui.label(RichText::new(format!("{:.0}%", c.near_miss_pct)).small());
+                            ui.end_row();
+                        });
+
+                    ui.add_space(4.0);
+                    for ch in &prop.changes {
+                        ui.label(RichText::new(format!("• {ch}")).small().color(DIM));
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        let apply_resp = ui.add_enabled(
+                            prop.approved_by_oos,
+                            primary_action("应用本次校准"),
+                        );
+                        if apply_resp.clicked() {
+                            want_apply = true;
+                        }
+                        if !prop.approved_by_oos {
+                            ui.label(
+                                RichText::new("（盲测未显著跑赢或样本不足 6 笔，已自动锁定禁止盲目改参）")
+                                    .small()
+                                    .color(MUTED),
+                            );
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("二、三大共振支柱条件胜率与贝叶斯权重").strong());
+                    ui.horizontal_wrapped(|ui| {
+                        for f in &prop.factor_report {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}：{}/{}胜 胜率{:.0}% (权重 {:.2}x)   ",
+                                    f.label, f.wins, f.count, f.win_rate_pct, f.weight
+                                ))
+                                .small()
+                                .color(if f.win_rate_pct >= 55.0 { GAIN } else { DIM }),
+                            );
+                        }
+                    });
+                } else {
+                    ui.label(
+                        RichText::new("等待当前币种与周期的 K 线数据就绪后即可运行 Walk-Forward 盲测校准。")
+                            .small()
+                            .color(MUTED),
+                    );
+                }
+
+                ui.separator();
+                // Section 3: Local Live Signal Verification Ledger
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "三、本地实盘信号验证账本（总 {total_rec} · 跟踪中 {open_rec} · 已结算 {settled_rec} · 实盘胜率 {live_wr:.1}% · 期望 {live_exp:+.2}R）"
+                        ))
+                        .strong(),
+                    );
+                    if settled_rec > 0 && ui.add(action("清空已结算")).clicked() {
+                        want_clear_settled = true;
+                    }
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "本地保存路径：{}",
+                        calibration::StrategyLedger::file_path().display()
+                    ))
+                    .small()
+                    .color(MUTED),
+                );
+                if self.ledger.records.is_empty() {
+                    ui.label(
+                        RichText::new("暂无已记录的实盘信号。雷达触发 5/6 或 6/6 机会时会自动入账，也可点上方「追踪当前计划」立即记入。")
+                            .small()
+                            .color(MUTED),
+                    );
+                } else {
+                    ui.add_space(4.0);
+                    egui::Grid::new("signal ledger table")
+                        .striped(true)
+                        .spacing([10.0, 3.0])
+                        .show(ui, |ui| {
+                            for hdr in ["币种/周期", "模式", "进场参考", "T1 / 防守", "状态", "盈亏R", "MAE/MFE"] {
+                                ui.label(RichText::new(hdr).small().color(DIM));
+                            }
+                            ui.end_row();
+                            for rec in self.ledger.records.iter().take(15) {
+                                ui.label(
+                                    RichText::new(format!("{} {}", rec.asset, rec.period))
+                                        .small()
+                                        .color(INK),
+                                );
+                                ui.label(RichText::new(&rec.tier).small().color(DIM));
+                                ui.label(RichText::new(chart::price(rec.entry_price)).small());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} / {}",
+                                        chart::price(rec.target_1),
+                                        chart::price(rec.stop_loss)
+                                    ))
+                                    .small()
+                                    .color(DIM),
+                                );
+                                let sc = match rec.outcome {
+                                    calibration::Outcome::WinT1 | calibration::Outcome::WinT2 => GAIN,
+                                    calibration::Outcome::LossSl => LOSS,
+                                    calibration::Outcome::Open => ACCENT_CYAN,
+                                    calibration::Outcome::Expired => ACCENT_AMBER,
+                                };
+                                ui.label(RichText::new(rec.outcome.label()).small().color(sc));
+                                ui.label(
+                                    RichText::new(if rec.outcome.is_settled() {
+                                        format!("{:+.2}R", rec.realized_r)
+                                    } else {
+                                        "—".into()
+                                    })
+                                    .small()
+                                    .color(sc),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{:.2} / {:.2}", rec.mae_r, rec.mfe_r))
+                                        .small()
+                                        .color(MUTED),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                }
+                !asset.is_empty() && asset != "USDT"
+            },
+        );
+
+        if auto_cal != self.ledger.auto_calibrate {
+            self.ledger.auto_calibrate = auto_cal;
+            let _ = self.ledger.save();
+            self.calibration_status = Some(if auto_cal {
+                "✓ 已开启自动温和校准（仅在盲测跑赢基准且样本≥10笔时自动生效）".into()
+            } else {
+                "已关闭自动温和校准（改为手动一键校准模式）".into()
+            });
+        }
+        if selected_idx != self.calibration_period_idx {
+            self.calibration_period_idx = selected_idx;
+            self.run_calibration_for_slot(selected_idx);
+        }
+        if want_apply {
+            if let Some(prop) = self.calibration_proposal.clone() {
+                if prop.approved_by_oos {
+                    self.ledger
+                        .apply_profile(&prop.asset, &prop.period, prop.candidate);
+                    self.recompute_resonance();
+                    self.calibration_status = Some(format!(
+                        "✓ 已应用 {} {} 盲测校准参数（实时生效于雷达、挂单计划与K线投影线）",
+                        prop.asset, prop.period
+                    ));
+                }
+            }
+        }
+        if want_reset {
+            self.ledger.reset_profile(&asset, active_lbl);
+            self.recompute_resonance();
+            self.run_calibration_for_slot(self.calibration_period_idx);
+            self.calibration_status = Some(format!("已将 {asset} {active_lbl} 恢复为默认基准参数"));
+        }
+        if want_track_now {
+            let slot_idx = self.calibration_period_idx.min(4);
+            let live_px = self
+                .quotes
+                .get(&asset)
+                .map(|q| q.price)
+                .or_else(|| {
+                    self.wyckoff[slot_idx]
+                        .as_ref()
+                        .and_then(|s| s.bars.last())
+                        .map(|b| b.close)
+                })
+                .unwrap_or(0.0);
+            let (tp_opt, pillars) = if let Some(snap) = self.wyckoff[slot_idx]
+                .as_ref()
+                .filter(|s| s.asset == asset)
+            {
+                let pillars = snap.resonance.as_ref().map_or([false; 3], |r| {
+                    [
+                        r.dimensions[0].bias == wyckoff::Bias::Up,
+                        r.dimensions[1].bias == wyckoff::Bias::Up,
+                        r.dimensions[2].bias == wyckoff::Bias::Up,
+                    ]
+                });
+                let tp = snap
+                    .resonance
+                    .as_ref()
+                    .and_then(|r| r.plan.trade_plan.clone())
+                    .or_else(|| {
+                        let ctx = resonance::AnalysisContext {
+                            use_log: slot_idx >= 2 || self.chart_log_scale,
+                            calibration: self.ledger.active_profile(&asset, active_lbl),
+                            ..Default::default()
+                        };
+                        resonance::chart_trade_plan(&snap.bars, snap.period, &ctx)
+                    });
+                (tp, pillars)
+            } else {
+                (self.active_chart_trade_plan(), [false; 3])
+            };
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            if let Some(tp) = tp_opt {
+                if self
+                    .ledger
+                    .record_manual_trade_plan(&asset, live_px, &tp, pillars, now_ms)
+                {
+                    self.calibration_status = Some(format!(
+                        "✓ 已将 {asset} {} 现货挂单计划记入本地验证账本，后续自动结算",
+                        tp.period
+                    ));
+                } else {
+                    self.calibration_status =
+                        Some("当前周期计划刚已入账（1分钟内防重复记录）".into());
+                }
+            } else {
+                self.calibration_status = Some("当前周期尚未生成有效挂单计划，请稍候行情同步".into());
+            }
+        }
+        if want_export {
+            let (md, save_res) = self
+                .ledger
+                .export_review_markdown(self.calibration_proposal.as_ref());
+            ctx.copy_text(md);
+            self.calibration_status = Some(match save_res {
+                Ok(path) => format!(
+                    "✓ 复盘摘要已复制到剪贴板，并已保存至：{}",
+                    path.display()
+                ),
+                Err(err) => format!("✓ 复盘摘要已复制到剪贴板（本地文件保存失败：{err}）"),
+            });
+        }
+        if want_clear_settled {
+            self.ledger.clear_settled();
+            self.calibration_status = Some("已清空账本中已结算的历史记录".into());
+        }
+
+        if popup_act == PopupAction::Dismiss {
+            self.calibration_open = false;
+        } else if popup_act == PopupAction::Primary {
+            self.run_calibration_for_slot(self.calibration_period_idx);
+            self.calibration_status = Some(format!(
+                "已完成 {asset} {} Walk-Forward 样本外盲测",
+                labels[self.calibration_period_idx.min(4)]
+            ));
+        }
+    }
+
     fn rebuy_settings(&self, ui: &mut egui::Ui, draft: &mut Draft) {
         ui.horizontal(|ui| {
             ui.label("测算币种");
@@ -4847,6 +6488,7 @@ impl Diary {
             || self.purchase.is_some()
             || self.password.is_some()
             || self.analysis.open
+            || self.calibration_open
             || self.config_error.is_some()
         {
             return;
@@ -5286,6 +6928,7 @@ impl eframe::App for Diary {
         }
         if self.chart_fullscreen
             && !self.analysis.open
+            && !self.calibration_open
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.toggle_chart_fullscreen(ctx);
@@ -5309,6 +6952,7 @@ impl eframe::App for Diary {
             });
         if !self.compact {
             self.analysis_dialog(ctx);
+            self.calibration_dialog(ctx);
         }
         if self.chart_fullscreen {
             chart::draw_fullscreen_cursor(ctx);
