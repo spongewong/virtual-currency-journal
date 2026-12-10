@@ -1073,6 +1073,7 @@ struct Diary {
     wyckoff: [Option<WyckoffSnapshot>; 4],
     derivatives: HashMap<String, market::DerivativesSnapshot>,
     structure_layers: chart::StructureLayers,
+    ema_layers: chart::EmaLayers,
     chart_log_scale: bool,
     home_analysis_mode: HomeAnalysisMode,
     resonance_period_idx: usize,
@@ -1222,6 +1223,18 @@ impl Diary {
             .find(|period| config["_chart_period"].as_str() == Some(period.id()))
             .unwrap_or_default();
         let chart_log_scale = config["_chart_log_scale"].as_bool().unwrap_or(true);
+        let ema_layers = config["_chart_ema_layers"]
+            .as_array()
+            .filter(|arr| arr.len() == 4)
+            .and_then(|arr| {
+                Some(chart::EmaLayers::from_array([
+                    arr[0].as_bool()?,
+                    arr[1].as_bool()?,
+                    arr[2].as_bool()?,
+                    arr[3].as_bool()?,
+                ]))
+            })
+            .unwrap_or_default();
         let selection = Arc::new(Mutex::new(Selection {
             preferred: preferred.clone(),
             actual: String::new(),
@@ -1237,6 +1250,7 @@ impl Diary {
             wyckoff: [None, None, None, None],
             derivatives: HashMap::new(),
             structure_layers: chart::StructureLayers::default(),
+            ema_layers,
             chart_log_scale,
             home_analysis_mode: HomeAnalysisMode::Wyckoff,
             resonance_period_idx: 0,
@@ -1789,6 +1803,7 @@ impl Diary {
             next["_chart_asset"] = json!(self.chart_asset);
             next["_chart_period"] = json!(self.chart_period.id());
             next["_chart_log_scale"] = json!(self.chart_log_scale);
+            next["_chart_ema_layers"] = json!(self.ema_layers.to_array());
             match model::save(&next) {
                 Ok(()) => self.config = next,
                 Err(error) => self.notice = Some(format!("保存图表设置失败：{error}")),
@@ -1965,7 +1980,7 @@ impl Diary {
         let status_painter =
             canvas
                 .painter
-                .with_clip_rect(canvas.rect(17.0, 38.0, bounds.width() - 328.0, 20.0));
+                .with_clip_rect(canvas.rect(17.0, 38.0, (bounds.width() - 392.0).max(80.0), 20.0));
         status_painter.text(
             canvas.pos(17.0, 41.0),
             egui::Align2::LEFT_TOP,
@@ -1973,6 +1988,65 @@ impl Diary {
             egui::FontId::proportional(11.0),
             DIM,
         );
+        let active_emas = self.ema_layers.active_count();
+        let ema_label = match active_emas {
+            0 | chart::EmaLayers::TOTAL => "EMA ▾".to_owned(),
+            n => format!("EMA({n}) ▾"),
+        };
+        let ema_btn = if active_emas > 0 {
+            primary_action(&ema_label)
+        } else {
+            action(&ema_label)
+        };
+        let ema_resp = ui
+            .put(
+                canvas.rect(bounds.width() - 371.0, 38.0, 60.0, 21.0),
+                ema_btn,
+            )
+            .on_hover_text("独立显示或隐藏 EMA144 / EMA166 / EMA200 / EMA360 均线（隐藏后自动缩放 K 线）");
+        let ema_popup_id = ui.make_persistent_id("chart ema layers");
+        if ema_resp.clicked() {
+            ui.memory_mut(|mem| mem.toggle_popup(ema_popup_id));
+        }
+        let mut ema_changed = false;
+        egui::popup_below_widget(
+            ui,
+            ema_popup_id,
+            &ema_resp,
+            egui::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                ui.set_min_width(176.0);
+                ui.horizontal(|ui| {
+                    if ui.add(action("全部显示")).clicked() {
+                        self.ema_layers.set_all(true);
+                        ema_changed = true;
+                    }
+                    if ui.add(action("全部隐藏")).clicked() {
+                        self.ema_layers.set_all(false);
+                        ema_changed = true;
+                    }
+                });
+                ui.separator();
+                let mut ema_row = |flag: &mut bool, period_num: usize, color: Color32| {
+                    ui.horizontal(|ui| {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot_rect.center(), 3.6, color);
+                        if ui.checkbox(flag, format!("EMA{period_num}")).changed() {
+                            ema_changed = true;
+                        }
+                    });
+                };
+                ema_row(&mut self.ema_layers.ema144, chart::EMA_STYLES[0].0, chart::EMA_STYLES[0].1);
+                ema_row(&mut self.ema_layers.ema166, chart::EMA_STYLES[1].0, chart::EMA_STYLES[1].1);
+                ema_row(&mut self.ema_layers.ema200, chart::EMA_STYLES[2].0, chart::EMA_STYLES[2].1);
+                ema_row(&mut self.ema_layers.ema360, chart::EMA_STYLES[3].0, chart::EMA_STYLES[3].1);
+            },
+        );
+        if ema_changed {
+            self.save_chart_preferences();
+        }
         let log_btn = if self.chart_log_scale {
             primary_action("对数")
         } else {
@@ -2098,6 +2172,7 @@ impl Diary {
             self.chart_asset.is_empty(),
             period,
             self.structure_layers,
+            self.ema_layers,
             self.chart_log_scale,
         );
     }

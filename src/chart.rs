@@ -6,12 +6,14 @@ use crate::{
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Stroke};
 use std::collections::HashMap;
 
-const EMA_STYLES: [(usize, Color32, f32); 4] = [
+pub const EMA_STYLES: [(usize, Color32, f32); 4] = [
     (144, Color32::from_rgb(245, 196, 108), 1.0),
     (166, Color32::from_rgb(236, 140, 198), 1.0),
     (200, Color32::from_rgb(138, 118, 252), 1.1),
     (360, Color32::from_rgb(245, 244, 252), 2.0),
 ];
+const TV_FVG_BULL: Color32 = Color32::from_rgb(8, 153, 129);
+const TV_FVG_BEAR: Color32 = Color32::from_rgb(242, 54, 69);
 const SUPPORT: Color32 = Color32::from_rgb(90, 229, 176);
 const RESISTANCE: Color32 = Color32::from_rgb(244, 116, 158);
 const VOL_MA_COLOR: Color32 = Color32::from_rgb(192, 174, 255);
@@ -21,6 +23,66 @@ const CHANNEL_GOLD: Color32 = Color32::from_rgb(245, 196, 108);
 const MIN_BARS: usize = 12;
 const MAX_BARS: usize = 240;
 const DEFAULT_BARS: usize = 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmaLayers {
+    pub ema144: bool,
+    pub ema166: bool,
+    pub ema200: bool,
+    pub ema360: bool,
+}
+
+impl Default for EmaLayers {
+    fn default() -> Self {
+        Self {
+            ema144: true,
+            ema166: true,
+            ema200: true,
+            ema360: true,
+        }
+    }
+}
+
+impl EmaLayers {
+    pub const TOTAL: usize = 4;
+
+    pub fn enabled(self, slot: usize) -> bool {
+        match slot {
+            0 => self.ema144,
+            1 => self.ema166,
+            2 => self.ema200,
+            3 => self.ema360,
+            _ => false,
+        }
+    }
+
+    pub fn active_count(self) -> usize {
+        usize::from(self.ema144)
+            + usize::from(self.ema166)
+            + usize::from(self.ema200)
+            + usize::from(self.ema360)
+    }
+
+    pub fn set_all(&mut self, value: bool) {
+        self.ema144 = value;
+        self.ema166 = value;
+        self.ema200 = value;
+        self.ema360 = value;
+    }
+
+    pub fn to_array(self) -> [bool; 4] {
+        [self.ema144, self.ema166, self.ema200, self.ema360]
+    }
+
+    pub fn from_array(flags: [bool; 4]) -> Self {
+        Self {
+            ema144: flags[0],
+            ema166: flags[1],
+            ema200: flags[2],
+            ema360: flags[3],
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StructureLayers {
@@ -326,6 +388,7 @@ impl Chart {
         empty: bool,
         period: Period,
         layers: StructureLayers,
+        ema_layers: EmaLayers,
         log_scale: bool,
     ) {
         let time_format = period.time_format();
@@ -353,9 +416,12 @@ impl Chart {
             .map(|i| first + i)
             .or_else(|| visible.len().checked_sub(1).map(|last| first + last));
 
-        // Top indicator legend with live EMA numeric readouts.
+        // Top indicator legend with live EMA numeric readouts (only enabled EMAs).
         let mut cursor_x = 17.0;
         for (i, (ema_period, color, width)) in EMA_STYLES.into_iter().enumerate() {
+            if !ema_layers.enabled(i) {
+                continue;
+            }
             let val = inspect_global.and_then(|g| self.averages[i].get(g).copied().flatten());
             let active_color = if self.candles.is_empty() || val.is_some() {
                 color
@@ -481,7 +547,9 @@ impl Chart {
         for level in self
             .averages
             .iter()
-            .flat_map(|line| line[first..end].iter().flatten())
+            .enumerate()
+            .filter(|(i, _)| ema_layers.enabled(*i))
+            .flat_map(|(_, line)| line[first..end].iter().flatten())
             .copied()
             .chain([support, resistance].into_iter().flatten())
         {
@@ -618,10 +686,13 @@ impl Chart {
             painter.add(egui::Shape::mesh(mesh));
         }
 
-        // Unmitigated FVG Gaps drawn underneath candlesticks as clean hollow dashed void bands.
+        // TradingView-style FVG (Fair Value Gap) boxes drawn underneath candlesticks:
+        // solid translucent fill + thin 1px solid border + 50% CE dashed midline, anchored
+        // flush at the displacement candle (Candle 2) and extending to the live candle.
         let x_global = |g: usize| plot.left() + (g as f32 - first as f32 + 0.5) * width;
         if layers.fvg {
             let live_bar = self.candles.last();
+            let right_edge = (x_global(end.saturating_sub(1)) + width * 0.5).min(plot.right());
             for zone in &self.cached_overlay.fvgs {
                 if zone.start_idx >= end {
                     continue;
@@ -638,41 +709,53 @@ impl Chart {
                 if top <= bottom {
                     continue;
                 }
-                let x0 = x_global(zone.start_idx).max(plot.left());
-                let x1 = plot.right();
+                let x0 = (x_global(zone.start_idx) - width * 0.5).max(plot.left());
+                let x1 = right_edge.max(x0 + 2.0);
                 let y_top = y(top);
                 let y_bot = y(bottom);
-                let base_c = if zone.bullish { GAIN } else { LOSS };
+                let base_c = if zone.bullish { TV_FVG_BULL } else { TV_FVG_BEAR };
                 let rect = Rect::from_min_max(pos2(x0, y_top), pos2(x1, y_bot));
-                painter.rect_filled(
+                painter.rect(
                     rect,
-                    2.0,
-                    Color32::from_rgba_unmultiplied(base_c.r(), base_c.g(), base_c.b(), 11),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(base_c.r(), base_c.g(), base_c.b(), 38),
+                    Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(base_c.r(), base_c.g(), base_c.b(), 115),
+                    ),
+                    egui::StrokeKind::Inside,
                 );
-                let border = Stroke::new(
-                    1.0_f32,
-                    Color32::from_rgba_unmultiplied(base_c.r(), base_c.g(), base_c.b(), 145),
-                );
+                // 50% Consequent Encroachment (CE) dashed midline
+                let ce_price = if log_active {
+                    (top * bottom).sqrt()
+                } else {
+                    0.5 * (top + bottom)
+                };
+                let y_mid = y(ce_price);
                 painter.extend(egui::Shape::dashed_line(
-                    &[pos2(x0, y_top), pos2(x1, y_top)],
-                    border,
+                    &[pos2(x0, y_mid), pos2(x1, y_mid)],
+                    Stroke::new(
+                        0.9_f32,
+                        Color32::from_rgba_unmultiplied(base_c.r(), base_c.g(), base_c.b(), 165),
+                    ),
                     4.0,
                     3.0,
                 ));
-                painter.extend(egui::Shape::dashed_line(
-                    &[pos2(x0, y_bot), pos2(x1, y_bot)],
-                    border,
-                    4.0,
-                    3.0,
-                ));
-                painter.line_segment([pos2(x0, y_top), pos2(x0, y_bot)], border);
-                painter.text(
-                    pos2(x1 - 6.0, 0.5 * (y_top + y_bot)),
-                    Align2::RIGHT_CENTER,
-                    format!("FVG 缺口 {}–{}", price(bottom), price(top)),
-                    FontId::proportional(8.8),
-                    Color32::from_rgba_unmultiplied(base_c.r(), base_c.g(), base_c.b(), 210),
-                );
+                let box_h = (y_bot - y_top).abs();
+                if box_h >= 10.0 {
+                    let label = if box_h >= 18.0 {
+                        format!("FVG {}–{} · CE {}", price(bottom), price(top), price(ce_price))
+                    } else {
+                        format!("FVG {}–{}", price(bottom), price(top))
+                    };
+                    painter.text(
+                        pos2(x1 - 5.0, y_mid),
+                        Align2::RIGHT_CENTER,
+                        label,
+                        FontId::proportional(8.6),
+                        Color32::from_rgba_unmultiplied(base_c.r(), base_c.g(), base_c.b(), 230),
+                    );
+                }
             }
         }
 
@@ -731,8 +814,11 @@ impl Chart {
             draw_extreme(min_idx, visible[min_idx].low, false);
         }
 
-        // EMA curves.
-        for (line, (_, color, weight)) in self.averages.iter().zip(EMA_STYLES) {
+        // EMA curves (only enabled lines).
+        for (slot, (line, (_, color, weight))) in self.averages.iter().zip(EMA_STYLES).enumerate() {
+            if !ema_layers.enabled(slot) {
+                continue;
+            }
             let points: Vec<_> = line[first..end]
                 .iter()
                 .enumerate()

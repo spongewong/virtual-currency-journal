@@ -427,8 +427,9 @@ pub fn detect_fvgs(candles: &[Candle]) -> Vec<FvgZone> {
     let mut found = Vec::new();
     for i in (lookback_start + 1)..(n - 1) {
         let prev = &candles[i - 1];
+        let mid = &candles[i];
         let next = &candles[i + 1];
-        if next.low > prev.high + min_gap {
+        if mid.close > mid.open && next.low > prev.high + min_gap {
             let bottom = prev.high;
             let mut top = next.low;
             for c in &candles[i + 2..] {
@@ -440,12 +441,12 @@ pub fn detect_fvgs(candles: &[Candle]) -> Vec<FvgZone> {
             if top > bottom + min_gap {
                 found.push(FvgZone {
                     bullish: true,
-                    start_idx: i + 1,
+                    start_idx: i,
                     top,
                     bottom,
                 });
             }
-        } else if next.high + min_gap < prev.low {
+        } else if mid.close < mid.open && next.high + min_gap < prev.low {
             let mut bottom = next.high;
             let top = prev.low;
             for c in &candles[i + 2..] {
@@ -457,7 +458,7 @@ pub fn detect_fvgs(candles: &[Candle]) -> Vec<FvgZone> {
             if top > bottom + min_gap {
                 found.push(FvgZone {
                     bullish: false,
-                    start_idx: i + 1,
+                    start_idx: i,
                     top,
                     bottom,
                 });
