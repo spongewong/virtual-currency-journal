@@ -1070,7 +1070,8 @@ struct WyckoffSnapshot {
 
 struct Diary {
     purchase: Option<purchase::Dialog>,
-    wyckoff: [Option<WyckoffSnapshot>; 3],
+    wyckoff: [Option<WyckoffSnapshot>; 4],
+    show_structure: bool,
     home_analysis_mode: HomeAnalysisMode,
     resonance_period_idx: usize,
     dashboard_tab: DashboardTab,
@@ -1230,7 +1231,8 @@ impl Diary {
         let rx = market::start(selection.clone(), stop.clone(), ctx.clone());
         Self {
             purchase: None,
-            wyckoff: [None, None, None],
+            wyckoff: [None, None, None, None],
+            show_structure: true,
             home_analysis_mode: HomeAnalysisMode::Wyckoff,
             resonance_period_idx: 0,
             dashboard_tab: DashboardTab::Holdings,
@@ -1351,17 +1353,19 @@ impl Diary {
                     last.low = last.low.min(live_price);
                     reading = wyckoff::read_live(&bars, period.duration_ms(), now_ms);
                 }
-                self.wyckoff[index] = Some(WyckoffSnapshot {
-                    asset,
-                    requested,
-                    period,
-                    source,
-                    bars,
-                    reading,
-                    resonance: None,
-                    received: Instant::now(),
-                    updated_stamp: now_ms,
-                });
+                if index < self.wyckoff.len() {
+                    self.wyckoff[index] = Some(WyckoffSnapshot {
+                        asset,
+                        requested,
+                        period,
+                        source,
+                        bars,
+                        reading,
+                        resonance: None,
+                        received: Instant::now(),
+                        updated_stamp: now_ms,
+                    });
+                }
                 self.recompute_resonance();
             }
             Event::Chart {
@@ -1948,7 +1952,7 @@ impl Diary {
         let status_painter =
             canvas
                 .painter
-                .with_clip_rect(canvas.rect(17.0, 38.0, bounds.width() - 202.0, 20.0));
+                .with_clip_rect(canvas.rect(17.0, 38.0, bounds.width() - 274.0, 20.0));
         status_painter.text(
             canvas.pos(17.0, 41.0),
             egui::Align2::LEFT_TOP,
@@ -1956,6 +1960,21 @@ impl Diary {
             egui::FontId::proportional(11.0),
             DIM,
         );
+        let struct_btn = if self.show_structure {
+            primary_action("结构线")
+        } else {
+            action("结构线")
+        };
+        if ui
+            .put(
+                canvas.rect(bounds.width() - 252.0, 38.0, 69.0, 21.0),
+                struct_btn,
+            )
+            .on_hover_text("叠加显示威科夫箱体、扩散楔形与沃尔夫浪(1-4 EPA)")
+            .clicked()
+        {
+            self.show_structure = !self.show_structure;
+        }
         if ui
             .put(
                 canvas.rect(bounds.width() - 178.0, 38.0, 69.0, 21.0),
@@ -1971,6 +1990,7 @@ impl Diary {
             area.hover_pos(),
             self.chart_asset.is_empty(),
             period,
+            self.show_structure,
         );
     }
 
@@ -2502,9 +2522,19 @@ impl Diary {
     fn recompute_resonance(&mut self) {
         let market = self.wyckoff_market().to_owned();
         let matches = |s: &&WyckoffSnapshot| s.asset == self.chart_asset && s.requested == market;
-        let daily_bias = self.wyckoff[2].as_ref().filter(matches).map(|s| s.reading.bias);
-        let h4_bias = self.wyckoff[1].as_ref().filter(matches).map(|s| s.reading.bias);
-        let macro_for = [h4_bias.or(daily_bias), daily_bias, None];
+        let effective_bias = |slot: usize| -> Option<wyckoff::Bias> {
+            let snap = self.wyckoff[slot].as_ref().filter(matches)?;
+            if snap.reading.bias != wyckoff::Bias::Neutral {
+                Some(snap.reading.bias)
+            } else {
+                let trend = wyckoff::macro_trend_bias(&snap.bars);
+                (trend != wyckoff::Bias::Neutral).then_some(trend)
+            }
+        };
+        let weekly_bias = effective_bias(3);
+        let daily_bias = effective_bias(2).or(weekly_bias);
+        let h4_bias = effective_bias(1).or(daily_bias);
+        let macro_for = [h4_bias, daily_bias, weekly_bias];
         let labels = ["1H", "4H", "日K"];
         for i in 0..3 {
             if let Some(item) = self.wyckoff[i].as_mut() {
@@ -2632,13 +2662,16 @@ impl Diary {
             self.analysis.open = true;
         }
 
-        let snapshots = self.wyckoff.each_ref().map(|item| {
-            item.as_ref().filter(|item| {
+        let market = self.wyckoff_market();
+        let snap_at = |idx: usize, max_age: u64| {
+            self.wyckoff[idx].as_ref().filter(|item| {
                 item.asset == self.chart_asset
-                    && item.requested == self.wyckoff_market()
-                    && item.received.elapsed() <= Duration::from_secs(45)
+                    && item.requested == market
+                    && item.received.elapsed() <= Duration::from_secs(max_age)
             })
-        });
+        };
+        let snapshots = [snap_at(0, 45), snap_at(1, 45), snap_at(2, 45)];
+        let weekly_snap = snap_at(3, 120);
         let latest_stamp = snapshots.iter().flatten().map(|s| s.updated_stamp).max();
 
         if self.home_analysis_mode == HomeAnalysisMode::Resonance {
@@ -2668,11 +2701,25 @@ impl Diary {
             );
             hx += pill_rect.width() + 8.0;
         }
-        // Multi-timeframe (MTF) resonance verdict pill (Day = macro, 4H = swing, 1H = timing).
+        // Multi-timeframe (MTF) resonance verdict pill (Week/Day = macro, 4H = swing, 1H = timing).
+        let eff = |snap: Option<&WyckoffSnapshot>| {
+            snap.map(|s| {
+                if s.reading.bias != wyckoff::Bias::Neutral {
+                    s.reading.bias
+                } else {
+                    wyckoff::macro_trend_bias(&s.bars)
+                }
+            })
+        };
+        let macro_anchor = match (eff(snapshots[2]), eff(weekly_snap)) {
+            (Some(b), _) if b != wyckoff::Bias::Neutral => Some(b),
+            (_, Some(w)) if w != wyckoff::Bias::Neutral => Some(w),
+            (d, _) => d,
+        };
         let biases = [
             snapshots[0].map(|s| s.reading.bias),
             snapshots[1].map(|s| s.reading.bias),
-            snapshots[2].map(|s| s.reading.bias),
+            macro_anchor,
         ];
         let (mtf_text, mtf_color) = match biases {
             [Some(wyckoff::Bias::Up), Some(wyckoff::Bias::Up), Some(wyckoff::Bias::Up)] => {
@@ -2683,8 +2730,14 @@ impl Diary {
             }
             [_, Some(wyckoff::Bias::Up), Some(wyckoff::Bias::Up)] => ("大中周期偏多 · 顺势低吸", GAIN),
             [_, Some(wyckoff::Bias::Down), Some(wyckoff::Bias::Down)] => ("大中周期偏空 · 防守为主", LOSS),
-            [Some(wyckoff::Bias::Up), _, Some(wyckoff::Bias::Down)] => ("大空小多 · 反弹防诱多", ALERT),
-            [Some(wyckoff::Bias::Down), _, Some(wyckoff::Bias::Up)] => ("大多小空 · 回调看承接", LOSS),
+            [Some(wyckoff::Bias::Up), _, Some(wyckoff::Bias::Down)]
+            | [_, Some(wyckoff::Bias::Up), Some(wyckoff::Bias::Down)] => {
+                ("大空小多 · 反弹防诱多", ALERT)
+            }
+            [Some(wyckoff::Bias::Down), _, Some(wyckoff::Bias::Up)]
+            | [_, Some(wyckoff::Bias::Down), Some(wyckoff::Bias::Up)] => {
+                ("大多小空 · 回调看承接", LOSS)
+            }
             [Some(_), Some(_), Some(_)] => ("多周期分歧 · 观察结构", ACCENT_LAVENDER),
             _ => ("", MUTED),
         };

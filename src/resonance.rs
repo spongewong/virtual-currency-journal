@@ -1,4 +1,4 @@
-use crate::{chart, market::Candle, wyckoff};
+use crate::{chart, market::Candle, patterns, wyckoff};
 use wyckoff::Bias;
 
 #[derive(Clone, Copy, Debug)]
@@ -94,6 +94,10 @@ pub struct Report {
 enum Pattern {
     BearFlag,
     BullFlag,
+    RisingWedge,
+    FallingWedge,
+    BroadeningUp,
+    BroadeningDown,
     Rising,
     Falling,
     Box,
@@ -104,6 +108,10 @@ impl Pattern {
         match self {
             Self::BearFlag => "下跌中继",
             Self::BullFlag => "上涨中继",
+            Self::RisingWedge => "上升楔形",
+            Self::FallingWedge => "下降楔形",
+            Self::BroadeningUp => "上升扩散楔形",
+            Self::BroadeningDown => "下降扩散楔形",
             Self::Rising => "震荡上行",
             Self::Falling => "震荡下行",
             Self::Box => "横盘震荡",
@@ -152,15 +160,24 @@ impl Bar {
 struct PriceAction {
     dim: Dimension,
     pattern: Pattern,
+    chan_start: usize,
+    up_b: f64,
+    up_slope: f64,
+    lo_b: f64,
+    lo_slope: f64,
     upper: f64,
     lower: f64,
     sr_sup: f64,
     sr_res: f64,
+    pole_span: f64,
+    pole_avg_vol: f64,
+    chan_avg_vol: f64,
     failed_upper: bool,
     failed_lower: bool,
     closed_break: Bias,
     live_break: Bias,
     atr: f64,
+    wolfe: Option<patterns::WolfeSignal>,
 }
 
 #[inline]
@@ -201,7 +218,8 @@ pub fn analyze(
     let (closed, live) = (&buf[..n - 1], buf[n - 1]);
     let (atr, avg_vol, has_vol) = base_stats(closed, live.close);
 
-    let pa = eval_price_action(closed, live, atr, avg_vol);
+    let wolfe = patterns::detect_wolfe(&raw[raw.len().saturating_sub(120)..]);
+    let pa = eval_price_action(closed, live, atr, avg_vol, wolfe);
     let vsa = eval_wyckoff_vsa(closed, wy, &pa, avg_vol, has_vol);
     let (liq_dim, up_pool, lo_pool) = eval_liquidity(closed, live, &pa, avg_vol);
 
@@ -314,24 +332,30 @@ fn base_stats(closed: &[Bar], ref_price: f64) -> (f64, f64, bool) {
     (atr, if has_vol { vol_sum / vol_cnt as f64 } else { 0.0 }, has_vol)
 }
 
-fn fit_channel(slice: &[Bar]) -> (f64, f64, f64, f64) {
+/// Independent dual-slope outer envelope fit: distinguishes parallel channels,
+/// converging wedges (Rising/Falling Wedge), and diverging megaphones (Broadening Wedge).
+fn fit_dual_channel(slice: &[Bar]) -> (f64, f64, f64, f64, f64) {
     let mid = (slice.len() - 1) as f64 * 0.5;
-    let (mut cov, mut var, mut spread_sum) = (0.0, 0.0, 0.0);
+    let (mut cov_h, mut cov_l, mut var, mut spread_sum) = (0.0, 0.0, 0.0, 0.0);
     for (i, b) in slice.iter().enumerate() {
         let x = i as f64 - mid;
-        cov += x * (b.high + b.low);
+        cov_h += x * b.high;
+        cov_l += x * b.low;
         var += x * x;
         spread_sum += (b.high - b.low).max(1e-12);
     }
-    let slope = if var > 0.0 { 0.5 * cov / var } else { 0.0 };
-    let (mut up, mut lo) = (f64::NEG_INFINITY, f64::INFINITY);
+    let up_slope = if var > 0.0 { cov_h / var } else { 0.0 };
+    let lo_slope = if var > 0.0 { cov_l / var } else { 0.0 };
+    let (mut up_b, mut lo_b) = (f64::NEG_INFINITY, f64::INFINITY);
     for (i, b) in slice.iter().enumerate() {
-        let s = slope * i as f64;
-        up = up.max(b.high - s);
-        lo = lo.min(b.low - s);
+        let idx = i as f64;
+        up_b = up_b.max(b.high - up_slope * idx);
+        lo_b = lo_b.min(b.low - lo_slope * idx);
     }
-    let compactness = (up - lo).max(1e-12) / (spread_sum / slice.len() as f64);
-    (slope, up, lo, compactness)
+    let last_x = (slice.len().saturating_sub(1)) as f64;
+    let avg_width = 0.5 * ((up_b - lo_b) + ((up_b + up_slope * last_x) - (lo_b + lo_slope * last_x)));
+    let compactness = avg_width.max(1e-12) / (spread_sum / slice.len() as f64);
+    (up_slope, lo_slope, up_b, lo_b, compactness)
 }
 
 fn eval_price_action(
@@ -339,29 +363,31 @@ fn eval_price_action(
     live: Bar,
     atr: f64,
     avg_vol: f64,
+    wolfe: Option<patterns::WolfeSignal>,
 ) -> PriceAction {
     let n = closed.len();
-    let mut best = (16usize.min(n - 6), 0.0, 0.0, 0.0, f64::INFINITY);
-    for &len in &[12usize, 16, 20, 26, 32] {
+    let mut best = (16usize.min(n - 6), 0.0, 0.0, 0.0, 0.0, f64::INFINITY);
+    for &len in &[12usize, 16, 20, 26, 34, 44] {
         if len + 8 > n {
             continue;
         }
-        let (slope, up, lo, comp) = fit_channel(&closed[n - len..n - 1]);
-        let width = up - lo;
-        if width < 0.8 * atr || width > 8.5 * atr {
+        let (us, ls, ub, lb, comp) = fit_dual_channel(&closed[n - len..n - 1]);
+        let end_x = (len - 1) as f64;
+        let width_end = (ub + us * end_x) - (lb + ls * end_x);
+        if width_end < 0.8 * atr || width_end > 9.5 * atr {
             continue;
         }
         let score = comp / (len as f64).powf(0.22);
-        if score < best.4 {
-            best = (len, slope, up, lo, score);
+        if score < best.5 {
+            best = (len, us, ls, ub, lb, score);
         }
     }
-    let (chan_len, slope, up_b, lo_b) = if best.4.is_finite() {
-        (best.0, best.1, best.2, best.3)
+    let (chan_len, up_slope, lo_slope, up_b, lo_b) = if best.5.is_finite() {
+        (best.0, best.1, best.2, best.3, best.4)
     } else {
         let len = 16usize.min(n - 6);
-        let (s, u, l, _) = fit_channel(&closed[n - len..n - 1]);
-        (len, s, u, l)
+        let (us, ls, ub, lb, _) = fit_dual_channel(&closed[n - len..n - 1]);
+        (len, us, ls, ub, lb)
     };
 
     let chan_start = n - chan_len;
@@ -375,31 +401,81 @@ fn eval_price_action(
     let down_pole = p_delta < -2.0 * atr && (-p_delta / p_span) >= 0.40;
     let up_pole = p_delta > 2.0 * atr && (p_delta / p_span) >= 0.40;
 
-    let upper_c = up_b + slope * (chan_len - 1) as f64;
-    let lower_c = lo_b + slope * (chan_len - 1) as f64;
-    let upper = up_b + slope * chan_len as f64;
-    let lower = lo_b + slope * chan_len as f64;
+    let pole_avg_vol = if pole.is_empty() {
+        0.0
+    } else {
+        pole.iter().map(|b| b.vol).sum::<f64>() / pole.len() as f64
+    };
+    let chan_avg_vol = if channel.is_empty() {
+        0.0
+    } else {
+        channel.iter().map(|b| b.vol).sum::<f64>() / channel.len() as f64
+    };
+
+    let upper_c = up_b + up_slope * (chan_len - 1) as f64;
+    let lower_c = lo_b + lo_slope * (chan_len - 1) as f64;
+    let upper = up_b + up_slope * chan_len as f64;
+    let lower = lo_b + lo_slope * chan_len as f64;
+    let start_w = (up_b - lo_b).max(atr * 0.5);
     let width = (upper - lower).max(atr * 0.8);
-    let (rising, falling) = (slope / atr > 0.032, slope / atr < -0.032);
-    let pattern = match (down_pole, up_pole, rising, falling) {
-        (true, _, true, _) => Pattern::BearFlag,
-        (_, true, _, true) => Pattern::BullFlag,
-        (_, _, true, _) => Pattern::Rising,
-        (_, _, _, true) => Pattern::Falling,
-        _ => Pattern::Box,
+    let avg_slope = 0.5 * (up_slope + lo_slope);
+    let (rising, falling) = (avg_slope / atr > 0.032, avg_slope / atr < -0.032);
+    let rising_wedge = up_slope / atr > 0.015
+        && lo_slope / atr > 0.025
+        && lo_slope > up_slope * 1.28
+        && width < start_w * 0.86;
+    let falling_wedge = up_slope / atr < -0.025
+        && lo_slope / atr < -0.015
+        && up_slope < lo_slope * 1.28
+        && width < start_w * 0.86;
+    let broadening_up = up_slope / atr > 0.025
+        && lo_slope / atr > 0.008
+        && up_slope > lo_slope * 1.35
+        && width > start_w * 1.25;
+    let broadening_dn = lo_slope / atr < -0.025
+        && up_slope / atr < -0.008
+        && lo_slope < up_slope * 1.35
+        && width > start_w * 1.25;
+
+    let pattern = if down_pole && rising {
+        if rising_wedge {
+            Pattern::RisingWedge
+        } else {
+            Pattern::BearFlag
+        }
+    } else if up_pole && falling {
+        if falling_wedge {
+            Pattern::FallingWedge
+        } else {
+            Pattern::BullFlag
+        }
+    } else if rising_wedge {
+        Pattern::RisingWedge
+    } else if falling_wedge {
+        Pattern::FallingWedge
+    } else if broadening_up {
+        Pattern::BroadeningUp
+    } else if broadening_dn {
+        Pattern::BroadeningDown
+    } else if rising {
+        Pattern::Rising
+    } else if falling {
+        Pattern::Falling
+    } else {
+        Pattern::Box
     };
 
     let tail_len = 7usize.min(channel.len());
     let tail = &channel[channel.len() - tail_len..];
     let (pk_i, pk) = tail.iter().enumerate().max_by(|a, b| a.1.high.total_cmp(&b.1.high)).unwrap();
     let (tr_i, tr) = tail.iter().enumerate().min_by(|a, b| a.1.low.total_cmp(&b.1.low)).unwrap();
-    let failed_upper = (rising || pattern == Pattern::Box)
+    let failed_upper = (rising || matches!(pattern, Pattern::Box | Pattern::BroadeningUp | Pattern::RisingWedge))
         && pk_i + 1 < tail_len
-        && (up_b + slope * (channel.len() - tail_len + pk_i) as f64 - pk.high) > 0.18 * width
+        && (up_b + up_slope * (channel.len() - tail_len + pk_i) as f64 - pk.high) > 0.18 * width
         && live.close < pk.high - 0.32 * width;
-    let failed_lower = (falling || pattern == Pattern::Box)
+    let failed_lower = (falling || matches!(pattern, Pattern::Box | Pattern::BroadeningDown | Pattern::FallingWedge))
         && tr_i + 1 < tail_len
-        && (tr.low - (lo_b + slope * (channel.len() - tail_len + tr_i) as f64)) > 0.18 * width
+        && (tr.low - (lo_b + lo_slope * (channel.len() - tail_len + tr_i) as f64)) > 0.18 * width
         && live.close > tr.low + 0.32 * width;
 
     let last_c = closed[n - 1].close;
@@ -442,14 +518,26 @@ fn eval_price_action(
         }
     }
 
+    let pos_in_chan = ((live.close - lower) / width).clamp(0.0, 1.0);
+    let wolfe_vote = wolfe.as_ref().map_or(0, |w| match w.state {
+        patterns::State::Confirmed => if w.bullish { 24 } else { -24 },
+        patterns::State::Touched => if w.bullish { 16 } else { -16 },
+        _ => 0,
+    });
+
     let vote = match pattern {
         Pattern::BearFlag => -32,
         Pattern::BullFlag => 32,
+        Pattern::RisingWedge => -34,
+        Pattern::FallingWedge => 34,
+        Pattern::BroadeningUp => if pos_in_chan >= 0.72 { -20 } else if pos_in_chan <= 0.25 { 14 } else { -10 },
+        Pattern::BroadeningDown => if pos_in_chan <= 0.28 { 20 } else if pos_in_chan >= 0.75 { -14 } else { 10 },
         Pattern::Falling => -18,
         Pattern::Rising => 18,
         Pattern::Box => 0,
     } + (i32::from(up_pole) - i32::from(down_pole)) * 14
         + (i32::from(failed_lower) - i32::from(failed_upper)) * 22
+        + wolfe_vote
         + match closed_break {
             Bias::Up => 28,
             Bias::Down => -28,
@@ -460,13 +548,22 @@ fn eval_price_action(
         pattern.label(),
         if down_pole { "大跌后" } else if up_pole { "大涨后" } else { "震荡中" },
     );
-    let (tag, summary) = match (closed_break, live_break, failed_upper, failed_lower) {
-        (Bias::Down, _, _, _) => (format!("{pl}·已跌破"), format!("{bg}已收盘跌破下沿 {}，下跌延续", chart::price(lower_c))),
-        (Bias::Up, _, _, _) => (format!("{pl}·已突破"), format!("{bg}已收盘站上上沿 {}，上涨空间打开", chart::price(upper_c))),
-        (_, Bias::Down, _, _) => ("刚破下沿·待收盘".into(), format!("{bg}盘中刚跌破 {}，等收盘确认防假跌", chart::price(lower))),
-        (_, Bias::Up, _, _) => ("刚破上沿·待收盘".into(), format!("{bg}盘中刚冲破 {}，等收盘确认防假涨", chart::price(upper))),
-        (_, _, true, _) => ("冲高乏力".into(), format!("{bg}还没摸到上沿就拐头，可能回踩 {}", chart::price(lower))),
-        (_, _, _, true) => ("跌不动了".into(), format!("{bg}还没摸到下沿就止跌，有望反抽 {}", chart::price(upper))),
+    let wolfe_note = wolfe.as_ref().filter(|w| matches!(w.state, patterns::State::Touched | patterns::State::Confirmed));
+    let (tag, summary) = match (closed_break, live_break, wolfe_note, failed_upper, failed_lower) {
+        (Bias::Down, _, _, _, _) => (format!("{pl}·已跌破"), format!("{bg}已收盘跌破下沿 {}，下跌延续", chart::price(lower_c))),
+        (Bias::Up, _, _, _, _) => (format!("{pl}·已突破"), format!("{bg}已收盘站上上沿 {}，上涨空间打开", chart::price(upper_c))),
+        (_, Bias::Down, _, _, _) => ("刚破下沿·待收盘".into(), format!("{bg}盘中刚跌破 {}，等收盘确认防假跌", chart::price(lower))),
+        (_, Bias::Up, _, _, _) => ("刚破上沿·待收盘".into(), format!("{bg}盘中刚冲破 {}，等收盘确认防假涨", chart::price(upper))),
+        (_, _, Some(w), _, _) if !w.bullish => (
+            "沃尔夫浪·看空".into(),
+            format!("5点上升通道触顶回落，1-4 目标(EPA) {} · 破 {} 加速", chart::price(w.epa_target), chart::price(w.trigger)),
+        ),
+        (_, _, Some(w), _, _) if w.bullish => (
+            "沃尔夫浪·看多".into(),
+            format!("5点下降通道探底拉回，1-4 目标(EPA) {} · 站上 {} 加速", chart::price(w.epa_target), chart::price(w.trigger)),
+        ),
+        (_, _, _, true, _) => ("冲高乏力".into(), format!("{bg}还没摸到上沿就拐头，可能回踩 {}", chart::price(lower))),
+        (_, _, _, _, true) => ("跌不动了".into(), format!("{bg}还没摸到下沿就止跌，有望反抽 {}", chart::price(upper))),
         _ => (pl.into(), format!("{bg}处于{pl}，区间 {}–{}", chart::price(lower), chart::price(upper))),
     };
 
@@ -477,7 +574,7 @@ fn eval_price_action(
             tag,
             summary,
             detail: format!(
-                "近 {chan_len} 根区间 {}–{} · 支撑 {} / 阻力 {}",
+                "近 {chan_len} 根{pl} {}–{} · 支撑 {} / 阻力 {}",
                 chart::price(lower),
                 chart::price(upper),
                 chart::price(sr_sup),
@@ -485,16 +582,85 @@ fn eval_price_action(
             ),
         },
         pattern,
+        chan_start,
+        up_b,
+        up_slope,
+        lo_b,
+        lo_slope,
         upper,
         lower,
         sr_sup,
         sr_res,
+        pole_span: p_span,
+        pole_avg_vol,
+        chan_avg_vol,
         failed_upper,
         failed_lower,
         closed_break,
         live_break,
         atr,
+        wolfe,
     }
+}
+
+/// Zero-allocation Weis Wave volume divergence detector: compares cumulative volume
+/// of consecutive same-direction swing waves (e.g. Wave 3 vs Wave 5) to detect exhaustion.
+fn weis_wave_divergence(slice: &[Bar], atr: f64) -> (bool, bool) {
+    if slice.len() < 12 || atr <= 0.0 {
+        return (false, false);
+    }
+    let mut dir = 0i8;
+    let mut wave_vol = 0.0;
+    let mut wave_hi = f64::NEG_INFINITY;
+    let mut wave_lo = f64::INFINITY;
+    let mut prev_up: Option<(f64, f64)> = None;
+    let mut last_up: Option<(f64, f64)> = None;
+    let mut prev_dn: Option<(f64, f64)> = None;
+    let mut last_dn: Option<(f64, f64)> = None;
+
+    for b in slice {
+        let step = if b.close > b.open {
+            1i8
+        } else if b.close < b.open {
+            -1i8
+        } else {
+            dir
+        };
+        if step == 0 {
+            continue;
+        }
+        if dir != 0 && step != dir {
+            if dir > 0 {
+                prev_up = last_up;
+                last_up = Some((wave_hi, wave_vol));
+            } else {
+                prev_dn = last_dn;
+                last_dn = Some((wave_lo, wave_vol));
+            }
+            wave_vol = 0.0;
+            wave_hi = f64::NEG_INFINITY;
+            wave_lo = f64::INFINITY;
+        }
+        dir = step;
+        wave_vol += b.vol;
+        wave_hi = wave_hi.max(b.high);
+        wave_lo = wave_lo.min(b.low);
+    }
+    if dir > 0 && wave_vol > 0.0 {
+        prev_up = last_up;
+        last_up = Some((wave_hi, wave_vol));
+    } else if dir < 0 && wave_vol > 0.0 {
+        prev_dn = last_dn;
+        last_dn = Some((wave_lo, wave_vol));
+    }
+
+    let bear_div = prev_up.zip(last_up).is_some_and(|((p1, v1), (p2, v2))| {
+        p2 > p1 + 0.25 * atr && v1 > 0.0 && v2 < v1 * 0.72
+    });
+    let bull_div = prev_dn.zip(last_dn).is_some_and(|((p1, v1), (p2, v2))| {
+        p2 < p1 - 0.25 * atr && v1 > 0.0 && v2 < v1 * 0.72
+    });
+    (bear_div, bull_div)
 }
 
 fn eval_wyckoff_vsa(
@@ -527,9 +693,18 @@ fn eval_wyckoff_vsa(
     let up_avg = if up_c > 0 { up_v / up_c as f64 } else { 0.0 };
     let dn_avg = if dn_c > 0 { dn_v / dn_c as f64 } else { 0.0 };
 
-    // Symmetric Wyckoff Effort-vs-Result + No Demand (weak bear-flag rally) / No Supply (quiet bull-flag pullback).
-    let no_demand = has_vol && up_c >= 3 && up_avg < avg_vol * 0.65 && pa.pattern == Pattern::BearFlag;
-    let no_supply = has_vol && dn_c >= 3 && dn_avg < avg_vol * 0.65 && pa.pattern == Pattern::BullFlag;
+    let (weis_bear, weis_bull) = if has_vol {
+        weis_wave_divergence(&closed[closed.len().saturating_sub(36)..], pa.atr)
+    } else {
+        (false, false)
+    };
+    let pole_shrink = has_vol && pa.pole_avg_vol > 0.0 && pa.chan_avg_vol < pa.pole_avg_vol * 0.68;
+
+    // Symmetric Wyckoff Effort-vs-Result + No Demand (weak bear-flag/rising-wedge rally) / No Supply.
+    let bear_channel = matches!(pa.pattern, Pattern::BearFlag | Pattern::RisingWedge);
+    let bull_channel = matches!(pa.pattern, Pattern::BullFlag | Pattern::FallingWedge);
+    let no_demand = has_vol && bear_channel && ((up_c >= 3 && up_avg < avg_vol * 0.65) || pole_shrink);
+    let no_supply = has_vol && bull_channel && ((dn_c >= 3 && dn_avg < avg_vol * 0.65) || pole_shrink);
     let bear_vsa = has_vol
         && ((dn_c >= 2
             && (((dn_avg > avg_vol * 1.05 || up_avg < avg_vol * 0.85) && dn_avg > up_avg * 1.20)
@@ -547,28 +722,35 @@ fn eval_wyckoff_vsa(
         Bias::Neutral => 0,
     };
     let mut vote = wy_sign * (26 + i32::from(wy.breakout) * 16)
-        + (i32::from(bull_vsa) - i32::from(bear_vsa)) * 24;
-    if pa.failed_upper && matches!(pa.pattern, Pattern::BearFlag | Pattern::Rising) {
+        + (i32::from(bull_vsa) - i32::from(bear_vsa)) * 24
+        + (i32::from(weis_bull) - i32::from(weis_bear)) * 16;
+    if pa.failed_upper && matches!(pa.pattern, Pattern::BearFlag | Pattern::RisingWedge | Pattern::Rising) {
         vote -= 12;
     }
-    if pa.failed_lower && matches!(pa.pattern, Pattern::BullFlag | Pattern::Falling) {
+    if pa.failed_lower && matches!(pa.pattern, Pattern::BullFlag | Pattern::FallingWedge | Pattern::Falling) {
         vote += 12;
     }
 
-    let tag = match (wy.event_tag, bear_vsa, bull_vsa) {
-        (_, true, _) if no_demand => "反弹没量·偏弱".into(),
-        (_, _, true) if no_supply => "回调缩量·健康".into(),
-        (_, true, _) => "涨缩跌放·抛压重".into(),
-        (_, _, true) => "放量上涨·买盘强".into(),
+    let tag = match (wy.event_tag, bear_vsa, bull_vsa, weis_bear, weis_bull) {
+        (_, true, _, _, _) if no_demand => "反弹没量·偏弱".into(),
+        (_, _, true, _, _) if no_supply => "回调缩量·健康".into(),
+        (_, _, _, true, false) => "威斯波顶背离".into(),
+        (_, _, _, false, true) => "威斯波底背离".into(),
+        (_, true, _, _, _) => "涨缩跌放·抛压重".into(),
+        (_, _, true, _, _) => "放量上涨·买盘强".into(),
         _ if has_sc => "恐慌放量·注意止跌".into(),
         _ if has_bc => "高位放量·警惕滞涨".into(),
-        (t, _, _) if !t.is_empty() => format!("量价信号 {t}"),
+        (t, _, _, _, _) if !t.is_empty() => format!("量价信号 {t}"),
         _ => wy.phase.into(),
     };
     let summary = if no_demand {
-        format!("反弹成交量只有平时 {:.0}%，缺乏资金追买", 100.0 * up_avg / avg_vol.max(1e-9))
+        format!("反弹成交量只有平时 {:.0}%，缺乏资金追买", 100.0 * up_avg.min(pa.chan_avg_vol) / avg_vol.max(1e-9))
     } else if no_supply {
-        format!("回调成交量缩至平时 {:.0}%，筹码稳固抛压轻", 100.0 * dn_avg / avg_vol.max(1e-9))
+        format!("回调成交量缩至平时 {:.0}%，筹码稳固抛压轻", 100.0 * dn_avg.min(pa.chan_avg_vol) / avg_vol.max(1e-9))
+    } else if weis_bear && !weis_bull {
+        "创波段新高但累计推升量能萎缩（威斯波顶背离），警惕上冲回落".into()
+    } else if weis_bull && !weis_bear {
+        "创波段新低但累计砸盘量能萎缩（威斯波底背离），抛压正在衰竭".into()
     } else if bear_vsa {
         format!("上涨没量、下跌放量（卖量是买量 {:.1} 倍），卖方占优", dn_avg / up_avg.max(1e-9))
     } else if bull_vsa {
@@ -659,6 +841,29 @@ fn eval_liquidity(closed: &[Bar], live: Bar, pa: &PriceAction, avg_vol: f64) -> 
         }
         if rec_lo < shelf_lo - 0.15 * pa.atr && price > shelf_lo + 0.10 * pa.atr && (price - rec_lo) >= 0.65 * pa.atr {
             bull_sweep = Some(shelf_lo);
+        }
+    }
+    // Dynamic sloped-rail sweep (e.g. Wolfe Wave Point 5 / UTAD above rising 1-3 rail, or Spring below falling rail).
+    if bear_sweep.is_none() || bull_sweep.is_none() {
+        let check_from = closed.len().saturating_sub(6).max(pa.chan_start);
+        for (idx, b) in closed.iter().enumerate().skip(check_from) {
+            let rel = (idx - pa.chan_start) as f64;
+            let rail_hi = pa.up_b + pa.up_slope * rel;
+            let rail_lo = pa.lo_b + pa.lo_slope * rel;
+            if bear_sweep.is_none()
+                && b.high > rail_hi + 0.08 * pa.atr
+                && price < pa.upper - 0.15 * pa.atr
+                && (b.high - price) >= 0.60 * pa.atr
+            {
+                bear_sweep = Some(rail_hi);
+            }
+            if bull_sweep.is_none()
+                && b.low < rail_lo - 0.08 * pa.atr
+                && price > pa.lower + 0.15 * pa.atr
+                && (price - b.low) >= 0.60 * pa.atr
+            {
+                bull_sweep = Some(rail_lo);
+            }
         }
     }
 
@@ -759,10 +964,27 @@ fn eval_execution(
     let chase_warning = (if bear { pos <= 0.24 } else { pos >= 0.76 }) && !confirmed && !live_pending;
 
     let trigger = (boundary + sign * 0.15 * atr).max(0.0);
-    let target_1 = if bear { lo_pool } else { up_pool }
-        .filter(|&v| (v - trigger) * sign > 0.0)
+    let wolfe_target = pa
+        .wolfe
+        .as_ref()
+        .filter(|w| w.bullish != bear && matches!(w.state, patterns::State::Touched | patterns::State::Confirmed))
+        .map(|w| w.epa_target)
+        .filter(|&v| (v - trigger) * sign > 0.0);
+    let measured_move = matches!(
+        pa.pattern,
+        Pattern::BearFlag | Pattern::BullFlag | Pattern::RisingWedge | Pattern::FallingWedge
+    )
+    .then(|| (boundary + sign * (pa.pole_span * 0.65).clamp(1.2 * atr, 6.0 * atr)).max(boundary * 0.45));
+    let target_1 = wolfe_target
+        .or_else(|| {
+            if bear { lo_pool } else { up_pool }
+                .filter(|&v| (v - trigger) * sign > 0.0)
+        })
+        .or(measured_move)
         .unwrap_or((trigger + sign * 1.4 * atr).max(trigger * 0.8));
-    let target_2 = (target_1 + sign * 1.5 * atr).max(target_1 * 0.75);
+    let target_2 = measured_move
+        .filter(|&m| (m - target_1) * sign > 0.35 * atr)
+        .unwrap_or((target_1 + sign * 1.5 * atr).max(target_1 * 0.75));
     let invalidation = if bear { recent_hi.max(pa.sr_res) + 0.25 * atr } else { (recent_lo.min(pa.sr_sup) - 0.25 * atr).max(0.0) };
     let reclaim = (boundary - sign * 0.35 * span).clamp(chan_sup, chan_res);
     let rr = (((target_1 - price) * sign).max(0.0) / ((invalidation - price) * (-sign)).max(atr * 0.5)).clamp(0.0, 9.9);
@@ -1028,5 +1250,35 @@ mod tests {
         assert_eq!(bull_rep.bias, Bias::Up);
         assert_eq!(bear_rep.aligned, bull_rep.aligned);
         assert_eq!(bear_rep.strength, bull_rep.strength);
+    }
+
+    #[test]
+    fn weis_wave_divergence_and_wolfe_wave_integrate_cleanly() {
+        // Post-drop 5-point rising wedge / bearish Wolfe Wave with shrinking wave volumes (Weis Wave top divergence)
+        let mut bars = Vec::new();
+        let mut p = 135.0;
+        for i in 0..10 {
+            let next = p - 3.5;
+            bars.push(mk_bar(i, p, p + 0.5, next - 0.5, next, 90_000.0));
+            p = next;
+        }
+        let seq: &[(f64, f64)] = &[
+            (102.0, 40_000.0), (105.0, 42_000.0), (108.0, 45_000.0), (110.0, 48_000.0), // P1
+            (106.0, 28_000.0), (103.0, 26_000.0), (101.0, 25_000.0), (100.0, 24_000.0), // P2
+            (104.0, 30_000.0), (108.0, 32_000.0), (111.0, 31_000.0), (114.0, 30_000.0), // P3
+            (111.0, 22_000.0), (109.0, 21_000.0), (107.0, 20_000.0), (106.0, 19_000.0), // P4 (< P1)
+            (109.0, 16_000.0), (112.0, 15_000.0), (115.0, 14_000.0), (118.5, 13_000.0), // P5 (sweeps 1-3 on tiny vol!)
+            (114.0, 36_000.0), (111.0, 38_000.0), (110.5, 22_000.0),
+        ];
+        let mut prev = p;
+        for (k, &(c, v)) in seq.iter().enumerate() {
+            bars.push(mk_bar(10 + k, prev, prev.max(c) + 0.5, prev.min(c) - 0.5, c, v));
+            prev = c;
+        }
+        let wy = wyckoff::read(&bars);
+        let rep = analyze(&bars, &wy, Some(Bias::Down), "4H").expect("wolfe report");
+        assert_eq!(rep.bias, Bias::Down);
+        assert!(rep.aligned >= 2);
+        assert!(rep.plan.support.unwrap() < rep.plan.resistance.unwrap());
     }
 }

@@ -149,6 +149,251 @@ fn robust_bounds(bars: &[Candle]) -> (f64, f64) {
     }
 }
 
+pub fn range_window(bars: &[Candle]) -> Option<(usize, usize, f64, f64)> {
+    let sel = locate_range(bars)?;
+    if !sel.structural {
+        return None;
+    }
+    let (ice, creek) = robust_bounds(&bars[sel.start..sel.end]);
+    (creek > ice).then_some((sel.start, sel.end, ice, creek))
+}
+
+/// Higher-timeframe directional backdrop used as a fallback when no flat trading range exists
+/// (e.g. during post-crash Phase A SC/AR rebounds or sustained markdown/markup).
+pub fn macro_trend_bias(bars: &[Candle]) -> Bias {
+    if bars.len() < 15 {
+        return Bias::Neutral;
+    }
+    let ema = |period: usize| -> Option<f64> {
+        if bars.len() < period {
+            return None;
+        }
+        let k = 2.0 / (period as f64 + 1.0);
+        let mut val = bars[..period].iter().map(|b| b.close).sum::<f64>() / period as f64;
+        for b in &bars[period..] {
+            val = b.close * k + val * (1.0 - k);
+        }
+        Some(val)
+    };
+    let last = bars[bars.len() - 1].close;
+    let atr = calc_atr(bars).max(last * 0.002);
+    let ema20 = ema(20);
+    let ema50 = ema(50);
+    let lookback = bars.len().saturating_sub(21);
+    let delta20 = last - bars[lookback].close;
+    let mut score = 0i32;
+    if let Some(e20) = ema20 {
+        if last < e20 - 0.35 * atr {
+            score -= 2;
+        } else if last > e20 + 0.35 * atr {
+            score += 2;
+        }
+        if let Some(e50) = ema50 {
+            if e20 < e50 - 0.35 * atr {
+                score -= 2;
+            } else if e20 > e50 + 0.35 * atr {
+                score += 2;
+            }
+        }
+    }
+    if delta20 < -2.0 * atr {
+        score -= 2;
+    } else if delta20 > 2.0 * atr {
+        score += 2;
+    }
+    if score <= -3 {
+        Bias::Down
+    } else if score >= 3 {
+        Bias::Up
+    } else {
+        Bias::Neutral
+    }
+}
+
+/// Detect Wyckoff Phase A climax sequences (Selling Climax -> Automatic Rally -> Secondary Test,
+/// and the exact bearish mirror Buying Climax -> Automatic Reaction -> Secondary Test).
+fn detect_phase_a(bars: &[Candle], relative: f64) -> Option<Reading> {
+    if bars.len() < 20 {
+        return None;
+    }
+    let n = bars.len();
+    let latest = &bars[n - 1];
+    let window_start = n.saturating_sub(18);
+    let baseline_end = window_start.max(10);
+    let baseline_start = baseline_end.saturating_sub(30);
+    let baseline = &bars[baseline_start..baseline_end];
+    let base_vols: Vec<f64> = baseline
+        .iter()
+        .filter_map(|b| b.volume.filter(|v| v.is_finite() && *v > 0.0))
+        .collect();
+    if base_vols.len() < 6 {
+        return None;
+    }
+    let avg_vol = base_vols.iter().sum::<f64>() / base_vols.len() as f64;
+    let atr = calc_atr(&bars[..baseline_end.max(2)]).max(calc_atr(bars) * 0.65);
+    if atr <= 0.0 || avg_vol <= 0.0 {
+        return None;
+    }
+
+    let recent = &bars[window_start..];
+    // 1) Selling Climax (SC) -> Automatic Rally (AR) -> Secondary Test (ST)
+    let (sc_off, sc_bar) = recent
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.low.total_cmp(&b.1.low))?;
+    let sc_idx = window_start + sc_off;
+    let sc_vol = sc_bar.volume.unwrap_or(0.0);
+    let pre_start = sc_idx.saturating_sub(12);
+    let pre_high = bars[pre_start..=sc_idx]
+        .iter()
+        .map(|b| b.high)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let drop_size = pre_high - sc_bar.low;
+    let sc_spread = (sc_bar.high - sc_bar.low).max(1e-12);
+    let sc_lower_wick = (sc_bar.open.min(sc_bar.close) - sc_bar.low).max(0.0) / sc_spread;
+    let sc_climax_vol = bars[sc_idx.saturating_sub(2)..=sc_idx]
+        .iter()
+        .filter_map(|b| b.volume)
+        .fold(sc_vol, f64::max);
+    if sc_off + 1 < recent.len()
+        && sc_climax_vol >= 2.0 * avg_vol
+        && drop_size >= 2.5 * atr
+        && (sc_spread >= 1.25 * atr || sc_lower_wick >= 0.30)
+    {
+        let after_sc = &bars[sc_idx + 1..];
+        let (ar_off, ar_bar) = after_sc
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.high.total_cmp(&b.1.high))?;
+        let ar_span = ar_bar.high - sc_bar.low;
+        if ar_span >= 0.85 * atr {
+            let st_candidate = (ar_off + 1 < after_sc.len()).then(|| {
+                let tail = &after_sc[ar_off + 1..];
+                tail.iter()
+                    .min_by(|a, b| a.low.total_cmp(&b.low))
+                    .copied()
+            }).flatten();
+            let has_st = st_candidate.is_some_and(|st| {
+                st.low <= sc_bar.low + 0.35 * ar_span
+                    && st.low >= sc_bar.low - 0.15 * atr
+                    && st.close >= sc_bar.low + 0.15 * ar_span
+                    && st.volume.unwrap_or(avg_vol) <= 0.90 * avg_vol
+            });
+            let (phase, tag, evidence, conf) = if has_st {
+                (
+                    "Phase A · 二次测试",
+                    "ST",
+                    "SC 恐慌放量后缩量二次测底不破前低，观察吸筹筑底",
+                    68,
+                )
+            } else {
+                (
+                    "Phase A · 恐慌反抽",
+                    "SC/AR",
+                    "放巨量急跌（SC）后自动反弹（AR），等缩量二测防熊旗再跌",
+                    62,
+                )
+            };
+            return Some(Reading {
+                bias: Bias::Neutral,
+                phase,
+                event_tag: tag,
+                evidence,
+                range: Some((sc_bar.low, ar_bar.high)),
+                volume_ratio: Some(relative),
+                last_close: Some(latest.close),
+                invalidation: Some((sc_bar.low - 0.25 * atr).max(0.0)),
+                confidence: conf,
+                cause_factor: 1.0,
+                atr,
+                range_bars: n - sc_idx,
+                structural: true,
+                breakout: false,
+                live: false,
+            });
+        }
+    }
+
+    // 2) Mirror: Buying Climax (BC) -> Automatic Reaction (AR) -> Secondary Test (ST)
+    let (bc_off, bc_bar) = recent
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.high.total_cmp(&b.1.high))?;
+    let bc_idx = window_start + bc_off;
+    let bc_vol = bc_bar.volume.unwrap_or(0.0);
+    let pre_start = bc_idx.saturating_sub(12);
+    let pre_low = bars[pre_start..=bc_idx]
+        .iter()
+        .map(|b| b.low)
+        .fold(f64::INFINITY, f64::min);
+    let rally_size = bc_bar.high - pre_low;
+    let bc_spread = (bc_bar.high - bc_bar.low).max(1e-12);
+    let bc_upper_wick = (bc_bar.high - bc_bar.open.max(bc_bar.close)).max(0.0) / bc_spread;
+    let bc_climax_vol = bars[bc_idx.saturating_sub(2)..=bc_idx]
+        .iter()
+        .filter_map(|b| b.volume)
+        .fold(bc_vol, f64::max);
+    if bc_off + 1 < recent.len()
+        && bc_climax_vol >= 2.0 * avg_vol
+        && rally_size >= 2.5 * atr
+        && (bc_spread >= 1.25 * atr || bc_upper_wick >= 0.30)
+    {
+        let after_bc = &bars[bc_idx + 1..];
+        let (ar_off, ar_bar) = after_bc
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.low.total_cmp(&b.1.low))?;
+        let ar_span = bc_bar.high - ar_bar.low;
+        if ar_span >= 0.85 * atr {
+            let st_candidate = (ar_off + 1 < after_bc.len()).then(|| {
+                let tail = &after_bc[ar_off + 1..];
+                tail.iter()
+                    .max_by(|a, b| a.high.total_cmp(&b.high))
+                    .copied()
+            }).flatten();
+            let has_st = st_candidate.is_some_and(|st| {
+                st.high >= bc_bar.high - 0.35 * ar_span
+                    && st.high <= bc_bar.high + 0.15 * atr
+                    && st.close <= bc_bar.high - 0.15 * ar_span
+                    && st.volume.unwrap_or(avg_vol) <= 0.90 * avg_vol
+            });
+            let (phase, tag, evidence, conf) = if has_st {
+                (
+                    "Phase A · 二次测顶",
+                    "ST",
+                    "BC 高潮放量后缩量二次测顶不过，警惕进入派发结构",
+                    68,
+                )
+            } else {
+                (
+                    "Phase A · 高潮回落",
+                    "BC/AR",
+                    "放巨量急涨（BC）后自然回落（AR），观察缩量反抽测顶",
+                    62,
+                )
+            };
+            return Some(Reading {
+                bias: Bias::Neutral,
+                phase,
+                event_tag: tag,
+                evidence,
+                range: Some((ar_bar.low, bc_bar.high)),
+                volume_ratio: Some(relative),
+                last_close: Some(latest.close),
+                invalidation: Some(bc_bar.high + 0.25 * atr),
+                confidence: conf,
+                cause_factor: 1.0,
+                atr,
+                range_bars: n - bc_idx,
+                structural: true,
+                breakout: false,
+                live: false,
+            });
+        }
+    }
+    None
+}
+
 /// Locate the most recent genuine trading range: the longest window ending right before the
 /// event bars whose height is bounded by ATR, whose support and resistance were each tested
 /// at least twice, and in which closes stay inside the box. A fixed-length fallback is flagged
@@ -183,10 +428,25 @@ fn locate_range(bars: &[Candle]) -> Option<RangeSel> {
             if inside * 100 < zone.len() * 85 {
                 continue;
             }
-            // A range is flat: first-half vs second-half mean close must not drift (else it is a trend).
+            if let Some(tail) = zone.last() {
+                if tail.close < ice - 0.15 * width || tail.close > creek + 0.15 * width {
+                    continue;
+                }
+            }
+            // A range is flat: first-half vs second-half mean close must not drift (else it is a trend),
+            // and neither half may sit completely stranded in one extreme of the box (cliff drop/surge).
             let (a, b) = zone.split_at(zone.len() / 2);
             let mean = |x: &[Candle]| x.iter().map(|c| c.close).sum::<f64>() / x.len() as f64;
             if (mean(b) - mean(a)).abs() > 0.25 * width {
+                continue;
+            }
+            let (a_lo, a_hi) = bounds(a);
+            let (b_lo, b_hi) = bounds(b);
+            if a_lo > ice + 0.55 * width
+                || a_hi < creek - 0.55 * width
+                || b_lo > ice + 0.55 * width
+                || b_hi < creek - 0.55 * width
+            {
                 continue;
             }
             candidates.push((len, width));
@@ -444,10 +704,19 @@ fn read_inner(bars: &[Candle]) -> Reading {
     }
 
     if latest.close > m.high + m.threshold || latest.close < m.low - m.threshold {
+        if let Some(phase_a) = detect_phase_a(bars, relative) {
+            return phase_a;
+        }
         result.phase = "Phase B · 边界试探";
         result.evidence = "已越过区间边界，量能不足待确认";
         result.confidence = 45;
         return result;
+    }
+
+    if !m.structural {
+        if let Some(phase_a) = detect_phase_a(bars, relative) {
+            return phase_a;
+        }
     }
 
     // 4) Balanced trading range: Phase C Spring / Test / UTAD & Effort-vs-Result Absorption/Churning.
@@ -556,27 +825,75 @@ fn read_inner(bars: &[Candle]) -> Reading {
             }
         }
     } else if m.rising && latest.close >= mid && latest.close > latest.open && relative >= 1.15 {
-        result.bias = Bias::Up;
-        result.phase = "Phase E · 上升阶段";
-        result.event_tag = "Markup";
-        result.evidence = if m.healthy_up_vol {
-            "高低点抬升，涨放量跌缩量（健康多头趋势）"
+        let (ctx_drop, ctx_avg_vol) = context
+            .first()
+            .zip(context.last())
+            .map_or((0.0, 0.0), |(first_c, last_c)| {
+                let (c_lo, c_hi) = bounds(context);
+                let v = context
+                    .iter()
+                    .filter_map(|b| b.volume)
+                    .sum::<f64>()
+                    / context.len().max(1) as f64;
+                ((first_c.close - last_c.close).max(c_hi - c_lo) * if last_c.close < first_c.close { 1.0 } else { 0.0 }, v)
+            });
+        let post_crash_weak_rally = ctx_drop >= 1.8 * m.atr
+            && (!m.healthy_up_vol || (ctx_avg_vol > 0.0 && m.average_volume < ctx_avg_vol * 0.90))
+            && (m.high - m.low) < ctx_drop * 0.65;
+        if post_crash_weak_rally {
+            result.bias = Bias::Neutral;
+            result.phase = "Phase B · 弱势反抽";
+            result.event_tag = "熊旗警惕";
+            result.evidence = "急跌后缩量倾斜反弹（疑似熊旗/再派发），切勿当成多头反转追高";
+            result.invalidation = Some(m.creek + 0.25 * m.atr);
+            result.confidence = 60;
         } else {
-            "高低点抬升，放量收涨"
-        };
-        result.invalidation = Some((m.ice - 0.25 * m.atr).max(0.0));
-        result.confidence = if m.healthy_up_vol { 78 } else { 65 };
+            result.bias = Bias::Up;
+            result.phase = "Phase E · 上升阶段";
+            result.event_tag = "Markup";
+            result.evidence = if m.healthy_up_vol {
+                "高低点抬升，涨放量跌缩量（健康多头趋势）"
+            } else {
+                "高低点抬升，放量收涨"
+            };
+            result.invalidation = Some((m.ice - 0.25 * m.atr).max(0.0));
+            result.confidence = if m.healthy_up_vol { 78 } else { 65 };
+        }
     } else if m.falling && latest.close <= mid && latest.close < latest.open && relative >= 1.15 {
-        result.bias = Bias::Down;
-        result.phase = "Phase E · 下跌阶段";
-        result.event_tag = "Markdown";
-        result.evidence = if m.healthy_down_vol {
-            "高低点下移，跌放量涨缩量（空头主导趋势）"
+        let (ctx_rally, ctx_avg_vol) = context
+            .first()
+            .zip(context.last())
+            .map_or((0.0, 0.0), |(first_c, last_c)| {
+                let (c_lo, c_hi) = bounds(context);
+                let v = context
+                    .iter()
+                    .filter_map(|b| b.volume)
+                    .sum::<f64>()
+                    / context.len().max(1) as f64;
+                ((last_c.close - first_c.close).max(c_hi - c_lo) * if last_c.close > first_c.close { 1.0 } else { 0.0 }, v)
+            });
+        let post_surge_weak_pullback = ctx_rally >= 1.8 * m.atr
+            && (!m.healthy_down_vol || (ctx_avg_vol > 0.0 && m.average_volume < ctx_avg_vol * 0.90))
+            && (m.high - m.low) < ctx_rally * 0.65;
+        if post_surge_weak_pullback {
+            result.bias = Bias::Neutral;
+            result.phase = "Phase B · 缩量回调";
+            result.event_tag = "牛旗观察";
+            result.evidence = "急涨后缩量倾斜回踩（疑似牛旗/再吸筹），切勿低位追空";
+            result.invalidation = Some((m.ice - 0.25 * m.atr).max(0.0));
+            result.confidence = 60;
         } else {
-            "高低点下移，放量收跌"
-        };
-        result.invalidation = Some(m.creek + 0.25 * m.atr);
-        result.confidence = if m.healthy_down_vol { 78 } else { 65 };
+            result.bias = Bias::Down;
+            result.phase = "Phase E · 下跌阶段";
+            result.event_tag = "Markdown";
+            result.evidence = if m.healthy_down_vol {
+                "高低点下移，跌放量涨缩量（空头主导趋势）"
+            } else {
+                "高低点下移，放量收跌"
+            };
+            result.invalidation = Some(m.creek + 0.25 * m.atr);
+            result.confidence = if m.healthy_down_vol { 78 } else { 65 };
+        }
     }
     result
 }
@@ -918,5 +1235,30 @@ mod tests {
         assert_eq!(reading.event_tag, "LPS");
         assert!(reading.confidence >= 75);
         assert!(reading.invalidation.is_some());
+    }
+
+    #[test]
+    fn detects_phase_a_sc_ar_st_and_guards_post_crash_bear_flag() {
+        // Real-world BTC 2026-12 daily sequence: flat 60k -> 3-day 3x crash to 40.8k (SC) -> 51k AR bounce
+        let mut bars = Vec::new();
+        for _ in 0..20 {
+            bars.push(bar(60_000.0, 61_000.0, 59_000.0, 59_800.0, 100.0));
+        }
+        bars.push(bar(58_900.0, 59_600.0, 50_800.0, 52_800.0, 350.0));
+        bars.push(bar(52_800.0, 53_600.0, 41_800.0, 45_500.0, 330.0));
+        bars.push(bar(45_500.0, 46_000.0, 40_840.0, 43_080.0, 270.0)); // SC
+        bars.push(bar(43_080.0, 47_300.0, 42_900.0, 46_400.0, 175.0)); // AR start
+        bars.push(bar(46_400.0, 51_080.0, 46_200.0, 50_400.0, 130.0)); // AR high
+        let reading = read(&bars);
+        assert!(reading.structural);
+        assert_eq!(reading.event_tag, "SC/AR");
+        assert_eq!(reading.bias, Bias::Neutral);
+        assert_eq!(macro_trend_bias(&bars), Bias::Down);
+
+        // Add low-volume Secondary Test holding above SC low -> ST
+        bars.push(bar(50_400.0, 50_500.0, 43_000.0, 44_200.0, 70.0));
+        let st = read(&bars);
+        assert_eq!(st.event_tag, "ST");
+        assert!(st.structural && st.confidence >= 65);
     }
 }

@@ -6,7 +6,9 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo build --locked --release --target aarch64-apple-darwin
 cargo build --locked --release --target x86_64-apple-darwin
 target="${CARGO_TARGET_DIR:-$PWD/target}"
-stage="$target/virtual-diary-macos-stage"
+stage="$(mktemp -d)"
+plist="$(mktemp -t virtual-diary-components).plist"
+trap 'rm -rf "$stage" "$plist"' EXIT
 app="$stage/虚拟日记.app/Contents"
 mkdir -p "$app/MacOS" "$app/Resources" dist
 lipo -create "$target/aarch64-apple-darwin/release/virtual-diary" \
@@ -35,8 +37,11 @@ cat > "$app/Info.plist" <<PLIST
   <key>NSDesktopFolderUsageDescription</key><string>虚拟日记需要访问桌面文件夹以导入您选择的成交截图。</string>
   <key>NSDocumentsFolderUsageDescription</key><string>虚拟日记需要访问文稿文件夹以导入您选择的成交截图。</string>
   <key>NSDownloadsFolderUsageDescription</key><string>虚拟日记需要访问下载文件夹以导入您选择的成交截图。</string>
+  <key>NSScreenCaptureUsageDescription</key><string>虚拟日记需要截取您框选的屏幕区域以识别现货成交截图。</string>
 </dict></plist>
 PLIST
 codesign --force --sign - "$stage/虚拟日记.app"
-pkgbuild --root "$stage" --identifier local.btc.desktop.quote --version "$VERSION" \
+pkgbuild --analyze --root "$stage" "$plist"
+/usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "$plist"
+pkgbuild --root "$stage" --component-plist "$plist" --identifier local.btc.desktop.quote --version "$VERSION" \
     --install-location /Applications "dist/虚拟日记-macOS-安装包.pkg"

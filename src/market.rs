@@ -842,9 +842,10 @@ pub fn start(
                 (Period::Hour, 3_u64),
                 (Period::FourHours, 6_u64),
                 (Period::Day, 10_u64),
+                (Period::Week, 30_u64),
             ];
             let mut previous = (String::new(), String::new());
-            let mut next_at = [Instant::now(); 3];
+            let mut next_at = [Instant::now(); 4];
             while !stop.load(Ordering::Relaxed) {
                 let key = {
                     let choice = lock_mut(&selection);
@@ -856,7 +857,7 @@ pub fn start(
                     (req.clone(), choice.chart_asset.clone())
                 };
                 if key != previous {
-                    next_at = [Instant::now(); 3];
+                    next_at = [Instant::now(); 4];
                     previous = key.clone();
                 }
                 let now = Instant::now();
@@ -874,7 +875,8 @@ pub fn start(
                         for market in std::iter::once(key.0.as_str())
                             .chain(EXCHANGES.into_iter().filter(|m| *m != key.0))
                         {
-                            let bars = candle_window(&agent, market, &key.1, period, 120, 1, 1);
+                            let limit = if period == Period::Week { 240 } else { 120 };
+                            let bars = candle_window(&agent, market, &key.1, period, limit, 1, 1);
                             if bars.len() >= 2 {
                                 let now_ms = Utc::now().timestamp_millis();
                                 reading = crate::wyckoff::read_live(&bars, period.duration_ms(), now_ms);
