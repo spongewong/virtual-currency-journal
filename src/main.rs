@@ -1073,19 +1073,39 @@ struct WyckoffSnapshot {
 }
 
 type ChartPlanKey = (String, Period, Option<(usize, i64)>, bool);
+type GeminiBgOutput = Result<
+    (
+        Vec<market::Candle>,
+        String,
+        calibration::CalibrationProposal,
+        analysis::AiEvolveReply,
+    ),
+    String,
+>;
 
 struct GeminiEvolveJob {
+    slot: usize,
     asset: String,
     period: String,
-    bars: Vec<market::Candle>,
+    period_enum: Period,
     use_log: bool,
     auto_apply: bool,
-    rx: mpsc::Receiver<Result<analysis::GeminiEvolveReply, &'static str>>,
+    rx: mpsc::Receiver<GeminiBgOutput>,
+}
+
+struct DeepHistoryJob {
+    slot: usize,
+    asset: String,
+    period: Period,
+    rx: mpsc::Receiver<Option<(String, Vec<market::Candle>)>>,
 }
 
 struct Diary {
     purchase: Option<purchase::Dialog>,
     wyckoff: [Option<WyckoffSnapshot>; 5],
+    chart_history_cache: HashMap<(String, &'static str), (String, Vec<market::Candle>)>,
+    deep_fetch_pending: Option<DeepHistoryJob>,
+    deep_fetch_attempted: HashMap<(String, &'static str), Instant>,
     chart_plan_cache_key: Option<ChartPlanKey>,
     chart_plan_cache: Option<resonance::TradePlan>,
     ledger: calibration::StrategyLedger,
@@ -1094,6 +1114,7 @@ struct Diary {
     calibration_proposal: Option<calibration::CalibrationProposal>,
     calibration_status: Option<String>,
     gemini_evolve_pending: Option<GeminiEvolveJob>,
+    evolve_provider: analysis::Provider,
     gemini_model: String,
     pending_auto_gemini_slot: Option<usize>,
     last_auto_gemini_stamp: i64,
@@ -1276,9 +1297,21 @@ impl Diary {
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let rx = market::start(selection.clone(), stop.clone(), ctx.clone());
+        let default_evolve_provider = if analysis::Provider::Gemini.env_key().is_some() {
+            analysis::Provider::Gemini
+        } else if analysis::Provider::DeepSeek.env_key().is_some() {
+            analysis::Provider::DeepSeek
+        } else if analysis::Provider::OpenAI.env_key().is_some() {
+            analysis::Provider::OpenAI
+        } else {
+            analysis::Provider::Gemini
+        };
         Self {
             purchase: None,
             wyckoff: [None, None, None, None, None],
+            chart_history_cache: HashMap::new(),
+            deep_fetch_pending: None,
+            deep_fetch_attempted: HashMap::new(),
             chart_plan_cache_key: None,
             chart_plan_cache: None,
             ledger: calibration::StrategyLedger::load(),
@@ -1287,7 +1320,8 @@ impl Diary {
             calibration_proposal: None,
             calibration_status: None,
             gemini_evolve_pending: None,
-            gemini_model: analysis::Provider::Gemini.default_model().into(),
+            evolve_provider: default_evolve_provider,
+            gemini_model: default_evolve_provider.default_model().into(),
             pending_auto_gemini_slot: None,
             last_auto_gemini_stamp: 0,
             derivatives: HashMap::new(),
@@ -1401,13 +1435,13 @@ impl Diary {
             }
             Event::Wyckoff {
                 asset,
-                requested,
                 index,
                 period,
                 source,
                 mut bars,
                 mut reading,
-            } if asset == self.chart_asset && requested == self.wyckoff_market() => {
+            } if asset == self.chart_asset && !bars.is_empty() => {
+                let requested = self.wyckoff_market().to_owned();
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 if let (Some(live_price), Some(last)) = (
                     self.quotes.get(&asset).map(|q| q.price),
@@ -1417,6 +1451,17 @@ impl Diary {
                     last.high = last.high.max(live_price);
                     last.low = last.low.min(live_price);
                     reading = wyckoff::read_live(&bars, period.duration_ms(), now_ms);
+                }
+                if bars.len() >= 20 {
+                    let cache_key = (asset.clone(), period.id());
+                    let replace = self
+                        .chart_history_cache
+                        .get(&cache_key)
+                        .is_none_or(|(_, old)| bars.len() >= old.len());
+                    if replace {
+                        self.chart_history_cache
+                            .insert(cache_key, (source.clone(), bars.clone()));
+                    }
                 }
                 if index < self.wyckoff.len() {
                     let closed_len = bars.len().saturating_sub(1);
@@ -1503,7 +1548,13 @@ impl Diary {
                         &self.actual
                     } =>
             {
-                self.chart.update(source, candles);
+                self.chart.update(source.clone(), candles);
+                if self.chart.candles().len() >= 20 {
+                    self.chart_history_cache.insert(
+                        (asset, self.chart_period.id()),
+                        (source, self.chart.candles().to_vec()),
+                    );
+                }
             }
             _ => {}
         }
@@ -1896,6 +1947,13 @@ impl Diary {
             _ => 0,
         };
         self.chart.clear();
+        if let Some((src, cached)) = self
+            .chart_history_cache
+            .get(&(self.chart_asset.clone(), period.id()))
+            .cloned()
+        {
+            self.chart.update(src, cached);
+        }
         {
             let mut selection = lock_mut(&self.selection);
             selection.chart_period = period;
@@ -2063,6 +2121,12 @@ impl Diary {
         let quote = (self.actual == self.chart.source())
             .then(|| self.quotes.get(&self.chart_asset))
             .flatten();
+        let hist_count = self.chart.candles().len();
+        let hist_note = if hist_count >= 20 {
+            format!(" · 历史 {hist_count} 根")
+        } else {
+            String::new()
+        };
         let status = if let Some(error) = &self.chart_error {
             error.clone()
         } else if self.chart.source().is_empty() {
@@ -2075,7 +2139,7 @@ impl Diary {
             )
         } else if let Some(quote) = quote {
             format!(
-                "{} · {} · 24h {:+.2}% · 高 {} · 低 {}",
+                "{} · {} · 24h {:+.2}% · 高 {} · 低 {}{hist_note}",
                 period.label(),
                 self.chart.source(),
                 quote.change,
@@ -2083,7 +2147,7 @@ impl Diary {
                 chart::price(quote.low)
             )
         } else {
-            format!("{} K 线 · {}", period.label(), self.chart.source())
+            format!("{} K 线 · {}{hist_note}", period.label(), self.chart.source())
         };
         let status_painter =
             canvas
@@ -5953,13 +6017,161 @@ impl Diary {
     }
 
     fn gemini_api_key(&self) -> Option<String> {
-        analysis::Provider::Gemini
-            .env_key()
-            .map(|(_, v)| v)
-            .or_else(|| {
-                let k = self.analysis.gemini_key.trim();
-                (!k.is_empty()).then(|| k.to_owned())
-            })
+        let provider = self.evolve_provider;
+        provider.env_key().map(|(_, v)| v).or_else(|| {
+            let k = self.analysis.key_for(provider).trim();
+            (!k.is_empty()).then(|| k.to_owned())
+        })
+    }
+
+    fn slot_to_period(idx: usize) -> Period {
+        match idx.min(4) {
+            0 => Period::Hour,
+            1 => Period::FourHours,
+            2 => Period::Day,
+            3 => Period::Week,
+            _ => Period::Month,
+        }
+    }
+
+    /// Picks the deepest valid historical candle series for `slot` (`1H/4H/日K/周K/月K`)
+    /// across live K-line chart (up to 1000 bars), persistent in-memory K-line history cache,
+    /// and multi-period Wyckoff snapshots — never drops valid candles on transient exchange failover.
+    fn best_bars_for_slot(&self, idx: usize) -> Vec<market::Candle> {
+        let idx = idx.min(4);
+        let period = Self::slot_to_period(idx);
+        let mut best: &[market::Candle] = &[];
+        if self.chart_period == period && self.chart.candles().len() > best.len() {
+            best = self.chart.candles();
+        }
+        if let Some((_, cached)) = self
+            .chart_history_cache
+            .get(&(self.chart_asset.clone(), period.id()))
+        {
+            if cached.len() > best.len() {
+                best = cached.as_slice();
+            }
+        }
+        if let Some(snap) = self.wyckoff[idx]
+            .as_ref()
+            .filter(|s| s.asset == self.chart_asset && s.bars.len() > best.len())
+        {
+            best = snap.bars.as_slice();
+        }
+        best.to_vec()
+    }
+
+    fn store_deep_bars(&mut self, slot: usize, asset: &str, period: Period, source: String, bars: Vec<market::Candle>) {
+        if bars.len() < 2 {
+            return;
+        }
+        let cache_key = (asset.to_owned(), period.id());
+        let replace_cache = self
+            .chart_history_cache
+            .get(&cache_key)
+            .is_none_or(|(_, old)| bars.len() >= old.len());
+        if replace_cache {
+            self.chart_history_cache
+                .insert(cache_key, (source.clone(), bars.clone()));
+        }
+        if asset == self.chart_asset && self.chart_period == period && bars.len() > self.chart.candles().len() {
+            self.chart.update(source.clone(), bars.clone());
+        }
+        if asset == self.chart_asset && slot < self.wyckoff.len() {
+            let need_update = self.wyckoff[slot]
+                .as_ref()
+                .is_none_or(|s| s.asset != asset || bars.len() > s.bars.len());
+            if need_update {
+                let now_ms = chrono::Utc::now().timestamp_millis();
+                let reading = wyckoff::read_live(&bars, period.duration_ms(), now_ms);
+                let closed_len = bars.len().saturating_sub(1);
+                let closed_stamp = closed_len
+                    .checked_sub(1)
+                    .and_then(|i| bars.get(i))
+                    .map_or(0, |b| b.stamp);
+                let bt_key = (closed_len, closed_stamp);
+                let lbl = ["1H", "4H", "日K", "周K", "月K"][slot];
+                let backtest = resonance::backtest_recent(&bars, slot >= 2 || self.chart_log_scale, lbl);
+                self.wyckoff[slot] = Some(WyckoffSnapshot {
+                    asset: asset.to_owned(),
+                    requested: self.wyckoff_market().to_owned(),
+                    period,
+                    source,
+                    bars,
+                    reading,
+                    resonance: None,
+                    backtest,
+                    backtest_key: bt_key,
+                    received: Instant::now(),
+                    updated_stamp: now_ms,
+                });
+                self.recompute_resonance();
+            }
+        }
+    }
+
+    fn launch_deep_history_fetch(&mut self, ctx: &egui::Context, idx: usize) {
+        let idx = idx.min(4);
+        if self.chart_asset.is_empty() || self.chart_asset == "USDT" {
+            return;
+        }
+        if self
+            .deep_fetch_pending
+            .as_ref()
+            .is_some_and(|j| j.slot == idx && j.asset == self.chart_asset)
+        {
+            return;
+        }
+        let period = Self::slot_to_period(idx);
+        let asset = self.chart_asset.clone();
+        self.deep_fetch_attempted
+            .insert((asset.clone(), period.id()), Instant::now());
+        let preferred = self.wyckoff_market().to_owned();
+        let (tx, rx) = mpsc::channel();
+        let ctx_bg = ctx.clone();
+        self.deep_fetch_pending = Some(DeepHistoryJob {
+            slot: idx,
+            asset: asset.clone(),
+            period,
+            rx,
+        });
+        std::thread::spawn(move || {
+            let res = market::fetch_deep_history(&preferred, &asset, period);
+            let _ = tx.send(res);
+            ctx_bg.request_repaint();
+        });
+    }
+
+    fn poll_deep_history_fetch(&mut self) {
+        let Some(ref job) = self.deep_fetch_pending else {
+            return;
+        };
+        let done = match job.rx.try_recv() {
+            Ok(res) => Some(res),
+            Err(mpsc::TryRecvError::Disconnected) => Some(None),
+            Err(mpsc::TryRecvError::Empty) => None,
+        };
+        let Some(result) = done else {
+            return;
+        };
+        let Some(job) = self.deep_fetch_pending.take() else {
+            return;
+        };
+        if let Some((source, bars)) = result {
+            let count = bars.len();
+            self.store_deep_bars(job.slot, &job.asset, job.period, source, bars);
+            if self.calibration_open
+                && self.calibration_period_idx.min(4) == job.slot
+                && self.chart_asset == job.asset
+            {
+                self.run_calibration_for_slot(job.slot);
+                let lbl = ["1H", "4H", "日K", "周K", "月K"][job.slot];
+                self.calibration_status = Some(format!(
+                    "✓ 已拉取 {} {lbl} 深度历史 K 线（共 {count} 根），已刷新样本外盲测数据",
+                    job.asset
+                ));
+            }
+        }
     }
 
     fn launch_gemini_evolution(&mut self, ctx: &egui::Context, idx: usize, auto_apply: bool) {
@@ -5972,67 +6184,96 @@ impl Diary {
         if self.gemini_evolve_pending.is_some() {
             return;
         }
+        let provider = self.evolve_provider;
+        let p_name = provider.short_label();
         let Some(key) = self.gemini_api_key() else {
-            self.calibration_status =
-                Some("请先在下方输入 Gemini API 密钥（或设置环境变量 GEMINI_API_KEY）。".into());
-            return;
-        };
-        let idx = idx.min(4);
-        let lbl = ["1H", "4H", "日K", "周K", "月K"][idx];
-        let market = self.wyckoff_market();
-        let bars: Vec<market::Candle> = self.wyckoff[idx]
-            .as_ref()
-            .filter(|s| s.asset == self.chart_asset && s.requested == market)
-            .map(|s| s.bars.clone())
-            .or_else(|| {
-                let matches_chart = calibration::period_slot_label(self.chart_period) == lbl;
-                (matches_chart && !self.chart.candles().is_empty())
-                    .then(|| self.chart.candles().to_vec())
-            })
-            .unwrap_or_default();
-        if bars.len() < 56 || self.chart_asset.is_empty() || self.chart_asset == "USDT" {
             self.calibration_status = Some(format!(
-                "当前 {lbl} 历史 K 线不足（{} 根，需 ≥ 56 根才能送入样本外法庭验证）。",
-                bars.len()
+                "请先在下方输入 {p_name} API 密钥（或设置对应环境变量）。"
             ));
             return;
+        };
+        if self.chart_asset.is_empty() || self.chart_asset == "USDT" {
+            self.calibration_status = Some("请先选择一个现货币种（如 BTC / ETH / SOL）。".into());
+            return;
         }
+        let idx = idx.min(4);
+        let lbl = ["1H", "4H", "日K", "周K", "月K"][idx];
+        let period_enum = Self::slot_to_period(idx);
+        let local_bars = self.best_bars_for_slot(idx);
+        let need_deep_fetch = local_bars.len() < 200;
         let use_log = idx >= 2 || self.chart_log_scale;
-        let prop = calibration::run_walk_forward_calibration(
-            &self.chart_asset,
-            lbl,
-            &bars,
-            use_log,
-            &self.ledger,
-        );
-        self.calibration_proposal = Some(prop.clone());
         let active_prof = self.ledger.active_profile(&self.chart_asset, lbl);
-        let dossier = calibration::build_gemini_dossier(
-            &self.chart_asset,
-            lbl,
-            &prop,
-            active_prof,
-            &self.ledger,
-        );
+        let ledger_snapshot = self.ledger.clone();
+        let preferred_market = self.wyckoff_market().to_owned();
         let model = self.gemini_model.clone();
         let (tx, rx) = mpsc::channel();
         let ctx_bg = ctx.clone();
         let asset_name = self.chart_asset.clone();
         let period_name = lbl.to_owned();
+
         self.gemini_evolve_pending = Some(GeminiEvolveJob {
+            slot: idx,
             asset: asset_name.clone(),
             period: period_name.clone(),
-            bars,
+            period_enum,
             use_log,
             auto_apply,
             rx,
         });
-        self.calibration_status = Some(format!(
-            "🧠 正在唤醒 {model} 读取本地验证账本与历史记忆，对 {asset_name} {period_name} 进行自我鞭策与策略进化…"
-        ));
+        self.calibration_status = Some(if need_deep_fetch {
+            format!(
+                "📡 本地 {period_name} 仅 {} 根，正在自动拉取深度历史 K 线（最多1000根）并唤醒 {p_name} ({model}) 对 {asset_name} 进行自我鞭策与盲测进化…",
+                local_bars.len()
+            )
+        } else {
+            format!(
+                "🧠 正在基于 {} 根有效 {period_name} K 线唤醒 {p_name} ({model})，对 {asset_name} 进行自我鞭策与策略进化…",
+                local_bars.len()
+            )
+        });
+
         std::thread::spawn(move || {
-            let res = analysis::gemini_evolve_strategy(&model, &key, &dossier);
-            let _ = tx.send(res);
+            let outcome: GeminiBgOutput = (|| {
+                let (bars, source) = if need_deep_fetch {
+                    if let Some((src, deep)) =
+                        market::fetch_deep_history(&preferred_market, &asset_name, period_enum)
+                    {
+                        if deep.len() > local_bars.len() {
+                            (deep, src)
+                        } else {
+                            (local_bars, preferred_market.clone())
+                        }
+                    } else {
+                        (local_bars, preferred_market.clone())
+                    }
+                } else {
+                    (local_bars, preferred_market.clone())
+                };
+                if bars.len() < 56 {
+                    return Err(format!(
+                        "交易所当前仅返回 {} 根 {period_name} 历史 K 线（需 ≥ 56 根才能拆分样本外法庭，请检查网络或切换其他周期）。",
+                        bars.len()
+                    ));
+                }
+                let prop = calibration::run_walk_forward_calibration(
+                    &asset_name,
+                    &period_name,
+                    &bars,
+                    use_log,
+                    &ledger_snapshot,
+                );
+                let dossier = calibration::build_gemini_dossier(
+                    &asset_name,
+                    &period_name,
+                    &prop,
+                    active_prof,
+                    &ledger_snapshot,
+                );
+                let reply = analysis::evolve_strategy(provider, &model, &key, &dossier)
+                    .map_err(str::to_owned)?;
+                Ok((bars, source, prop, reply))
+            })();
+            let _ = tx.send(outcome);
             ctx_bg.request_repaint();
         });
     }
@@ -6043,7 +6284,7 @@ impl Diary {
         };
         let done = match job.rx.try_recv() {
             Ok(res) => Some(res),
-            Err(mpsc::TryRecvError::Disconnected) => Some(Err("Gemini 进化请求已中断。")),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("Gemini 进化请求已中断。".into())),
             Err(mpsc::TryRecvError::Empty) => None,
         };
         let Some(result) = done else {
@@ -6053,11 +6294,16 @@ impl Diary {
             return;
         };
         match result {
-            Ok(reply) => {
+            Ok((bars, source, prop, reply)) => {
+                let bar_count = bars.len();
+                self.store_deep_bars(job.slot, &job.asset, job.period_enum, source, bars.clone());
+                if self.calibration_period_idx.min(4) == job.slot && self.chart_asset == job.asset {
+                    self.calibration_proposal = Some(prop);
+                }
                 match calibration::parse_and_judge_gemini_reply(
                     &job.asset,
                     &job.period,
-                    &job.bars,
+                    &bars,
                     job.use_log,
                     &reply,
                     &mut self.ledger,
@@ -6070,22 +6316,22 @@ impl Diary {
                         let terminated_now = !self.ledger.survival.can_fund_gemini();
                         self.calibration_status = Some(if terminated_now {
                             format!(
-                                "☠ Gen #{} 完成：{}｜供养金已耗尽（$0.00），系统已终止 Gemini 供养！",
+                                "☠ Gen #{} 完成（基于 {bar_count} 根K线）：{}｜供养金已耗尽（$0.00），系统已终止 Gemini 供养！",
                                 ev.generation, ev.verdict_note
                             )
                         } else if ev.applied {
                             format!(
-                                "✓ Gen #{} 盲测胜出并自动上线：{}｜剩余供养金 ${:.2}",
+                                "✓ Gen #{} 盲测胜出并自动上线（基于 {bar_count} 根K线）：{}｜剩余供养金 ${:.2}",
                                 ev.generation, ev.verdict_note, ev.balance_after_usd
                             )
                         } else if ev.verdict_passed {
                             format!(
-                                "✓ Gen #{} 通过样本外法庭验证：{}｜点「采纳此代提案」立即生效（剩余 ${:.2}）",
+                                "✓ Gen #{} 通过样本外法庭验证（基于 {bar_count} 根K线）：{}｜点「采纳此代提案」立即生效（剩余 ${:.2}）",
                                 ev.generation, ev.verdict_note, ev.balance_after_usd
                             )
                         } else {
                             format!(
-                                "⚖ Gen #{} 已被样本外法庭打回：{}｜扣代谢费后剩余 ${:.2}",
+                                "⚖ Gen #{} 已被样本外法庭打回（基于 {bar_count} 根K线）：{}｜扣代谢费后剩余 ${:.2}",
                                 ev.generation, ev.verdict_note, ev.balance_after_usd
                             )
                         });
@@ -6117,17 +6363,7 @@ impl Diary {
     fn run_calibration_for_slot(&mut self, idx: usize) {
         let idx = idx.min(4);
         let lbl = ["1H", "4H", "日K", "周K", "月K"][idx];
-        let market = self.wyckoff_market();
-        let bars: Vec<market::Candle> = self.wyckoff[idx]
-            .as_ref()
-            .filter(|s| s.asset == self.chart_asset && s.requested == market)
-            .map(|s| s.bars.clone())
-            .or_else(|| {
-                let matches_chart = calibration::period_slot_label(self.chart_period) == lbl;
-                (matches_chart && !self.chart.candles().is_empty())
-                    .then(|| self.chart.candles().to_vec())
-            })
-            .unwrap_or_default();
+        let bars = self.best_bars_for_slot(idx);
         if bars.is_empty() || self.chart_asset.is_empty() || self.chart_asset == "USDT" {
             self.calibration_proposal = None;
             return;
@@ -6162,25 +6398,39 @@ impl Diary {
         let mut want_clear_settled = false;
         let mut want_gemini_evolve = false;
         let mut want_revive = false;
+        let mut want_deep_fetch = false;
         let mut want_adopt_gen: Option<usize> = None;
         let mut auto_cal = self.ledger.auto_calibrate;
         let mut auto_gemini = self.ledger.survival.auto_gemini_evolve;
+        let avail_bars = self.best_bars_for_slot(selected_idx).len();
+        let fetching_deep = self.deep_fetch_pending.is_some();
+        let period_id = Self::slot_to_period(selected_idx).id();
+        let auto_fetch_cool = self
+            .deep_fetch_attempted
+            .get(&(asset.clone(), period_id))
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(120));
+        if avail_bars < 200
+            && !fetching_deep
+            && !auto_fetch_cool
+            && !asset.is_empty()
+            && asset != "USDT"
+        {
+            self.launch_deep_history_fetch(ctx, selected_idx);
+        }
         let survival = self.ledger.survival;
         let surv_state = survival.state();
         let can_fund = survival.can_fund_gemini();
         let gemini_busy = self.gemini_evolve_pending.is_some();
-        let env_gemini = analysis::Provider::Gemini.env_key().map(|(n, _)| n);
-        let has_gemini_key = env_gemini.is_some() || !self.analysis.gemini_key.trim().is_empty();
 
         let popup_act = Self::popup(
             &self.glass,
             ctx,
             "strategy calibration modal",
-            "Gemini AI 自养与策略盲测校准（本地验证闭环）",
+            "多 AI 自养与策略盲测校准（Gemini / DeepSeek / GPT）",
             "关闭",
             "运行本地盲测",
             |ui| {
-                // Featured Top Card: Gemini AI Self-Funding Survival Console
+                // Featured Top Card: Multi-AI Self-Funding Survival Console
                 let surv_color = match surv_state {
                     calibration::SurvivalState::Thriving => GAIN,
                     calibration::SurvivalState::Healthy => ACCENT_CYAN,
@@ -6196,7 +6446,7 @@ impl Diary {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "Gemini AI 自养生存池 · [{}]",
+                                    "AI 自养生存池 · [{}]",
                                     surv_state.label()
                                 ))
                                 .strong()
@@ -6240,7 +6490,7 @@ impl Diary {
                         if !can_fund {
                             ui.label(
                                 RichText::new(
-                                    "☠ 供养已终止：余额归零，软件已硬性锁死禁止继续消耗 Gemini 算力！需本地策略在实盘验证中重新赚回正盈利自动复活，或由你手动注入种子金。",
+                                    "☠ 供养已终止：余额归零，软件已硬性锁死禁止继续消耗 AI 算力！需本地策略在实盘验证中重新赚回正盈利自动复活，或由你手动注入种子金。",
                                 )
                                 .small()
                                 .strong()
@@ -6249,15 +6499,31 @@ impl Diary {
                         }
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
-                            egui::ComboBox::from_id_salt("gemini evolve model")
-                                .width(134.0)
+                            let mut chosen_provider = self.evolve_provider;
+                            for p in analysis::Provider::ALL {
+                                if ui
+                                    .selectable_label(chosen_provider == p, p.label())
+                                    .clicked()
+                                {
+                                    chosen_provider = p;
+                                }
+                            }
+                            if chosen_provider != self.evolve_provider {
+                                self.evolve_provider = chosen_provider;
+                                self.gemini_model = chosen_provider.default_model().into();
+                            }
+                            ui.separator();
+                            let cur_provider = self.evolve_provider;
+                            egui::ComboBox::from_id_salt("ai evolve model")
+                                .width(140.0)
                                 .selected_text(&self.gemini_model)
                                 .show_ui(ui, |ui| {
-                                    for &m in analysis::Provider::Gemini.models() {
+                                    for &m in cur_provider.models() {
                                         ui.selectable_value(&mut self.gemini_model, m.into(), m);
                                     }
                                 });
-                            if let Some(env_name) = env_gemini {
+                            let env_cur = cur_provider.env_key().map(|(n, _)| n);
+                            if let Some(env_name) = env_cur {
                                 ui.label(
                                     RichText::new(format!("✓ 环境变量 {env_name}"))
                                         .small()
@@ -6265,31 +6531,41 @@ impl Diary {
                                 );
                             } else {
                                 ui.add(
-                                    egui::TextEdit::singleline(&mut self.analysis.gemini_key)
-                                        .password(true)
-                                        .desired_width(170.0)
-                                        .hint_text("输入 Gemini API 密钥（仅内存）"),
+                                    egui::TextEdit::singleline(
+                                        self.analysis.key_for_mut(cur_provider),
+                                    )
+                                    .password(true)
+                                    .desired_width(172.0)
+                                    .hint_text(cur_provider.key_hint()),
                                 );
                             }
-                            let evolve_enabled =
-                                can_fund && !gemini_busy && has_gemini_key && !asset.is_empty() && asset != "USDT";
+                        });
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let cur_provider = self.evolve_provider;
+                            let cur_has_key = cur_provider.env_key().is_some()
+                                || !self.analysis.key_for(cur_provider).trim().is_empty();
+                            let p_short = cur_provider.short_label();
+                            let evolve_enabled = can_fund
+                                && !gemini_busy
+                                && cur_has_key
+                                && !asset.is_empty()
+                                && asset != "USDT";
+                            let evolve_label = if gemini_busy {
+                                format!("{p_short} 反思进化中…")
+                            } else if !can_fund {
+                                "☠ 已断供（锁定）".to_owned()
+                            } else {
+                                format!("🧠 唤醒 {p_short} 自我诊断并优化")
+                            };
                             let evolve_btn = ui
-                                .add_enabled(
-                                    evolve_enabled,
-                                    primary_action(if gemini_busy {
-                                        "Gemini 反思进化中…"
-                                    } else if !can_fund {
-                                        "☠ 已断供（锁定）"
-                                    } else {
-                                        "🧠 唤醒 Gemini 自我诊断并优化"
-                                    }),
-                                )
+                                .add_enabled(evolve_enabled, primary_action(&evolve_label))
                                 .on_hover_text(if !can_fund {
-                                    "供养金已归零，已终止供养！需策略赚回正盈利或点击右侧注资复活"
-                                } else if !has_gemini_key {
-                                    "请先输入 Gemini API 密钥或设置环境变量 GEMINI_API_KEY"
+                                    "供养金已归零，已终止供养！需策略赚回正盈利或点击右侧注资复活".to_owned()
+                                } else if !cur_has_key {
+                                    format!("请先输入 {p_short} API 密钥或设置对应环境变量")
                                 } else {
-                                    "将本地验证账本、MAE/MFE、错题与历代进化记忆发给 Gemini，令其自我鞭策并提出参数提案，由后35%样本外盲测法庭裁决（消耗 $0.25 代谢供养金）"
+                                    format!("将本地验证账本、MAE/MFE、错题与历代进化记忆发给 {p_short}，令其自我鞭策并提出参数提案，由后35%样本外盲测法庭裁决（消耗 $0.25 代谢供养金）")
                                 });
                             if evolve_btn.clicked() {
                                 want_gemini_evolve = true;
@@ -6302,13 +6578,13 @@ impl Diary {
                                 calibration::SurvivalState::Critical | calibration::SurvivalState::Terminated
                             ) && ui
                                 .add(action("注资复活 (+$5)"))
-                                .on_hover_text("人工向 Gemini 生存池注入 $5.00 种子算力金（复活次数将被记录）")
+                                .on_hover_text("人工向 AI 生存池注入 $5.00 种子算力金（复活次数将被记录）")
                                 .clicked()
                             {
                                 want_revive = true;
                             }
                         });
-                        ui.checkbox(&mut auto_gemini, "实盘结算后自动唤醒 Gemini 反思进化（每30分钟限频 · 断供自动停用）");
+                        ui.checkbox(&mut auto_gemini, "实盘结算后自动唤醒当前 AI 反思进化（每30分钟限频 · 断供自动停用）");
 
                         // Latest Gemini Self-Critique & OOS Courtroom Verdict
                         if let Some(ev) = self.ledger.evolutions.first() {
@@ -6415,6 +6691,32 @@ impl Diary {
                         }
                     }
                     ui.separator();
+                    let depth_col = if avail_bars >= 300 {
+                        GAIN
+                    } else if avail_bars >= 56 {
+                        ACCENT_AMBER
+                    } else {
+                        ACCENT_CYAN
+                    };
+                    ui.label(
+                        RichText::new(if fetching_deep {
+                            format!("正在拉取 {active_lbl} 深度K线…")
+                        } else {
+                            format!("有效K线：{avail_bars}根")
+                        })
+                        .small()
+                        .color(depth_col),
+                    );
+                    if !fetching_deep
+                        && avail_bars < 900
+                        && ui
+                            .add(action("拉取深度K线"))
+                            .on_hover_text("从交易所拉取最多 1000 根历史 K 线并缓存，供 K 线图与 AI 样本外盲测使用")
+                            .clicked()
+                    {
+                        want_deep_fetch = true;
+                    }
+                    ui.separator();
                     ui.checkbox(&mut auto_cal, "达标后自动温和校准")
                         .on_hover_text(
                             "开启后，每当某币种×周期新结算满5笔且总样本≥10笔时，自动跑样本外盲测；仅在严格跑赢默认基准且在护栏范围内时才平滑更新",
@@ -6491,8 +6793,8 @@ impl Diary {
                     ui.label(RichText::new(&prop.summary).color(sum_color));
                     ui.label(
                         RichText::new(format!(
-                            "样本分布：历史训练 {} 笔 · 最新盲测 {} 笔 · 本地实盘已结算 {} 笔",
-                            prop.sample_in, prop.sample_oos, prop.live_settled
+                            "分析深度：{} 根有效 K 线（前 65% 训练 {} 笔 · 后 35% 盲测 {} 笔 · 本地实盘已结算 {} 笔）",
+                            prop.bars_analyzed, prop.sample_in, prop.sample_oos, prop.live_settled
                         ))
                         .small()
                         .color(MUTED),
@@ -6688,6 +6990,12 @@ impl Diary {
             self.calibration_status = Some(format!(
                 "✓ 已向 Gemini 生存池注入 +$5.00 种子算力金（当前余额 ${:.2} · 第 {} 次复活）",
                 self.ledger.survival.balance_usd, self.ledger.survival.revive_count
+            ));
+        }
+        if want_deep_fetch {
+            self.launch_deep_history_fetch(ctx, selected_idx);
+            self.calibration_status = Some(format!(
+                "📡 正在从交易所拉取 {asset} {active_lbl} 深度历史 K 线（最多 1000 根）…"
             ));
         }
         if want_gemini_evolve {
@@ -7429,6 +7737,7 @@ impl eframe::App for Diary {
                     self.dashboard(ui, ctx);
                 }
             });
+        self.poll_deep_history_fetch();
         self.poll_gemini_evolution();
         if let Some(slot) = self.pending_auto_gemini_slot.take() {
             if self.ledger.survival.auto_gemini_evolve

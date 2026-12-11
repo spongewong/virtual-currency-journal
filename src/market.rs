@@ -64,7 +64,6 @@ pub enum Event {
     Fear(Option<(u8, String, i64)>),
     Wyckoff {
         asset: String,
-        requested: String,
         index: usize,
         period: Period,
         source: String,
@@ -96,7 +95,7 @@ const OKX: [&str; 2] = [
 const GATE: &str = "https://api.gateio.ws/api/v4";
 
 const DAY_MS: i64 = 86_400_000;
-const HISTORY_LIMIT: usize = 900;
+const HISTORY_LIMIT: usize = 1000;
 const RECENT_LIMIT: usize = 16;
 const CHART_REFRESH: Duration = Duration::from_secs(1);
 
@@ -753,14 +752,38 @@ fn fetch_candles(
         period,
         limit,
         if extended {
-            9
+            10
         } else if full_history {
-            3
+            4
         } else {
             1
         },
         if extended { 3 } else { 1 },
     )
+}
+
+/// On-demand deep historical candle loader (up to 1000 bars across Binance/OKX/Gate failover)
+/// for K-line chart & Walk-Forward AI self-verification.
+pub fn fetch_deep_history(
+    preferred: &str,
+    asset: &str,
+    period: Period,
+) -> Option<(String, Vec<Candle>)> {
+    if asset.is_empty() || asset == "USDT" {
+        return None;
+    }
+    let agent = agent();
+    for market in std::iter::once(preferred)
+        .chain(EXCHANGES.into_iter().filter(|m| *m != preferred))
+        .filter(|m| period.interval(m).is_some())
+    {
+        let raw = fetch_candles(&agent, market, asset, period, true);
+        let bars = period.aggregate(raw);
+        if bars.len() >= 2 {
+            return Some((market.into(), bars));
+        }
+    }
+    None
 }
 
 #[derive(Default)]
@@ -1045,6 +1068,60 @@ pub fn start(
                     previous = key.clone();
                 }
                 let now = Instant::now();
+                // Fetch 5-period K-lines FIRST so 1H/4H/日K/周K/月K are ready immediately on startup
+                // (never blocked behind derivatives endpoints, and never overwrite good cache with 0 bars).
+                for (index, (period, refresh_secs)) in periods.into_iter().enumerate() {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if now < next_at[index] {
+                        continue;
+                    }
+                    if !key.1.is_empty() && key.1 != "USDT" {
+                        let mut source = String::new();
+                        let mut found_bars = Vec::new();
+                        let mut reading = crate::wyckoff::read(&[]);
+                        for market in std::iter::once(key.0.as_str())
+                            .chain(EXCHANGES.into_iter().filter(|m| *m != key.0))
+                        {
+                            let (limit, okx_pages) = match period {
+                                Period::Hour | Period::FourHours | Period::Day => (600, 2),
+                                Period::Week => (300, 2),
+                                Period::Month => (150, 1),
+                                _ => (240, 1),
+                            };
+                            let bars = candle_window(&agent, market, &key.1, period, limit, okx_pages, 1);
+                            if bars.len() >= 2 {
+                                let now_ms = Utc::now().timestamp_millis();
+                                reading = crate::wyckoff::read_live(&bars, period.duration_ms(), now_ms);
+                                source = market.into();
+                                found_bars = bars;
+                                break;
+                            }
+                        }
+                        next_at[index] = Instant::now()
+                            + Duration::from_secs(if source.is_empty() { 5 } else { refresh_secs });
+                        if !source.is_empty()
+                            && !found_bars.is_empty()
+                            && !emit(
+                                &tx,
+                                &ctx,
+                                Event::Wyckoff {
+                                    asset: key.1.clone(),
+                                    index,
+                                    period,
+                                    source,
+                                    bars: found_bars,
+                                    reading,
+                                },
+                            )
+                        {
+                            return;
+                        }
+                    } else {
+                        next_at[index] = Instant::now() + Duration::from_secs(10);
+                    }
+                }
                 if now >= next_deriv {
                     if !key.1.is_empty() && key.1 != "USDT" {
                         if let Some(snapshot) = fetch_derivatives(&agent, &key.0, &key.1) {
@@ -1064,55 +1141,6 @@ pub fn start(
                         }
                     } else {
                         next_deriv = Instant::now() + Duration::from_secs(15);
-                    }
-                }
-                for (index, (period, refresh_secs)) in periods.into_iter().enumerate() {
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if now < next_at[index] {
-                        continue;
-                    }
-                    if !key.1.is_empty() && key.1 != "USDT" {
-                        let mut source = String::new();
-                        let mut found_bars = Vec::new();
-                        let mut reading = crate::wyckoff::read(&[]);
-                        for market in std::iter::once(key.0.as_str())
-                            .chain(EXCHANGES.into_iter().filter(|m| *m != key.0))
-                        {
-                            let limit = match period {
-                                Period::Week => 240,
-                                Period::Day => 180,
-                                _ => 120,
-                            };
-                            let bars = candle_window(&agent, market, &key.1, period, limit, 1, 1);
-                            if bars.len() >= 2 {
-                                let now_ms = Utc::now().timestamp_millis();
-                                reading = crate::wyckoff::read_live(&bars, period.duration_ms(), now_ms);
-                                source = market.into();
-                                found_bars = bars;
-                                break;
-                            }
-                        }
-                        next_at[index] = Instant::now()
-                            + Duration::from_secs(if source.is_empty() { 5 } else { refresh_secs });
-                        if !emit(
-                            &tx,
-                            &ctx,
-                            Event::Wyckoff {
-                                asset: key.1.clone(),
-                                requested: key.0.clone(),
-                                index,
-                                period,
-                                source,
-                                bars: found_bars,
-                                reading,
-                            },
-                        ) {
-                            return;
-                        }
-                    } else {
-                        next_at[index] = Instant::now() + Duration::from_secs(10);
                     }
                 }
                 thread::sleep(Duration::from_millis(200));

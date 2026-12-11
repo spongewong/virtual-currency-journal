@@ -136,8 +136,8 @@ impl SurvivalAccount {
         }
     }
 
-    /// Charges metabolic survival cost + actual estimated Gemini API cost when Gemini runs an evolution cycle.
-    pub fn charge_gemini_thought(&mut self, usage: &analysis::GeminiUsage, accepted: bool) {
+    /// Charges metabolic survival cost + actual estimated AI API cost when an AI runs an evolution cycle.
+    pub fn charge_gemini_thought(&mut self, usage: &analysis::AiUsage, accepted: bool) {
         let burn = self.think_cost_usd + usage.est_api_cost_usd;
         self.balance_usd = (self.balance_usd - burn).max(0.0);
         self.total_metabolic_burn_usd += self.think_cost_usd;
@@ -634,6 +634,7 @@ pub struct FactorStat {
 pub struct CalibrationProposal {
     pub asset: String,
     pub period: String,
+    pub bars_analyzed: u16,
     pub sample_in: u16,
     pub sample_oos: u16,
     pub live_settled: u16,
@@ -1316,6 +1317,7 @@ fn simulate_slice(
     let mut trades = Vec::new();
     let mut t = start_idx.max(36);
     let stop_at = end_idx.min(n.saturating_sub(4));
+    let scan_step = if stop_at.saturating_sub(t) > 220 { 3 } else { 2 };
     while t < stop_at {
         let prefix = &raw[..=t];
         let wy = wyckoff::read(prefix);
@@ -1411,7 +1413,7 @@ fn simulate_slice(
                 }
             }
         }
-        t += 2;
+        t += scan_step;
     }
     trades
 }
@@ -1477,6 +1479,7 @@ pub fn run_walk_forward_calibration(
         return CalibrationProposal {
             asset: asset.to_owned(),
             period: period.to_owned(),
+            bars_analyzed: n.min(u16::MAX as usize) as u16,
             sample_in: 0,
             sample_oos: 0,
             live_settled,
@@ -1490,9 +1493,10 @@ pub fn run_walk_forward_calibration(
         };
     }
 
-    let start = n.saturating_sub(180).max(36);
+    let start = n.saturating_sub(520).max(36);
     let span = n.saturating_sub(start);
     let split = (start + (span * 65 / 100)).min(n.saturating_sub(12)).max(start + 12);
+    let bars_analyzed = n.min(520).min(u16::MAX as usize) as u16;
 
     // 1) In-Sample diagnostics (first 65% + live settled ledger records)
     let mut in_trades = simulate_slice(raw, start, split, use_log, period, None);
@@ -1676,6 +1680,7 @@ pub fn run_walk_forward_calibration(
     CalibrationProposal {
         asset: asset.to_owned(),
         period: period.to_owned(),
+        bars_analyzed,
         sample_in: in_metrics.total,
         sample_oos: baseline_oos.total,
         live_settled,
@@ -1829,6 +1834,7 @@ pub fn build_gemini_dossier(
             },
         },
         "walk_forward_diagnostics": {
+            "bars_analyzed": proposal.bars_analyzed,
             "in_sample_trades": proposal.sample_in,
             "oos_trades": proposal.sample_oos,
             "live_settled_trades": proposal.live_settled,
@@ -1876,7 +1882,7 @@ pub fn parse_and_judge_gemini_reply(
     period: &str,
     raw_bars: &[Candle],
     use_log: bool,
-    reply: &analysis::GeminiEvolveReply,
+    reply: &analysis::AiEvolveReply,
     ledger: &mut StrategyLedger,
     auto_apply_if_passed: bool,
 ) -> Result<EvolutionRecord, String> {
@@ -1906,10 +1912,10 @@ pub fn parse_and_judge_gemini_reply(
     }
     .sanitize();
 
-    // Out-of-Sample Walk-Forward Courtroom (strict last 35% blind test!)
+    // Out-of-Sample Walk-Forward Courtroom (strict last 35% blind test over up to 520 bars!)
     let n = raw_bars.len();
     let (baseline_oos, gemini_oos, verdict_passed, verdict_note) = if n >= 56 {
-        let start = n.saturating_sub(180).max(36);
+        let start = n.saturating_sub(520).max(36);
         let span = n.saturating_sub(start);
         let split = (start + (span * 65 / 100)).min(n.saturating_sub(12)).max(start + 12);
         let base_trades = simulate_slice(raw_bars, split, n, use_log, period, None);
@@ -2223,14 +2229,19 @@ mod tests {
         let dossier = build_gemini_dossier("BTC", "4H", &prop, None, &ledger);
         assert!(dossier.contains("survival_telemetry") && dossier.contains("walk_forward_diagnostics"));
 
-        let fake_reply = analysis::GeminiEvolveReply {
+        let fake_reply = analysis::AiEvolveReply {
             raw_json: "```json\n{\"diagnosis\":\"近期插针较多，止损略紧\",\"self_critique\":\"供养金有限，必须严守1.5以上盈亏比\",\"proposal\":{\"sl_buffer_mult\":9.0,\"t1_mult\":1.05,\"pillar_weights\":[1.15,1.0,0.85],\"min_rr\":0.9,\"confidence_tier\":\"standard\"},\"expected_improvement\":\"减少扫损\",\"next_rule_hint\":\"耐心等回踩分批买\"}\n```".into(),
-            usage: analysis::GeminiUsage {
+            usage: analysis::AiUsage {
                 prompt_tokens: 1_200,
                 output_tokens: 350,
-                est_api_cost_usd: analysis::estimate_gemini_cost_usd("gemini-2.5-flash", 1_200, 350),
+                est_api_cost_usd: analysis::estimate_ai_cost_usd(
+                    analysis::Provider::DeepSeek,
+                    "deepseek-chat",
+                    1_200,
+                    350,
+                ),
             },
-            model: "gemini-2.5-flash".into(),
+            model: "DeepSeek/deepseek-chat".into(),
         };
         let bal_before = ledger.survival.balance_usd;
         let ev = parse_and_judge_gemini_reply("BTC", "4H", &bars, false, &fake_reply, &mut ledger, false)

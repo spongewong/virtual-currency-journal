@@ -985,14 +985,14 @@ pub fn analyze_with_context(
     })
 }
 
-/// Fast rolling self-check backtest over the recent ~90 closed bars to measure
+/// Fast rolling self-check backtest over the recent ~180 closed bars to measure
 /// how accurately this asset + timeframe responded to our Two-Tier opportunities.
 pub fn backtest_recent(raw: &[Candle], use_log: bool, period: &str) -> BacktestStats {
     let n = raw.len();
     if n < 44 {
         return BacktestStats::default();
     }
-    let start = n.saturating_sub(96).max(36);
+    let start = n.saturating_sub(180).max(36);
     let end = n.saturating_sub(5);
     let mut stats = BacktestStats::default();
     let mut win_r_sum = 0.0_f64;

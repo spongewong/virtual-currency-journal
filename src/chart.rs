@@ -23,7 +23,7 @@ const CHANNEL_GOLD: Color32 = Color32::from_rgb(245, 196, 108);
 const PRZ_RED: Color32 = Color32::from_rgb(239, 68, 68);
 const PRZ_BLUE: Color32 = Color32::from_rgb(88, 156, 255);
 const MIN_BARS: usize = 12;
-const MAX_BARS: usize = 240;
+const MAX_BARS: usize = 480;
 const DEFAULT_BARS: usize = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

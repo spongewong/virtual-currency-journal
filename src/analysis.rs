@@ -46,23 +46,34 @@ impl Method {
 pub enum Provider {
     #[default]
     Gemini,
+    DeepSeek,
     OpenAI,
 }
 
 impl Provider {
-    pub const ALL: [Self; 2] = [Self::Gemini, Self::OpenAI];
+    pub const ALL: [Self; 3] = [Self::Gemini, Self::DeepSeek, Self::OpenAI];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Gemini => "Gemini",
-            Self::OpenAI => "OpenAI",
+            Self::DeepSeek => "DeepSeek",
+            Self::OpenAI => "GPT (OpenAI)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Gemini => "Gemini",
+            Self::DeepSeek => "DeepSeek",
+            Self::OpenAI => "GPT",
         }
     }
 
     pub fn models(self) -> &'static [&'static str] {
         match self {
             Self::Gemini => &["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
-            Self::OpenAI => &["gpt-5-mini", "gpt-4.1-mini"],
+            Self::DeepSeek => &["deepseek-chat", "deepseek-reasoner"],
+            Self::OpenAI => &["gpt-4.1-mini", "gpt-5-mini", "gpt-4.1", "gpt-4o-mini"],
         }
     }
 
@@ -73,6 +84,7 @@ impl Provider {
     pub fn env_key(self) -> Option<(&'static str, String)> {
         let names: &[&str] = match self {
             Self::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            Self::DeepSeek => &["DEEPSEEK_API_KEY"],
             Self::OpenAI => &["OPENAI_API_KEY"],
         };
         names.iter().find_map(|&name| {
@@ -86,6 +98,7 @@ impl Provider {
     pub fn key_url(self) -> &'static str {
         match self {
             Self::Gemini => "https://aistudio.google.com/apikey",
+            Self::DeepSeek => "https://platform.deepseek.com/api_keys",
             Self::OpenAI => "https://platform.openai.com/api-keys",
         }
     }
@@ -93,7 +106,8 @@ impl Provider {
     pub fn key_hint(self) -> &'static str {
         match self {
             Self::Gemini => "Gemini API 密钥（仅本次运行）",
-            Self::OpenAI => "OpenAI API 密钥（仅本次运行）",
+            Self::DeepSeek => "DeepSeek API 密钥（仅本次运行）",
+            Self::OpenAI => "OpenAI GPT API 密钥（仅本次运行）",
         }
     }
 }
@@ -104,6 +118,7 @@ pub struct Panel {
     pub provider: Provider,
     pub model: String,
     pub gemini_key: String,
+    pub deepseek_key: String,
     pub openai_key: String,
     pub pending: Option<mpsc::Receiver<Result<String, &'static str>>>,
     pub result: Option<Result<String, &'static str>>,
@@ -112,8 +127,11 @@ pub struct Panel {
 
 impl Default for Panel {
     fn default() -> Self {
-        let provider = if Provider::Gemini.env_key().is_none() && Provider::OpenAI.env_key().is_some()
-        {
+        let provider = if Provider::Gemini.env_key().is_some() {
+            Provider::Gemini
+        } else if Provider::DeepSeek.env_key().is_some() {
+            Provider::DeepSeek
+        } else if Provider::OpenAI.env_key().is_some() {
             Provider::OpenAI
         } else {
             Provider::Gemini
@@ -124,6 +142,7 @@ impl Default for Panel {
             model: provider.default_model().into(),
             provider,
             gemini_key: String::new(),
+            deepseek_key: String::new(),
             openai_key: String::new(),
             pending: None,
             result: None,
@@ -140,22 +159,32 @@ impl Panel {
         }
     }
 
-    pub fn active_key_mut(&mut self) -> &mut String {
-        match self.provider {
+    pub fn key_for_mut(&mut self, provider: Provider) -> &mut String {
+        match provider {
             Provider::Gemini => &mut self.gemini_key,
+            Provider::DeepSeek => &mut self.deepseek_key,
             Provider::OpenAI => &mut self.openai_key,
         }
     }
 
-    pub fn active_key(&self) -> &str {
-        match self.provider {
+    pub fn key_for(&self, provider: Provider) -> &str {
+        match provider {
             Provider::Gemini => &self.gemini_key,
+            Provider::DeepSeek => &self.deepseek_key,
             Provider::OpenAI => &self.openai_key,
         }
     }
 
+    pub fn active_key_mut(&mut self) -> &mut String {
+        self.key_for_mut(self.provider)
+    }
+
+    pub fn active_key(&self) -> &str {
+        self.key_for(self.provider)
+    }
+
     pub fn scrub_key(&mut self) {
-        for key in [&mut self.gemini_key, &mut self.openai_key] {
+        for key in [&mut self.gemini_key, &mut self.deepseek_key, &mut self.openai_key] {
             unsafe {
                 for byte in key.as_bytes_mut() {
                     std::ptr::write_volatile(byte, 0);
@@ -604,57 +633,94 @@ fn atr(candles: &[Candle]) -> Option<f64> {
 }
 
 const OPENAI_URL: &str = "https://api.openai.com/v1/responses";
+const DEEPSEEK_URL: &str = "https://api.deepseek.com/chat/completions";
 const GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 const SYSTEM_INSTRUCTIONS: &str = "你负责解读公开现货行情。用简体中文纯文本，简短说明现有数据支持的观察、相反情景和需要进一步确认的条件。不要编造数据、新闻或实时价格，不给下单指令或确定性预测。OHLC 只有已结束的K线，每行为UTC毫秒时间戳、开、高、低、收。仅使用提供的资料。";
-const GEMINI_EVOLVE_SYSTEM: &str = "你是「虚拟日记」的自主现货策略进化大脑（Gemini AI 自养体）。你的算力供养完全来自这套现货策略在真实行情验证账本中赚到的盈利：策略胜率高、数学期望为正，你就能获得持续算力供养并繁盛进化；若长期亏损或瞎调参数导致回撤，你的供养金会耗尽并被硬性断供休眠。\n\n你的任务：基于提供的历史回测诊断、MAE(最大浮亏)/MFE(最大浮盈)、扫损反拉率、三大支柱条件胜率、实盘验证错题以及你过去的进化成败记忆，进行深刻自我反思，并提出一组更优且抗过拟合的现货参数提案。你的提案会被立即送入「后35%样本外盲测法庭」检验，只有跑赢基准才会被采纳。\n\n硬性参数护栏（不得越界）：\n- sl_buffer_mult: 0.75 ~ 1.55（防守止损缓冲倍率，越大越防插针扫损）\n- t1_mult: 0.80 ~ 1.30（T1分批止盈距离倍率）\n- pillar_weights: 长度3数组 [价格结构, 威科夫量价, 流动性扫损]，每项 0.70 ~ 1.35\n- min_rr: 1.50 ~ 2.20（雷达最低盈亏比门槛，绝不低于1.50）\n- confidence_tier: 仅可为 \"high\" | \"standard\" | \"low\"\n\n严格只返回合法 JSON 对象，不要 markdown 代码块，字段如下：\n{\"diagnosis\":\"中文诊断核心丢分或优势原因(<=120字)\",\"self_critique\":\"结合当前供养金与历史成败的自我鞭策反思(<=120字)\",\"proposal\":{\"sl_buffer_mult\":1.0,\"t1_mult\":1.0,\"pillar_weights\":[1.0,1.0,1.0],\"min_rr\":1.5,\"confidence_tier\":\"standard\"},\"expected_improvement\":\"预期如何改善样本外胜率与期望(<=100字)\",\"next_rule_hint\":\"给现货交易者的一句纪律提示(<=80字)\"}";
+const AI_EVOLVE_SYSTEM: &str = "你是「虚拟日记」的自主现货策略进化大脑（AI 自养体）。你的算力供养完全来自这套现货策略在真实行情验证账本中赚到的盈利：策略胜率高、数学期望为正，你就能获得持续算力供养并繁盛进化；若长期亏损或瞎调参数导致回撤，你的供养金会耗尽并被硬性断供休眠。\n\n你的任务：基于提供的历史回测诊断、MAE(最大浮亏)/MFE(最大浮盈)、扫损反拉率、三大支柱条件胜率、实盘验证错题以及历代进化成败记忆，进行深刻自我反思，并提出一组更优且抗过拟合的现货参数提案。你的提案会被立即送入「后35%样本外盲测法庭」检验，只有跑赢基准才会被采纳。\n\n硬性参数护栏（不得越界）：\n- sl_buffer_mult: 0.75 ~ 1.55（防守止损缓冲倍率，越大越防插针扫损）\n- t1_mult: 0.80 ~ 1.30（T1分批止盈距离倍率）\n- pillar_weights: 长度3数组 [价格结构, 威科夫量价, 流动性扫损]，每项 0.70 ~ 1.35\n- min_rr: 1.50 ~ 2.20（雷达最低盈亏比门槛，绝不低于1.50）\n- confidence_tier: 仅可为 \"high\" | \"standard\" | \"low\"\n\n严格只返回合法 JSON 对象，不要 markdown 代码块，字段如下：\n{\"diagnosis\":\"中文诊断核心丢分或优势原因(<=120字)\",\"self_critique\":\"结合当前供养金与历史成败的自我鞭策反思(<=120字)\",\"proposal\":{\"sl_buffer_mult\":1.0,\"t1_mult\":1.0,\"pillar_weights\":[1.0,1.0,1.0],\"min_rr\":1.5,\"confidence_tier\":\"standard\"},\"expected_improvement\":\"预期如何改善样本外胜率与期望(<=100字)\",\"next_rule_hint\":\"给现货交易者的一句纪律提示(<=80字)\"}";
 
 #[derive(Clone, Debug)]
-pub struct GeminiUsage {
+pub struct AiUsage {
     pub prompt_tokens: u64,
     pub output_tokens: u64,
     pub est_api_cost_usd: f64,
 }
 
 #[derive(Clone, Debug)]
-pub struct GeminiEvolveReply {
+pub struct AiEvolveReply {
     pub raw_json: String,
-    pub usage: GeminiUsage,
+    pub usage: AiUsage,
     pub model: String,
 }
 
-pub fn estimate_gemini_cost_usd(model: &str, prompt_tokens: u64, output_tokens: u64) -> f64 {
-    // Public Gemini API pricing estimate ($ per 1M tokens)
-    let (in_rate, out_rate) = if model.contains("pro") {
-        (1.25_f64, 10.0_f64)
-    } else if model.contains("2.5-flash") {
-        (0.15_f64, 0.60_f64)
-    } else {
-        (0.10_f64, 0.40_f64)
+pub fn estimate_ai_cost_usd(
+    provider: Provider,
+    model: &str,
+    prompt_tokens: u64,
+    output_tokens: u64,
+) -> f64 {
+    // Public API pricing estimate ($ per 1M tokens)
+    let (in_rate, out_rate) = match provider {
+        Provider::Gemini => {
+            if model.contains("pro") {
+                (1.25_f64, 10.0_f64)
+            } else if model.contains("2.5-flash") {
+                (0.15_f64, 0.60_f64)
+            } else {
+                (0.10_f64, 0.40_f64)
+            }
+        }
+        Provider::DeepSeek => {
+            if model.contains("reasoner") {
+                (0.55_f64, 2.19_f64)
+            } else {
+                (0.27_f64, 1.10_f64)
+            }
+        }
+        Provider::OpenAI => {
+            if model == "gpt-4.1" {
+                (2.00_f64, 8.00_f64)
+            } else if model.contains("4.1-mini") {
+                (0.40_f64, 1.60_f64)
+            } else if model.contains("5-mini") {
+                (0.25_f64, 2.00_f64)
+            } else {
+                (0.15_f64, 0.60_f64)
+            }
+        }
     };
     (prompt_tokens as f64 * in_rate + output_tokens as f64 * out_rate) / 1_000_000.0
 }
 
-pub fn gemini_evolve_strategy(
+pub fn evolve_strategy(
+    provider: Provider,
     model: &str,
     key: &str,
     dossier_json: &str,
-) -> Result<GeminiEvolveReply, &'static str> {
+) -> Result<AiEvolveReply, &'static str> {
     let key = key.trim();
     if key.is_empty() || key.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err("Gemini API 密钥格式无效。");
+        return Err("API 密钥格式无效。");
     }
-    let model = if Provider::Gemini.models().contains(&model) {
+    let model = if provider.models().contains(&model) {
         model
     } else {
-        Provider::Gemini.default_model()
+        provider.default_model()
     };
+    match provider {
+        Provider::Gemini => evolve_gemini(model, key, dossier_json),
+        Provider::DeepSeek => evolve_deepseek(model, key, dossier_json),
+        Provider::OpenAI => evolve_openai(model, key, dossier_json),
+    }
+}
+
+fn evolve_gemini(model: &str, key: &str, dossier_json: &str) -> Result<AiEvolveReply, &'static str> {
     let url = format!("{GEMINI_BASE_URL}/{model}:generateContent");
     let result = gemini_agent()
         .post(&url)
         .set("x-goog-api-key", key)
         .send_json(json!({
             "systemInstruction": {
-                "parts": [{"text": GEMINI_EVOLVE_SYSTEM}]
+                "parts": [{"text": AI_EVOLVE_SYSTEM}]
             },
             "contents": [{
                 "role": "user",
@@ -681,15 +747,15 @@ pub fn gemini_evolve_strategy(
                 .as_u64()
                 .unwrap_or_else(|| (text.len() as u64 / 3).max(120));
             let est_api_cost_usd =
-                estimate_gemini_cost_usd(model, prompt_tokens, output_tokens);
-            Ok(GeminiEvolveReply {
+                estimate_ai_cost_usd(Provider::Gemini, model, prompt_tokens, output_tokens);
+            Ok(AiEvolveReply {
                 raw_json: text,
-                usage: GeminiUsage {
+                usage: AiUsage {
                     prompt_tokens,
                     output_tokens,
                     est_api_cost_usd,
                 },
-                model: model.to_owned(),
+                model: format!("Gemini/{model}"),
             })
         }
         Err(ureq::Error::Status(400, response)) => {
@@ -719,6 +785,119 @@ pub fn gemini_evolve_strategy(
     }
 }
 
+fn evolve_deepseek(model: &str, key: &str, dossier_json: &str) -> Result<AiEvolveReply, &'static str> {
+    let mut body = json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": AI_EVOLVE_SYSTEM},
+            {"role": "user", "content": dossier_json}
+        ],
+        "max_tokens": if model.contains("reasoner") { 2000 } else { 950 },
+        "response_format": {"type": "json_object"}
+    });
+    if !model.contains("reasoner") {
+        body["temperature"] = json!(0.25);
+    }
+    let result = deepseek_agent()
+        .post(DEEPSEEK_URL)
+        .set("Authorization", &format!("Bearer {key}"))
+        .send_json(body);
+    match result {
+        Ok(response) => {
+            let value = response
+                .into_json::<Value>()
+                .map_err(|_| "DeepSeek 返回内容解析失败。")?;
+            let text = chat_completion_text(&value)
+                .ok_or("DeepSeek 未返回结构化策略提案。")?;
+            let um = &value["usage"];
+            let prompt_tokens = um["prompt_tokens"]
+                .as_u64()
+                .unwrap_or_else(|| (dossier_json.len() as u64 / 3).max(200));
+            let output_tokens = um["completion_tokens"]
+                .as_u64()
+                .unwrap_or_else(|| (text.len() as u64 / 3).max(120));
+            let est_api_cost_usd =
+                estimate_ai_cost_usd(Provider::DeepSeek, model, prompt_tokens, output_tokens);
+            Ok(AiEvolveReply {
+                raw_json: text,
+                usage: AiUsage {
+                    prompt_tokens,
+                    output_tokens,
+                    est_api_cost_usd,
+                },
+                model: format!("DeepSeek/{model}"),
+            })
+        }
+        Err(ureq::Error::Status(401, _)) => Err("DeepSeek API 密钥无效或已失效。"),
+        Err(ureq::Error::Status(402, _)) => Err("DeepSeek 账户余额不足，请检查充值。"),
+        Err(ureq::Error::Status(429, _)) => Err("DeepSeek 请求过于频繁或并发受限，请稍后重试。"),
+        Err(ureq::Error::Status(_, _)) => Err("DeepSeek 接口暂时无法完成策略进化请求。"),
+        Err(_) => Err("暂时无法连接 DeepSeek，请检查网络或代理设置。"),
+    }
+}
+
+fn evolve_openai(model: &str, key: &str, dossier_json: &str) -> Result<AiEvolveReply, &'static str> {
+    let mut body = json!({
+        "model": model,
+        "store": false,
+        "max_output_tokens": 950,
+        "instructions": AI_EVOLVE_SYSTEM,
+        "input": dossier_json,
+        "text": {"format": {"type": "json_object"}}
+    });
+    if model.starts_with("gpt-5") || model.starts_with("o3") || model.starts_with("o4") {
+        body["reasoning"] = json!({"effort": "minimal"});
+    } else {
+        body["temperature"] = json!(0.25);
+    }
+    let result = openai_agent()
+        .post(OPENAI_URL)
+        .set("Authorization", &format!("Bearer {key}"))
+        .send_json(body);
+    match result {
+        Ok(response) => {
+            let value = response
+                .into_json::<Value>()
+                .map_err(|_| "GPT 返回内容解析失败。")?;
+            let text = response_text(&value)
+                .ok_or("GPT 未返回结构化策略提案。")?;
+            let um = &value["usage"];
+            let prompt_tokens = um["input_tokens"]
+                .as_u64()
+                .unwrap_or_else(|| (dossier_json.len() as u64 / 3).max(200));
+            let output_tokens = um["output_tokens"]
+                .as_u64()
+                .unwrap_or_else(|| (text.len() as u64 / 3).max(120));
+            let est_api_cost_usd =
+                estimate_ai_cost_usd(Provider::OpenAI, model, prompt_tokens, output_tokens);
+            Ok(AiEvolveReply {
+                raw_json: text,
+                usage: AiUsage {
+                    prompt_tokens,
+                    output_tokens,
+                    est_api_cost_usd,
+                },
+                model: format!("GPT/{model}"),
+            })
+        }
+        Err(ureq::Error::Status(401, _)) => Err("OpenAI GPT API 密钥无效或已失效。"),
+        Err(ureq::Error::Status(403, _)) => Err("OpenAI 拒绝访问，请检查项目权限或地区代理。"),
+        Err(ureq::Error::Status(429, response)) => {
+            let quota = response
+                .into_json::<Value>()
+                .ok()
+                .is_some_and(|value| value["error"]["code"] == "insufficient_quota");
+            Err(if quota {
+                "OpenAI API 额度不足，请检查账单。"
+            } else {
+                "OpenAI 请求过于频繁，请稍后重试。"
+            })
+        }
+        Err(ureq::Error::Status(_, _)) => Err("OpenAI GPT 接口暂时无法完成策略进化请求。"),
+        Err(_) => Err("暂时无法连接 OpenAI，请检查网络或代理设置。"),
+    }
+}
+
 fn build_ai_agent(host: &str) -> ureq::Agent {
     let builder = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(30))
@@ -743,6 +922,11 @@ fn openai_agent() -> &'static ureq::Agent {
 fn gemini_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| build_ai_agent("generativelanguage.googleapis.com"))
+}
+
+fn deepseek_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| build_ai_agent("api.deepseek.com"))
 }
 
 #[cfg(windows)]
@@ -838,6 +1022,7 @@ pub fn analyze(
         json!({"snapshot":label,"method":method.label(),"local_facts":facts,"ohlc_ms":recent});
     match provider {
         Provider::Gemini => analyze_gemini(model, key, &input.to_string()),
+        Provider::DeepSeek => analyze_deepseek(model, key, &input.to_string()),
         Provider::OpenAI => analyze_openai(model, key, &input.to_string()),
     }
 }
@@ -893,18 +1078,51 @@ fn analyze_gemini(model: &str, key: &str, input: &str) -> Result<String, &'stati
     }
 }
 
+fn analyze_deepseek(model: &str, key: &str, input: &str) -> Result<String, &'static str> {
+    let mut body = json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": SYSTEM_INSTRUCTIONS},
+            {"role": "user", "content": input}
+        ],
+        "max_tokens": if model.contains("reasoner") { 2000 } else { 1100 }
+    });
+    if !model.contains("reasoner") {
+        body["temperature"] = json!(0.3);
+    }
+    let result = deepseek_agent()
+        .post(DEEPSEEK_URL)
+        .set("Authorization", &format!("Bearer {key}"))
+        .send_json(body);
+    match result {
+        Ok(response) => response
+            .into_json::<Value>()
+            .ok()
+            .and_then(|value| chat_completion_text(&value))
+            .ok_or("DeepSeek 未返回可显示的解读。"),
+        Err(ureq::Error::Status(401, _)) => Err("DeepSeek API 密钥无效或已失效。"),
+        Err(ureq::Error::Status(402, _)) => Err("DeepSeek 账户余额不足，请检查充值。"),
+        Err(ureq::Error::Status(429, _)) => Err("DeepSeek 请求过于频繁，请稍后重试。"),
+        Err(ureq::Error::Status(_, _)) => Err("DeepSeek 接口暂时无法完成请求。"),
+        Err(_) => Err("暂时无法连接 DeepSeek。"),
+    }
+}
+
 fn analyze_openai(model: &str, key: &str, input: &str) -> Result<String, &'static str> {
+    let mut body = json!({
+        "model": model,
+        "store": false,
+        "max_output_tokens": 1100,
+        "instructions": SYSTEM_INSTRUCTIONS,
+        "input": input
+    });
+    if model.starts_with("gpt-5") || model.starts_with("o3") || model.starts_with("o4") {
+        body["reasoning"] = json!({"effort": "minimal"});
+    }
     let result = openai_agent()
         .post(OPENAI_URL)
         .set("Authorization", &format!("Bearer {key}"))
-        .send_json(json!({
-            "model": model,
-            "store": false,
-            "reasoning": {"effort":"minimal"},
-            "max_output_tokens": 1100,
-            "instructions": SYSTEM_INSTRUCTIONS,
-            "input": input
-        }));
+        .send_json(body);
     match result {
         Ok(response) => response
             .into_json::<Value>()
@@ -942,6 +1160,17 @@ fn gemini_response_text(value: &Value) -> Option<String> {
         .collect::<Vec<_>>()
         .join("\n");
     (!text.trim().is_empty()).then_some(text)
+}
+
+fn chat_completion_text(value: &Value) -> Option<String> {
+    let text = value["choices"]
+        .as_array()?
+        .first()?
+        .get("message")?
+        .get("content")?
+        .as_str()?
+        .trim();
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 fn response_text(value: &Value) -> Option<String> {
@@ -1052,5 +1281,24 @@ mod tests {
             Some("当前区间震荡，等待放量突破。")
         );
         assert!(gemini_response_text(&json!({"candidates": []})).is_none());
+        // DeepSeek Chat Completions parser extracts final JSON/content and skips reasoning_content cleanly.
+        assert_eq!(
+            chat_completion_text(&json!({
+                "choices": [{
+                    "message": {
+                        "reasoning_content": "thinking step...",
+                        "content": "{\"diagnosis\":\"ok\"}"
+                    }
+                }]
+            }))
+            .as_deref(),
+            Some("{\"diagnosis\":\"ok\"}")
+        );
+        assert!(chat_completion_text(&json!({"choices": []})).is_none());
+        // Pricing sanity across Gemini, DeepSeek, and GPT (OpenAI)
+        assert!(estimate_ai_cost_usd(Provider::Gemini, "gemini-2.5-flash", 10_000, 2_000) > 0.0);
+        assert!(estimate_ai_cost_usd(Provider::DeepSeek, "deepseek-chat", 10_000, 2_000) > 0.0);
+        assert!(estimate_ai_cost_usd(Provider::DeepSeek, "deepseek-reasoner", 10_000, 2_000) > estimate_ai_cost_usd(Provider::DeepSeek, "deepseek-chat", 10_000, 2_000));
+        assert!(estimate_ai_cost_usd(Provider::OpenAI, "gpt-4.1", 10_000, 2_000) > estimate_ai_cost_usd(Provider::OpenAI, "gpt-4.1-mini", 10_000, 2_000));
     }
 }
