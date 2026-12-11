@@ -71,7 +71,12 @@ impl Provider {
 
     pub fn models(self) -> &'static [&'static str] {
         match self {
-            Self::Gemini => &["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+            Self::Gemini => &[
+                "gemini-flash-latest",
+                "gemini-pro-latest",
+                "gemini-2.5-flash",
+                "gemini-2.5-pro",
+            ],
             Self::DeepSeek => &["deepseek-chat", "deepseek-reasoner"],
             Self::OpenAI => &["gpt-4.1-mini", "gpt-5-mini", "gpt-4.1", "gpt-4o-mini"],
         }
@@ -691,6 +696,95 @@ pub fn estimate_ai_cost_usd(
     (prompt_tokens as f64 * in_rate + output_tokens as f64 * out_rate) / 1_000_000.0
 }
 
+fn is_safe_model_id(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 80
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn gemini_version_key(id: &str) -> (u32, u32) {
+    let Some(rest) = id.strip_prefix("gemini-") else {
+        return (0, 0);
+    };
+    let ver_part = rest.split('-').next().unwrap_or("");
+    let mut nums = ver_part.split('.');
+    let major = nums.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let minor = nums.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    (major, minor)
+}
+
+/// Parses Google's `/v1beta/models` response and ranks live text `generateContent` Gemini models
+/// newest-first so 404 model retirements self-heal automatically.
+fn parse_live_gemini_models(value: &Value, prefer_pro: bool) -> Vec<String> {
+    const EXCLUDED: [&str; 12] = [
+        "embedding",
+        "imagen",
+        "veo",
+        "tts",
+        "audio",
+        "image",
+        "robotics",
+        "computer-use",
+        "aqa",
+        "gemma",
+        "learnlm",
+        "vision",
+    ];
+    let mut list: Vec<String> = value["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| {
+            m["supportedGenerationMethods"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("generateContent")))
+        })
+        .filter_map(|m| m["name"].as_str())
+        .filter_map(|name| name.strip_prefix("models/"))
+        .filter(|id| {
+            id.starts_with("gemini-")
+                && is_safe_model_id(id)
+                && !EXCLUDED.iter().any(|bad| id.contains(bad))
+        })
+        .map(ToOwned::to_owned)
+        .collect();
+    list.sort_by(|a, b| {
+        let score = |id: &str| {
+            let is_latest_alias = id == "gemini-flash-latest" || id == "gemini-pro-latest";
+            let is_pro = id.contains("pro");
+            let is_flash = id.contains("flash");
+            let is_lite = id.contains("lite");
+            let is_preview = id.contains("preview") || id.contains("exp");
+            let role_match = if prefer_pro { is_pro } else { is_flash };
+            let (maj, min) = gemini_version_key(id);
+            (
+                u8::from(role_match),
+                u8::from(is_latest_alias),
+                u8::from(!is_preview),
+                maj,
+                min,
+                u8::from(!is_lite),
+            )
+        };
+        score(b).cmp(&score(a)).then_with(|| a.cmp(b))
+    });
+    list.dedup();
+    list
+}
+
+fn fetch_live_gemini_models(key: &str, prefer_pro: bool) -> Vec<String> {
+    let url = format!("{GEMINI_BASE_URL}?pageSize=100");
+    let Ok(resp) = gemini_agent().get(&url).set("x-goog-api-key", key).call() else {
+        return Vec::new();
+    };
+    let Ok(val) = resp.into_json::<Value>() else {
+        return Vec::new();
+    };
+    parse_live_gemini_models(&val, prefer_pro)
+}
+
 pub fn evolve_strategy(
     provider: Provider,
     model: &str,
@@ -701,7 +795,7 @@ pub fn evolve_strategy(
     if key.is_empty() || key.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err("API 密钥格式无效。");
     }
-    let model = if provider.models().contains(&model) {
+    let model = if provider.models().contains(&model) || is_safe_model_id(model) {
         model
     } else {
         provider.default_model()
@@ -713,8 +807,26 @@ pub fn evolve_strategy(
     }
 }
 
-fn evolve_gemini(model: &str, key: &str, dossier_json: &str) -> Result<AiEvolveReply, &'static str> {
+enum GeminiErr {
+    NotFound,
+    BadRequest(&'static str, bool),
+    Other(&'static str),
+}
+
+fn evolve_gemini_once(
+    model: &str,
+    key: &str,
+    dossier_json: &str,
+    with_temp: bool,
+) -> Result<AiEvolveReply, GeminiErr> {
     let url = format!("{GEMINI_BASE_URL}/{model}:generateContent");
+    let mut gen_cfg = json!({
+        "maxOutputTokens": 950,
+        "responseMimeType": "application/json"
+    });
+    if with_temp {
+        gen_cfg["temperature"] = json!(0.25);
+    }
     let result = gemini_agent()
         .post(&url)
         .set("x-goog-api-key", key)
@@ -726,19 +838,15 @@ fn evolve_gemini(model: &str, key: &str, dossier_json: &str) -> Result<AiEvolveR
                 "role": "user",
                 "parts": [{"text": dossier_json}]
             }],
-            "generationConfig": {
-                "maxOutputTokens": 900,
-                "temperature": 0.25,
-                "responseMimeType": "application/json"
-            }
+            "generationConfig": gen_cfg
         }));
     match result {
         Ok(response) => {
             let value = response
                 .into_json::<Value>()
-                .map_err(|_| "Gemini 返回内容解析失败。")?;
+                .map_err(|_| GeminiErr::Other("Gemini 返回内容解析失败。"))?;
             let text = gemini_response_text(&value)
-                .ok_or("Gemini 未返回结构化策略提案。")?;
+                .ok_or(GeminiErr::Other("Gemini 未返回结构化策略提案。"))?;
             let um = &value["usageMetadata"];
             let prompt_tokens = um["promptTokenCount"]
                 .as_u64()
@@ -770,18 +878,52 @@ fn evolve_gemini(model: &str, key: &str, dossier_json: &str) -> Result<AiEvolveR
                             .as_str()
                             .is_some_and(|m| m.to_ascii_lowercase().contains("api key"))
                 });
-            Err(if bad_key {
-                "Gemini API 密钥无效或已失效。"
-            } else {
-                "Gemini 拒绝了策略进化请求参数，请稍后重试。"
-            })
+            Err(GeminiErr::BadRequest(
+                if bad_key {
+                    "Gemini API 密钥无效或已失效。"
+                } else {
+                    "Gemini 拒绝了策略进化请求参数，请稍后重试。"
+                },
+                bad_key,
+            ))
         }
-        Err(ureq::Error::Status(401, _)) => Err("Gemini API 密钥无效或已失效。"),
-        Err(ureq::Error::Status(403, _)) => Err("Gemini 拒绝访问，请检查密钥权限或代理设置。"),
-        Err(ureq::Error::Status(404, _)) => Err("所选 Gemini 模型暂不可用，请切换其他模型。"),
-        Err(ureq::Error::Status(429, _)) => Err("Gemini API 额度已满或请求过于频繁，请稍后重试。"),
-        Err(ureq::Error::Status(_, _)) => Err("Gemini 接口暂时无法完成策略进化请求。"),
-        Err(_) => Err("暂时无法连接 Gemini，请检查网络或 HTTPS_PROXY 代理设置。"),
+        Err(ureq::Error::Status(401, _)) => Err(GeminiErr::Other("Gemini API 密钥无效或已失效。")),
+        Err(ureq::Error::Status(403, _)) => {
+            Err(GeminiErr::Other("Gemini 拒绝访问，请检查密钥权限或代理设置。"))
+        }
+        Err(ureq::Error::Status(404, _)) => Err(GeminiErr::NotFound),
+        Err(ureq::Error::Status(429, _)) => {
+            Err(GeminiErr::Other("Gemini API 额度已满或请求过于频繁，请稍后重试。"))
+        }
+        Err(ureq::Error::Status(_, _)) => {
+            Err(GeminiErr::Other("Gemini 接口暂时无法完成策略进化请求。"))
+        }
+        Err(_) => Err(GeminiErr::Other(
+            "暂时无法连接 Gemini，请检查网络或 HTTPS_PROXY 代理设置。",
+        )),
+    }
+}
+
+fn evolve_gemini(model: &str, key: &str, dossier_json: &str) -> Result<AiEvolveReply, &'static str> {
+    let try_model = |m: &str| match evolve_gemini_once(m, key, dossier_json, true) {
+        Err(GeminiErr::BadRequest(_, false)) => evolve_gemini_once(m, key, dossier_json, false),
+        other => other,
+    };
+    match try_model(model) {
+        Ok(reply) => Ok(reply),
+        Err(GeminiErr::NotFound) => {
+            // Self-heal retired/404 model IDs via live `/v1beta/models` discovery!
+            let live = fetch_live_gemini_models(key, model.contains("pro"));
+            for candidate in live.into_iter().filter(|m| m != model).take(2) {
+                match try_model(&candidate) {
+                    Ok(reply) => return Ok(reply),
+                    Err(GeminiErr::NotFound) => continue,
+                    Err(GeminiErr::BadRequest(msg, _) | GeminiErr::Other(msg)) => return Err(msg),
+                }
+            }
+            Err("当前 Gemini 模型已下线且未在账户中发现可用的 generateContent 模型，请检查 API 权限或切换 DeepSeek / GPT。")
+        }
+        Err(GeminiErr::BadRequest(msg, _) | GeminiErr::Other(msg)) => Err(msg),
     }
 }
 
@@ -1009,7 +1151,7 @@ pub fn analyze(
     if key.is_empty() || key.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err("API 密钥格式无效。");
     }
-    let model = if provider.models().contains(&model) {
+    let model = if provider.models().contains(&model) || is_safe_model_id(model) {
         model
     } else {
         provider.default_model()
@@ -1027,8 +1169,17 @@ pub fn analyze(
     }
 }
 
-fn analyze_gemini(model: &str, key: &str, input: &str) -> Result<String, &'static str> {
+fn analyze_gemini_once(
+    model: &str,
+    key: &str,
+    input: &str,
+    with_temp: bool,
+) -> Result<String, GeminiErr> {
     let url = format!("{GEMINI_BASE_URL}/{model}:generateContent");
+    let mut gen_cfg = json!({"maxOutputTokens": 1100});
+    if with_temp {
+        gen_cfg["temperature"] = json!(0.3);
+    }
     let result = gemini_agent()
         .post(&url)
         .set("x-goog-api-key", key)
@@ -1040,17 +1191,14 @@ fn analyze_gemini(model: &str, key: &str, input: &str) -> Result<String, &'stati
                 "role": "user",
                 "parts": [{"text": input}]
             }],
-            "generationConfig": {
-                "maxOutputTokens": 1100,
-                "temperature": 0.3
-            }
+            "generationConfig": gen_cfg
         }));
     match result {
         Ok(response) => response
             .into_json::<Value>()
             .ok()
             .and_then(|value| gemini_response_text(&value))
-            .ok_or("Gemini 未返回可显示的解读。"),
+            .ok_or(GeminiErr::Other("Gemini 未返回可显示的解读。")),
         Err(ureq::Error::Status(400, response)) => {
             let bad_key = response
                 .into_json::<Value>()
@@ -1063,18 +1211,49 @@ fn analyze_gemini(model: &str, key: &str, input: &str) -> Result<String, &'stati
                             .as_str()
                             .is_some_and(|m| m.to_ascii_lowercase().contains("api key"))
                 });
-            Err(if bad_key {
-                "Gemini API 密钥无效或已失效。"
-            } else {
-                "Gemini 拒绝了请求参数，请稍后重试。"
-            })
+            Err(GeminiErr::BadRequest(
+                if bad_key {
+                    "Gemini API 密钥无效或已失效。"
+                } else {
+                    "Gemini 拒绝了请求参数，请稍后重试。"
+                },
+                bad_key,
+            ))
         }
-        Err(ureq::Error::Status(401, _)) => Err("Gemini API 密钥无效或已失效。"),
-        Err(ureq::Error::Status(403, _)) => Err("Gemini 拒绝访问，请检查密钥权限或地区代理设置。"),
-        Err(ureq::Error::Status(404, _)) => Err("所选 Gemini 模型暂不可用，请切换其他模型。"),
-        Err(ureq::Error::Status(429, _)) => Err("Gemini API 额度已满或请求过于频繁，请稍后重试。"),
-        Err(ureq::Error::Status(_, _)) => Err("Gemini 接口暂时无法完成请求。"),
-        Err(_) => Err("暂时无法连接 Gemini，请检查网络或 HTTPS_PROXY 代理设置。"),
+        Err(ureq::Error::Status(401, _)) => Err(GeminiErr::Other("Gemini API 密钥无效或已失效。")),
+        Err(ureq::Error::Status(403, _)) => {
+            Err(GeminiErr::Other("Gemini 拒绝访问，请检查密钥权限或地区代理设置。"))
+        }
+        Err(ureq::Error::Status(404, _)) => Err(GeminiErr::NotFound),
+        Err(ureq::Error::Status(429, _)) => {
+            Err(GeminiErr::Other("Gemini API 额度已满或请求过于频繁，请稍后重试。"))
+        }
+        Err(ureq::Error::Status(_, _)) => Err(GeminiErr::Other("Gemini 接口暂时无法完成请求。")),
+        Err(_) => Err(GeminiErr::Other(
+            "暂时无法连接 Gemini，请检查网络或 HTTPS_PROXY 代理设置。",
+        )),
+    }
+}
+
+fn analyze_gemini(model: &str, key: &str, input: &str) -> Result<String, &'static str> {
+    let try_model = |m: &str| match analyze_gemini_once(m, key, input, true) {
+        Err(GeminiErr::BadRequest(_, false)) => analyze_gemini_once(m, key, input, false),
+        other => other,
+    };
+    match try_model(model) {
+        Ok(text) => Ok(text),
+        Err(GeminiErr::NotFound) => {
+            let live = fetch_live_gemini_models(key, model.contains("pro"));
+            for candidate in live.into_iter().filter(|m| m != model).take(2) {
+                match try_model(&candidate) {
+                    Ok(text) => return Ok(text),
+                    Err(GeminiErr::NotFound) => continue,
+                    Err(GeminiErr::BadRequest(msg, _) | GeminiErr::Other(msg)) => return Err(msg),
+                }
+            }
+            Err("当前 Gemini 模型已下线且未发现可用替代模型，请切换其他模型或 DeepSeek / GPT。")
+        }
+        Err(GeminiErr::BadRequest(msg, _) | GeminiErr::Other(msg)) => Err(msg),
     }
 }
 
@@ -1300,5 +1479,31 @@ mod tests {
         assert!(estimate_ai_cost_usd(Provider::DeepSeek, "deepseek-chat", 10_000, 2_000) > 0.0);
         assert!(estimate_ai_cost_usd(Provider::DeepSeek, "deepseek-reasoner", 10_000, 2_000) > estimate_ai_cost_usd(Provider::DeepSeek, "deepseek-chat", 10_000, 2_000));
         assert!(estimate_ai_cost_usd(Provider::OpenAI, "gpt-4.1", 10_000, 2_000) > estimate_ai_cost_usd(Provider::OpenAI, "gpt-4.1-mini", 10_000, 2_000));
+        // Live Gemini `/v1beta/models` auto-discovery filters non-text/non-generateContent models and ranks newest first.
+        let discovered = parse_live_gemini_models(
+            &json!({
+                "models": [
+                    {"name": "models/text-embedding-004", "supportedGenerationMethods": ["embedContent"]},
+                    {"name": "models/gemini-2.5-flash-image", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-3.5-flash-lite", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-3.5-pro", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-flash-latest", "supportedGenerationMethods": ["generateContent"]}
+                ]
+            }),
+            false,
+        );
+        assert!(!discovered.iter().any(|m| m.contains("embedding") || m.contains("image")));
+        assert_eq!(discovered.first().map(String::as_str), Some("gemini-flash-latest"));
+        let discovered_pro = parse_live_gemini_models(
+            &json!({
+                "models": [
+                    {"name": "models/gemini-2.5-pro", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-3.5-pro", "supportedGenerationMethods": ["generateContent"]}
+                ]
+            }),
+            true,
+        );
+        assert_eq!(discovered_pro.first().map(String::as_str), Some("gemini-3.5-pro"));
     }
 }
