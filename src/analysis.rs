@@ -606,6 +606,118 @@ fn atr(candles: &[Candle]) -> Option<f64> {
 const OPENAI_URL: &str = "https://api.openai.com/v1/responses";
 const GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 const SYSTEM_INSTRUCTIONS: &str = "你负责解读公开现货行情。用简体中文纯文本，简短说明现有数据支持的观察、相反情景和需要进一步确认的条件。不要编造数据、新闻或实时价格，不给下单指令或确定性预测。OHLC 只有已结束的K线，每行为UTC毫秒时间戳、开、高、低、收。仅使用提供的资料。";
+const GEMINI_EVOLVE_SYSTEM: &str = "你是「虚拟日记」的自主现货策略进化大脑（Gemini AI 自养体）。你的算力供养完全来自这套现货策略在真实行情验证账本中赚到的盈利：策略胜率高、数学期望为正，你就能获得持续算力供养并繁盛进化；若长期亏损或瞎调参数导致回撤，你的供养金会耗尽并被硬性断供休眠。\n\n你的任务：基于提供的历史回测诊断、MAE(最大浮亏)/MFE(最大浮盈)、扫损反拉率、三大支柱条件胜率、实盘验证错题以及你过去的进化成败记忆，进行深刻自我反思，并提出一组更优且抗过拟合的现货参数提案。你的提案会被立即送入「后35%样本外盲测法庭」检验，只有跑赢基准才会被采纳。\n\n硬性参数护栏（不得越界）：\n- sl_buffer_mult: 0.75 ~ 1.55（防守止损缓冲倍率，越大越防插针扫损）\n- t1_mult: 0.80 ~ 1.30（T1分批止盈距离倍率）\n- pillar_weights: 长度3数组 [价格结构, 威科夫量价, 流动性扫损]，每项 0.70 ~ 1.35\n- min_rr: 1.50 ~ 2.20（雷达最低盈亏比门槛，绝不低于1.50）\n- confidence_tier: 仅可为 \"high\" | \"standard\" | \"low\"\n\n严格只返回合法 JSON 对象，不要 markdown 代码块，字段如下：\n{\"diagnosis\":\"中文诊断核心丢分或优势原因(<=120字)\",\"self_critique\":\"结合当前供养金与历史成败的自我鞭策反思(<=120字)\",\"proposal\":{\"sl_buffer_mult\":1.0,\"t1_mult\":1.0,\"pillar_weights\":[1.0,1.0,1.0],\"min_rr\":1.5,\"confidence_tier\":\"standard\"},\"expected_improvement\":\"预期如何改善样本外胜率与期望(<=100字)\",\"next_rule_hint\":\"给现货交易者的一句纪律提示(<=80字)\"}";
+
+#[derive(Clone, Debug)]
+pub struct GeminiUsage {
+    pub prompt_tokens: u64,
+    pub output_tokens: u64,
+    pub est_api_cost_usd: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct GeminiEvolveReply {
+    pub raw_json: String,
+    pub usage: GeminiUsage,
+    pub model: String,
+}
+
+pub fn estimate_gemini_cost_usd(model: &str, prompt_tokens: u64, output_tokens: u64) -> f64 {
+    // Public Gemini API pricing estimate ($ per 1M tokens)
+    let (in_rate, out_rate) = if model.contains("pro") {
+        (1.25_f64, 10.0_f64)
+    } else if model.contains("2.5-flash") {
+        (0.15_f64, 0.60_f64)
+    } else {
+        (0.10_f64, 0.40_f64)
+    };
+    (prompt_tokens as f64 * in_rate + output_tokens as f64 * out_rate) / 1_000_000.0
+}
+
+pub fn gemini_evolve_strategy(
+    model: &str,
+    key: &str,
+    dossier_json: &str,
+) -> Result<GeminiEvolveReply, &'static str> {
+    let key = key.trim();
+    if key.is_empty() || key.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("Gemini API 密钥格式无效。");
+    }
+    let model = if Provider::Gemini.models().contains(&model) {
+        model
+    } else {
+        Provider::Gemini.default_model()
+    };
+    let url = format!("{GEMINI_BASE_URL}/{model}:generateContent");
+    let result = gemini_agent()
+        .post(&url)
+        .set("x-goog-api-key", key)
+        .send_json(json!({
+            "systemInstruction": {
+                "parts": [{"text": GEMINI_EVOLVE_SYSTEM}]
+            },
+            "contents": [{
+                "role": "user",
+                "parts": [{"text": dossier_json}]
+            }],
+            "generationConfig": {
+                "maxOutputTokens": 900,
+                "temperature": 0.25,
+                "responseMimeType": "application/json"
+            }
+        }));
+    match result {
+        Ok(response) => {
+            let value = response
+                .into_json::<Value>()
+                .map_err(|_| "Gemini 返回内容解析失败。")?;
+            let text = gemini_response_text(&value)
+                .ok_or("Gemini 未返回结构化策略提案。")?;
+            let um = &value["usageMetadata"];
+            let prompt_tokens = um["promptTokenCount"]
+                .as_u64()
+                .unwrap_or_else(|| (dossier_json.len() as u64 / 3).max(200));
+            let output_tokens = um["candidatesTokenCount"]
+                .as_u64()
+                .unwrap_or_else(|| (text.len() as u64 / 3).max(120));
+            let est_api_cost_usd =
+                estimate_gemini_cost_usd(model, prompt_tokens, output_tokens);
+            Ok(GeminiEvolveReply {
+                raw_json: text,
+                usage: GeminiUsage {
+                    prompt_tokens,
+                    output_tokens,
+                    est_api_cost_usd,
+                },
+                model: model.to_owned(),
+            })
+        }
+        Err(ureq::Error::Status(400, response)) => {
+            let bad_key = response
+                .into_json::<Value>()
+                .ok()
+                .is_some_and(|v| {
+                    v["error"]["details"]
+                        .as_array()
+                        .is_some_and(|d| d.iter().any(|item| item["reason"] == "API_KEY_INVALID"))
+                        || v["error"]["message"]
+                            .as_str()
+                            .is_some_and(|m| m.to_ascii_lowercase().contains("api key"))
+                });
+            Err(if bad_key {
+                "Gemini API 密钥无效或已失效。"
+            } else {
+                "Gemini 拒绝了策略进化请求参数，请稍后重试。"
+            })
+        }
+        Err(ureq::Error::Status(401, _)) => Err("Gemini API 密钥无效或已失效。"),
+        Err(ureq::Error::Status(403, _)) => Err("Gemini 拒绝访问，请检查密钥权限或代理设置。"),
+        Err(ureq::Error::Status(404, _)) => Err("所选 Gemini 模型暂不可用，请切换其他模型。"),
+        Err(ureq::Error::Status(429, _)) => Err("Gemini API 额度已满或请求过于频繁，请稍后重试。"),
+        Err(ureq::Error::Status(_, _)) => Err("Gemini 接口暂时无法完成策略进化请求。"),
+        Err(_) => Err("暂时无法连接 Gemini，请检查网络或 HTTPS_PROXY 代理设置。"),
+    }
+}
 
 fn build_ai_agent(host: &str) -> ureq::Agent {
     let builder = ureq::AgentBuilder::new()

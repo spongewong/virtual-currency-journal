@@ -1074,6 +1074,15 @@ struct WyckoffSnapshot {
 
 type ChartPlanKey = (String, Period, Option<(usize, i64)>, bool);
 
+struct GeminiEvolveJob {
+    asset: String,
+    period: String,
+    bars: Vec<market::Candle>,
+    use_log: bool,
+    auto_apply: bool,
+    rx: mpsc::Receiver<Result<analysis::GeminiEvolveReply, &'static str>>,
+}
+
 struct Diary {
     purchase: Option<purchase::Dialog>,
     wyckoff: [Option<WyckoffSnapshot>; 5],
@@ -1084,6 +1093,10 @@ struct Diary {
     calibration_period_idx: usize,
     calibration_proposal: Option<calibration::CalibrationProposal>,
     calibration_status: Option<String>,
+    gemini_evolve_pending: Option<GeminiEvolveJob>,
+    gemini_model: String,
+    pending_auto_gemini_slot: Option<usize>,
+    last_auto_gemini_stamp: i64,
     derivatives: HashMap<String, market::DerivativesSnapshot>,
     scan_results: HashMap<String, market::ScanSnapshot>,
     structure_layers: chart::StructureLayers,
@@ -1273,6 +1286,10 @@ impl Diary {
             calibration_period_idx: 1,
             calibration_proposal: None,
             calibration_status: None,
+            gemini_evolve_pending: None,
+            gemini_model: analysis::Provider::Gemini.default_model().into(),
+            pending_auto_gemini_slot: None,
+            last_auto_gemini_stamp: 0,
             derivatives: HashMap::new(),
             scan_results: HashMap::new(),
             structure_layers: chart::StructureLayers::default(),
@@ -1410,17 +1427,26 @@ impl Diary {
                     let bt_key = (closed_len, closed_stamp);
                     let lbl = ["1H", "4H", "日K", "周K", "月K"][index.min(4)];
                     let settled = self.ledger.update_with_bars(&asset, lbl, &bars, now_ms);
-                    if settled > 0 && self.ledger.auto_calibrate {
-                        if let Some(prop) = self.ledger.maybe_auto_calibrate(
-                            &asset,
-                            lbl,
-                            &bars,
-                            index >= 2 || self.chart_log_scale,
-                        ) {
-                            self.calibration_status = Some(format!(
-                                "自动温和校准已更新：{asset} {lbl}（盲测期望 {:+.2}R）",
-                                prop.candidate_oos.expectancy_r
-                            ));
+                    if settled > 0 {
+                        if self.ledger.auto_calibrate {
+                            if let Some(prop) = self.ledger.maybe_auto_calibrate(
+                                &asset,
+                                lbl,
+                                &bars,
+                                index >= 2 || self.chart_log_scale,
+                            ) {
+                                self.calibration_status = Some(format!(
+                                    "自动温和校准已更新：{asset} {lbl}（盲测期望 {:+.2}R）",
+                                    prop.candidate_oos.expectancy_r
+                                ));
+                            }
+                        }
+                        if self.ledger.survival.auto_gemini_evolve
+                            && self.ledger.survival.can_fund_gemini()
+                            && self.gemini_evolve_pending.is_none()
+                            && now_ms.saturating_sub(self.last_auto_gemini_stamp) >= 1_800_000
+                        {
+                            self.pending_auto_gemini_slot = Some(index.min(4));
                         }
                     }
                     let backtest = if index < 5 {
@@ -2348,14 +2374,24 @@ impl Diary {
             );
             let slot_lbl = calibration::period_slot_label(period);
             let cal_active = self.ledger.active_profile(&self.chart_asset, slot_lbl).is_some();
-            let cal_btn = if cal_active {
-                primary_action("已校准")
+            let surv_lbl = match self.ledger.survival.state() {
+                calibration::SurvivalState::Terminated => "断供",
+                calibration::SurvivalState::Critical => "濒危",
+                _ if cal_active => "已校准",
+                _ => "AI校准",
+            };
+            let cal_btn = if cal_active || self.ledger.survival.state() == calibration::SurvivalState::Thriving {
+                primary_action(surv_lbl)
             } else {
-                action("校准")
+                action(surv_lbl)
             };
             let cal_resp = ui
                 .put(cal_btn_rect, cal_btn)
-                .on_hover_text("打开本地策略自检账本与 Walk-Forward 盲测校准");
+                .on_hover_text(format!(
+                    "打开 Gemini AI 自养与盲测校准（当前：{} · 供养金 ${:.2}）",
+                    self.ledger.survival.state().label(),
+                    self.ledger.survival.balance_usd,
+                ));
             if cal_resp.clicked() {
                 self.open_calibration_modal(Some(self.resonance_period_idx.min(4)));
             }
@@ -3377,26 +3413,38 @@ impl Diary {
             hx += 5.0;
         }
 
-        let overview_w = 78.0;
+        let overview_w = 76.0;
         let overview_x = panel.right() - 14.0 - overview_w;
-        let cal_w = 72.0;
+        let cal_w = 82.0;
         let cal_x = overview_x - 6.0 - cal_w;
         let active_slot_lbl = ["1H", "4H", "日K", "周K", "月K"][self.resonance_period_idx.min(4)];
         let has_cal = self
             .ledger
             .active_profile(&self.chart_asset, active_slot_lbl)
             .is_some();
-        let cal_btn = if has_cal {
-            primary_action("已校准 ✓")
+        let cal_label = match self.ledger.survival.state() {
+            calibration::SurvivalState::Terminated => "☠ AI断供",
+            calibration::SurvivalState::Critical => "⚠ AI濒危",
+            calibration::SurvivalState::Thriving => "🌱 AI自养",
+            calibration::SurvivalState::Healthy if has_cal => "已校准 ✓",
+            calibration::SurvivalState::Healthy => "AI自养校准",
+        };
+        let cal_btn = if has_cal || self.ledger.survival.state() == calibration::SurvivalState::Thriving {
+            primary_action(cal_label)
         } else {
-            action("策略校准")
+            action(cal_label)
         };
         if ui
             .put(
                 egui::Rect::from_min_size(egui::pos2(cal_x, hy), Vec2::new(cal_w, 25.0)),
                 cal_btn,
             )
-            .on_hover_text("打开本地策略自检账本与 Walk-Forward 盲测校准（支持自动温和校准与导出复盘摘要）")
+            .on_hover_text(format!(
+                "Gemini AI 自养与样本外盲测校准（状态：{} · 供养金 ${:.2} · 策略累计 {:+.1} USDT）",
+                self.ledger.survival.state().label(),
+                self.ledger.survival.balance_usd,
+                self.ledger.survival.total_strategy_pnl_usd,
+            ))
             .clicked()
         {
             self.open_calibration_modal(Some(self.resonance_period_idx.min(4)));
@@ -5904,6 +5952,168 @@ impl Diary {
         self.run_calibration_for_slot(self.calibration_period_idx);
     }
 
+    fn gemini_api_key(&self) -> Option<String> {
+        analysis::Provider::Gemini
+            .env_key()
+            .map(|(_, v)| v)
+            .or_else(|| {
+                let k = self.analysis.gemini_key.trim();
+                (!k.is_empty()).then(|| k.to_owned())
+            })
+    }
+
+    fn launch_gemini_evolution(&mut self, ctx: &egui::Context, idx: usize, auto_apply: bool) {
+        if !self.ledger.survival.can_fund_gemini() {
+            self.calibration_status = Some(
+                "☠ Gemini 供养金已耗尽（$0.00），系统已硬性终止供养！需策略在实盘验证中重新赚回正盈利，或手动注入种子金复活。".into(),
+            );
+            return;
+        }
+        if self.gemini_evolve_pending.is_some() {
+            return;
+        }
+        let Some(key) = self.gemini_api_key() else {
+            self.calibration_status =
+                Some("请先在下方输入 Gemini API 密钥（或设置环境变量 GEMINI_API_KEY）。".into());
+            return;
+        };
+        let idx = idx.min(4);
+        let lbl = ["1H", "4H", "日K", "周K", "月K"][idx];
+        let market = self.wyckoff_market();
+        let bars: Vec<market::Candle> = self.wyckoff[idx]
+            .as_ref()
+            .filter(|s| s.asset == self.chart_asset && s.requested == market)
+            .map(|s| s.bars.clone())
+            .or_else(|| {
+                let matches_chart = calibration::period_slot_label(self.chart_period) == lbl;
+                (matches_chart && !self.chart.candles().is_empty())
+                    .then(|| self.chart.candles().to_vec())
+            })
+            .unwrap_or_default();
+        if bars.len() < 56 || self.chart_asset.is_empty() || self.chart_asset == "USDT" {
+            self.calibration_status = Some(format!(
+                "当前 {lbl} 历史 K 线不足（{} 根，需 ≥ 56 根才能送入样本外法庭验证）。",
+                bars.len()
+            ));
+            return;
+        }
+        let use_log = idx >= 2 || self.chart_log_scale;
+        let prop = calibration::run_walk_forward_calibration(
+            &self.chart_asset,
+            lbl,
+            &bars,
+            use_log,
+            &self.ledger,
+        );
+        self.calibration_proposal = Some(prop.clone());
+        let active_prof = self.ledger.active_profile(&self.chart_asset, lbl);
+        let dossier = calibration::build_gemini_dossier(
+            &self.chart_asset,
+            lbl,
+            &prop,
+            active_prof,
+            &self.ledger,
+        );
+        let model = self.gemini_model.clone();
+        let (tx, rx) = mpsc::channel();
+        let ctx_bg = ctx.clone();
+        let asset_name = self.chart_asset.clone();
+        let period_name = lbl.to_owned();
+        self.gemini_evolve_pending = Some(GeminiEvolveJob {
+            asset: asset_name.clone(),
+            period: period_name.clone(),
+            bars,
+            use_log,
+            auto_apply,
+            rx,
+        });
+        self.calibration_status = Some(format!(
+            "🧠 正在唤醒 {model} 读取本地验证账本与历史记忆，对 {asset_name} {period_name} 进行自我鞭策与策略进化…"
+        ));
+        std::thread::spawn(move || {
+            let res = analysis::gemini_evolve_strategy(&model, &key, &dossier);
+            let _ = tx.send(res);
+            ctx_bg.request_repaint();
+        });
+    }
+
+    fn poll_gemini_evolution(&mut self) {
+        let Some(ref job) = self.gemini_evolve_pending else {
+            return;
+        };
+        let done = match job.rx.try_recv() {
+            Ok(res) => Some(res),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("Gemini 进化请求已中断。")),
+            Err(mpsc::TryRecvError::Empty) => None,
+        };
+        let Some(result) = done else {
+            return;
+        };
+        let Some(job) = self.gemini_evolve_pending.take() else {
+            return;
+        };
+        match result {
+            Ok(reply) => {
+                match calibration::parse_and_judge_gemini_reply(
+                    &job.asset,
+                    &job.period,
+                    &job.bars,
+                    job.use_log,
+                    &reply,
+                    &mut self.ledger,
+                    job.auto_apply,
+                ) {
+                    Ok(ev) => {
+                        if ev.applied {
+                            self.recompute_resonance();
+                        }
+                        let terminated_now = !self.ledger.survival.can_fund_gemini();
+                        self.calibration_status = Some(if terminated_now {
+                            format!(
+                                "☠ Gen #{} 完成：{}｜供养金已耗尽（$0.00），系统已终止 Gemini 供养！",
+                                ev.generation, ev.verdict_note
+                            )
+                        } else if ev.applied {
+                            format!(
+                                "✓ Gen #{} 盲测胜出并自动上线：{}｜剩余供养金 ${:.2}",
+                                ev.generation, ev.verdict_note, ev.balance_after_usd
+                            )
+                        } else if ev.verdict_passed {
+                            format!(
+                                "✓ Gen #{} 通过样本外法庭验证：{}｜点「采纳此代提案」立即生效（剩余 ${:.2}）",
+                                ev.generation, ev.verdict_note, ev.balance_after_usd
+                            )
+                        } else {
+                            format!(
+                                "⚖ Gen #{} 已被样本外法庭打回：{}｜扣代谢费后剩余 ${:.2}",
+                                ev.generation, ev.verdict_note, ev.balance_after_usd
+                            )
+                        });
+                        if self.alert_notify && (terminated_now || ev.verdict_passed) {
+                            let title = if terminated_now {
+                                "虚拟日记 · Gemini 供养已终止"
+                            } else {
+                                "虚拟日记 · Gemini 策略进化通过盲测"
+                            };
+                            notify::send(
+                                title,
+                                &format!("Gen #{} [{} {}]", ev.generation, ev.asset, ev.period),
+                                &ev.verdict_note,
+                                true,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.calibration_status = Some(format!("Gemini 提案校验失败：{err}"));
+                    }
+                }
+            }
+            Err(err) => {
+                self.calibration_status = Some(format!("Gemini 唤醒失败：{err}"));
+            }
+        }
+    }
+
     fn run_calibration_for_slot(&mut self, idx: usize) {
         let idx = idx.min(4);
         let lbl = ["1H", "4H", "日K", "周K", "月K"][idx];
@@ -5950,16 +6160,247 @@ impl Diary {
         let mut want_track_now = false;
         let mut want_export = false;
         let mut want_clear_settled = false;
+        let mut want_gemini_evolve = false;
+        let mut want_revive = false;
+        let mut want_adopt_gen: Option<usize> = None;
         let mut auto_cal = self.ledger.auto_calibrate;
+        let mut auto_gemini = self.ledger.survival.auto_gemini_evolve;
+        let survival = self.ledger.survival;
+        let surv_state = survival.state();
+        let can_fund = survival.can_fund_gemini();
+        let gemini_busy = self.gemini_evolve_pending.is_some();
+        let env_gemini = analysis::Provider::Gemini.env_key().map(|(n, _)| n);
+        let has_gemini_key = env_gemini.is_some() || !self.analysis.gemini_key.trim().is_empty();
 
         let popup_act = Self::popup(
             &self.glass,
             ctx,
             "strategy calibration modal",
-            "策略自检与盲测校准（本地验证闭环）",
+            "Gemini AI 自养与策略盲测校准（本地验证闭环）",
             "关闭",
-            "运行盲测校准",
+            "运行本地盲测",
             |ui| {
+                // Featured Top Card: Gemini AI Self-Funding Survival Console
+                let surv_color = match surv_state {
+                    calibration::SurvivalState::Thriving => GAIN,
+                    calibration::SurvivalState::Healthy => ACCENT_CYAN,
+                    calibration::SurvivalState::Critical => ACCENT_AMBER,
+                    calibration::SurvivalState::Terminated => LOSS,
+                };
+                Frame::new()
+                    .fill(WELL)
+                    .stroke(Stroke::new(1.0_f32, with_alpha(surv_color, 150)))
+                    .corner_radius(10.0)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Gemini AI 自养生存池 · [{}]",
+                                    surv_state.label()
+                                ))
+                                .strong()
+                                .color(surv_color),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "供养金余额：${:.2}（约剩 {} 次反思）· 进化第 {} 代（采纳 {} / 打回 {}）",
+                                    survival.balance_usd,
+                                    survival.remaining_thoughts(),
+                                    survival.generation,
+                                    survival.accepted_evolutions,
+                                    survival.rejected_evolutions,
+                                ))
+                                .small()
+                                .color(INK),
+                            );
+                        });
+                        let life_ratio = (survival.balance_usd / 15.0).clamp(0.0, 1.0) as f32;
+                        ui.add(
+                            egui::ProgressBar::new(life_ratio)
+                                .desired_height(8.0)
+                                .fill(surv_color),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "自养账本（单笔模拟1R=${:.0}）：策略累计盈亏 {:+.2} USDT · 盈利反哺AI({:.0}%) +${:.2} · 亏损问责({:.1}%) -${:.2} · 代谢 -${:.2} · 真实API约 ${:.4} ({} tokens)",
+                                survival.unit_risk_usd,
+                                survival.total_strategy_pnl_usd,
+                                survival.profit_share_pct,
+                                survival.total_fed_to_ai_usd,
+                                survival.loss_penalty_pct,
+                                survival.total_penalties_usd,
+                                survival.total_metabolic_burn_usd,
+                                survival.total_real_api_cost_usd,
+                                survival.total_tokens,
+                            ))
+                            .small()
+                            .color(DIM),
+                        );
+                        if !can_fund {
+                            ui.label(
+                                RichText::new(
+                                    "☠ 供养已终止：余额归零，软件已硬性锁死禁止继续消耗 Gemini 算力！需本地策略在实盘验证中重新赚回正盈利自动复活，或由你手动注入种子金。",
+                                )
+                                .small()
+                                .strong()
+                                .color(LOSS),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            egui::ComboBox::from_id_salt("gemini evolve model")
+                                .width(134.0)
+                                .selected_text(&self.gemini_model)
+                                .show_ui(ui, |ui| {
+                                    for &m in analysis::Provider::Gemini.models() {
+                                        ui.selectable_value(&mut self.gemini_model, m.into(), m);
+                                    }
+                                });
+                            if let Some(env_name) = env_gemini {
+                                ui.label(
+                                    RichText::new(format!("✓ 环境变量 {env_name}"))
+                                        .small()
+                                        .color(GAIN),
+                                );
+                            } else {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.analysis.gemini_key)
+                                        .password(true)
+                                        .desired_width(170.0)
+                                        .hint_text("输入 Gemini API 密钥（仅内存）"),
+                                );
+                            }
+                            let evolve_enabled =
+                                can_fund && !gemini_busy && has_gemini_key && !asset.is_empty() && asset != "USDT";
+                            let evolve_btn = ui
+                                .add_enabled(
+                                    evolve_enabled,
+                                    primary_action(if gemini_busy {
+                                        "Gemini 反思进化中…"
+                                    } else if !can_fund {
+                                        "☠ 已断供（锁定）"
+                                    } else {
+                                        "🧠 唤醒 Gemini 自我诊断并优化"
+                                    }),
+                                )
+                                .on_hover_text(if !can_fund {
+                                    "供养金已归零，已终止供养！需策略赚回正盈利或点击右侧注资复活"
+                                } else if !has_gemini_key {
+                                    "请先输入 Gemini API 密钥或设置环境变量 GEMINI_API_KEY"
+                                } else {
+                                    "将本地验证账本、MAE/MFE、错题与历代进化记忆发给 Gemini，令其自我鞭策并提出参数提案，由后35%样本外盲测法庭裁决（消耗 $0.25 代谢供养金）"
+                                });
+                            if evolve_btn.clicked() {
+                                want_gemini_evolve = true;
+                            }
+                            if gemini_busy {
+                                ui.spinner();
+                            }
+                            if matches!(
+                                surv_state,
+                                calibration::SurvivalState::Critical | calibration::SurvivalState::Terminated
+                            ) && ui
+                                .add(action("注资复活 (+$5)"))
+                                .on_hover_text("人工向 Gemini 生存池注入 $5.00 种子算力金（复活次数将被记录）")
+                                .clicked()
+                            {
+                                want_revive = true;
+                            }
+                        });
+                        ui.checkbox(&mut auto_gemini, "实盘结算后自动唤醒 Gemini 反思进化（每30分钟限频 · 断供自动停用）");
+
+                        // Latest Gemini Self-Critique & OOS Courtroom Verdict
+                        if let Some(ev) = self.ledger.evolutions.first() {
+                            ui.separator();
+                            let v_col = if ev.verdict_passed { GAIN } else { ACCENT_AMBER };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "最新一代 Gen #{} [{} {} · {}] · {}",
+                                        ev.generation, ev.asset, ev.period, ev.model, ev.verdict_note
+                                    ))
+                                    .small()
+                                    .strong()
+                                    .color(v_col),
+                                );
+                                if ev.verdict_passed && !ev.applied {
+                                    if ui.add(primary_action("采纳此代提案")).clicked() {
+                                        want_adopt_gen = Some(0);
+                                    }
+                                } else if ev.applied {
+                                    ui.label(RichText::new("（已上线生效）").small().color(GAIN));
+                                }
+                            });
+                            ui.label(
+                                RichText::new(format!("🔍 策略诊断：{}", ev.diagnosis))
+                                    .small()
+                                    .color(INK),
+                            );
+                            ui.label(
+                                RichText::new(format!("🔥 自我鞭策：{}", ev.self_critique))
+                                    .small()
+                                    .color(ACCENT_LAVENDER),
+                            );
+                            if !ev.expected_improvement.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("🎯 预期改进：{}", ev.expected_improvement))
+                                        .small()
+                                        .color(DIM),
+                                );
+                            }
+                            if !ev.next_rule_hint.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("📌 现货纪律提示：{}", ev.next_rule_hint))
+                                        .small()
+                                        .color(ACCENT_CYAN),
+                                );
+                            }
+                            if self.ledger.evolutions.len() > 1 {
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new("历代进化记忆（供 Gemini 下次反思对照）：")
+                                        .small()
+                                        .color(MUTED),
+                                );
+                                for (idx_ev, item) in self.ledger.evolutions.iter().take(5).enumerate() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let tag = if item.applied {
+                                            "✓已上线"
+                                        } else if item.verdict_passed {
+                                            "✓通过"
+                                        } else {
+                                            "✗打回"
+                                        };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Gen #{} [{} {}] {tag} · 盲测 {:+.2}R→{:+.2}R · 止损{:.2}x/T1 {:.2}x · 余额${:.2}",
+                                                item.generation,
+                                                item.asset,
+                                                item.period,
+                                                item.baseline_oos.expectancy_r,
+                                                item.gemini_oos.expectancy_r,
+                                                item.proposed.sl_buffer_mult,
+                                                item.proposed.t1_mult,
+                                                item.balance_after_usd,
+                                            ))
+                                            .small()
+                                            .color(if item.verdict_passed { GAIN } else { MUTED }),
+                                        );
+                                        if idx_ev > 0
+                                            && item.verdict_passed
+                                            && !item.applied
+                                            && ui.small_button("采纳").clicked()
+                                        {
+                                            want_adopt_gen = Some(idx_ev);
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    });
+                ui.add_space(6.0);
+
                 // Row 1: Asset + Period Tabs + Auto-Calibrate Toggle
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -6231,6 +6672,44 @@ impl Diary {
             } else {
                 "已关闭自动温和校准（改为手动一键校准模式）".into()
             });
+        }
+        if auto_gemini != self.ledger.survival.auto_gemini_evolve {
+            self.ledger.survival.auto_gemini_evolve = auto_gemini;
+            let _ = self.ledger.save();
+            self.calibration_status = Some(if auto_gemini {
+                "✓ 已开启「实盘结算后自动唤醒 Gemini 反思」（受供养金余额与30分钟限频保护）".into()
+            } else {
+                "已关闭自动唤醒 Gemini 反思（改为手动唤醒模式）".into()
+            });
+        }
+        if want_revive {
+            self.ledger.survival.revive_grant(5.0);
+            let _ = self.ledger.save();
+            self.calibration_status = Some(format!(
+                "✓ 已向 Gemini 生存池注入 +$5.00 种子算力金（当前余额 ${:.2} · 第 {} 次复活）",
+                self.ledger.survival.balance_usd, self.ledger.survival.revive_count
+            ));
+        }
+        if want_gemini_evolve {
+            self.launch_gemini_evolution(ctx, selected_idx, false);
+        }
+        if let Some(ev_idx) = want_adopt_gen {
+            if let Some(ev) = self.ledger.evolutions.get_mut(ev_idx) {
+                if ev.verdict_passed {
+                    ev.applied = true;
+                    let (a, p, prof, gen_num) = (
+                        ev.asset.clone(),
+                        ev.period.clone(),
+                        ev.proposed,
+                        ev.generation,
+                    );
+                    self.ledger.apply_profile(&a, &p, prof);
+                    self.recompute_resonance();
+                    self.calibration_status = Some(format!(
+                        "✓ 已采纳 Gemini Gen #{gen_num} 进化提案并上线至 {a} {p}！"
+                    ));
+                }
+            }
         }
         if selected_idx != self.calibration_period_idx {
             self.calibration_period_idx = selected_idx;
@@ -6950,6 +7429,17 @@ impl eframe::App for Diary {
                     self.dashboard(ui, ctx);
                 }
             });
+        self.poll_gemini_evolution();
+        if let Some(slot) = self.pending_auto_gemini_slot.take() {
+            if self.ledger.survival.auto_gemini_evolve
+                && self.ledger.survival.can_fund_gemini()
+                && self.gemini_evolve_pending.is_none()
+                && self.gemini_api_key().is_some()
+            {
+                self.last_auto_gemini_stamp = chrono::Utc::now().timestamp_millis();
+                self.launch_gemini_evolution(ctx, slot, true);
+            }
+        }
         if !self.compact {
             self.analysis_dialog(ctx);
             self.calibration_dialog(ctx);
