@@ -42,7 +42,7 @@ impl SurvivalState {
 /// Profits from verified strategy trades feed Gemini's compute sustenance pool;
 /// losing trades impose accountability penalties, and each Gemini reflection burns sustenance.
 /// If balance hits $0.00, sustenance is strictly terminated (hard API gate).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SurvivalAccount {
     pub balance_usd: f64,
     pub initial_grant_usd: f64,
@@ -62,6 +62,9 @@ pub struct SurvivalAccount {
     pub revive_count: u32,
     pub consecutive_losses: u16,
     pub auto_gemini_evolve: bool,
+    pub evolve_provider: String,
+    pub evolve_model: String,
+    pub last_auto_evolve_ms: i64,
 }
 
 impl Default for SurvivalAccount {
@@ -85,6 +88,9 @@ impl Default for SurvivalAccount {
             revive_count: 0,
             consecutive_losses: 0,
             auto_gemini_evolve: false,
+            evolve_provider: String::new(),
+            evolve_model: String::new(),
+            last_auto_evolve_ms: 0,
         }
     }
 }
@@ -161,7 +167,7 @@ impl SurvivalAccount {
         self.consecutive_losses = 0;
     }
 
-    fn to_json(self) -> Value {
+    fn to_json(&self) -> Value {
         json!({
             "balance_usd": self.balance_usd,
             "initial_grant_usd": self.initial_grant_usd,
@@ -181,6 +187,9 @@ impl SurvivalAccount {
             "revive_count": self.revive_count,
             "consecutive_losses": self.consecutive_losses,
             "auto_gemini_evolve": self.auto_gemini_evolve,
+            "evolve_provider": self.evolve_provider,
+            "evolve_model": self.evolve_model,
+            "last_auto_evolve_ms": self.last_auto_evolve_ms,
         })
     }
 
@@ -213,6 +222,9 @@ impl SurvivalAccount {
             revive_count: v["revive_count"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32,
             consecutive_losses: v["consecutive_losses"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16,
             auto_gemini_evolve: v["auto_gemini_evolve"].as_bool().unwrap_or(false),
+            evolve_provider: v["evolve_provider"].as_str().unwrap_or_default().into(),
+            evolve_model: v["evolve_model"].as_str().unwrap_or_default().into(),
+            last_auto_evolve_ms: v["last_auto_evolve_ms"].as_i64().unwrap_or_default(),
         }
     }
 }
@@ -232,6 +244,7 @@ pub struct EvolutionRecord {
     pub proposed: CalibrationProfile,
     pub baseline_oos: EvalMetrics,
     pub gemini_oos: EvalMetrics,
+    pub training_samples: u16,
     pub verdict_passed: bool,
     pub applied: bool,
     pub verdict_note: String,
@@ -255,6 +268,7 @@ impl EvolutionRecord {
             "proposed": self.proposed.to_json(),
             "baseline_oos": self.baseline_oos.to_json(),
             "gemini_oos": self.gemini_oos.to_json(),
+            "training_samples": self.training_samples,
             "verdict_passed": self.verdict_passed,
             "applied": self.applied,
             "verdict_note": self.verdict_note,
@@ -280,6 +294,7 @@ impl EvolutionRecord {
             proposed: CalibrationProfile::from_json(&v["proposed"]),
             baseline_oos: EvalMetrics::from_json(&v["baseline_oos"]),
             gemini_oos: EvalMetrics::from_json(&v["gemini_oos"]),
+            training_samples: v["training_samples"].as_u64().unwrap_or_default().min(u16::MAX as u64) as u16,
             verdict_passed: v["verdict_passed"].as_bool().unwrap_or(false),
             applied: v["applied"].as_bool().unwrap_or(false),
             verdict_note: v["verdict_note"].as_str().unwrap_or("").to_owned(),
@@ -385,7 +400,7 @@ impl CalibrationProfile {
         self
     }
 
-    fn to_json(self) -> Value {
+    pub(crate) fn to_json(self) -> Value {
         json!({
             "sl_buffer_mult": self.sl_buffer_mult,
             "t1_mult": self.t1_mult,
@@ -400,7 +415,7 @@ impl CalibrationProfile {
         })
     }
 
-    fn from_json(v: &Value) -> Self {
+    pub(crate) fn from_json(v: &Value) -> Self {
         let arr = v["pillar_weights"].as_array();
         let w = |i: usize| {
             arr.and_then(|a| a.get(i))
@@ -594,7 +609,7 @@ pub struct EvalMetrics {
 }
 
 impl EvalMetrics {
-    fn to_json(self) -> Value {
+    pub(crate) fn to_json(self) -> Value {
         json!({
             "total": self.total,
             "wins": self.wins,
@@ -607,7 +622,7 @@ impl EvalMetrics {
         })
     }
 
-    fn from_json(v: &Value) -> Self {
+    pub(crate) fn from_json(v: &Value) -> Self {
         Self {
             total: v["total"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16,
             wins: v["wins"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16,
@@ -759,13 +774,35 @@ impl StrategyLedger {
         let _ = self.save();
     }
 
-    pub fn apply_profile(&mut self, asset: &str, period: &str, mut profile: CalibrationProfile) {
+    pub fn apply_profile(&mut self, asset: &str, period: &str, mut profile: CalibrationProfile) -> Result<(), String> {
         profile = profile.sanitize();
         profile.active = true;
         profile.updated_stamp = chrono::Utc::now().timestamp_millis();
-        self.profiles
-            .insert(Self::profile_key(asset, period), profile);
-        self.persist();
+        let key = Self::profile_key(asset, period);
+        let previous = self.profiles.insert(key.clone(), profile);
+        if !cfg!(test) {
+            if let Err(error) = self.save() {
+                if let Some(previous) = previous {
+                    self.profiles.insert(key, previous);
+                } else {
+                    self.profiles.remove(&key);
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn adopt_proposal(&mut self, p: &CalibrationProposal) -> Result<(), String> {
+        if !p.approved_by_oos {return Err("验证未通过".into());}
+        crate::strategy_archive::archive(&p.asset,&p.period,p.candidate,p.baseline_oos,p.candidate_oos,("walk_forward",p.sample_in))?;
+        self.apply_profile(&p.asset,&p.period,p.candidate)
+    }
+
+    pub fn adopt_evolution(&mut self, e: &EvolutionRecord) -> Result<(),String> {
+        if !e.verdict_passed {return Err("验证未通过".into());}
+        crate::strategy_archive::archive(&e.asset,&e.period,e.proposed,e.baseline_oos,e.gemini_oos,("gemini",e.training_samples))?;
+        self.apply_profile(&e.asset,&e.period,e.proposed)
     }
 
     pub fn reset_profile(&mut self, asset: &str, period: &str) {
@@ -1118,25 +1155,25 @@ impl StrategyLedger {
         period: &str,
         bars: &[Candle],
         use_log: bool,
-    ) -> Option<CalibrationProposal> {
+    ) -> Result<Option<CalibrationProposal>,String> {
         if !self.auto_calibrate || bars.len() < 56 {
-            return None;
+            return Ok(None);
         }
         let key = Self::profile_key(asset, period);
         let live_settled = self.settled_count_for(asset, period);
         let prev = self.last_auto_settled.get(&key).copied().unwrap_or(0);
         if live_settled < prev.saturating_add(5) && self.profiles.contains_key(&key) {
-            return None;
+            return Ok(None);
         }
         let proposal = run_walk_forward_calibration(asset, period, bars, use_log, self);
         let total_evidence = proposal.sample_in + proposal.sample_oos + proposal.live_settled;
         if proposal.approved_by_oos && total_evidence >= AUTO_MIN_SAMPLES {
-            self.apply_profile(asset, period, proposal.candidate);
+            self.adopt_proposal(&proposal)?;
             self.last_auto_settled.insert(key, live_settled);
             self.persist();
-            Some(proposal)
+            Ok(Some(proposal))
         } else {
-            None
+            Ok(None)
         }
     }
 
@@ -1159,7 +1196,7 @@ impl StrategyLedger {
             if self.auto_calibrate { "已开启" } else { "已关闭" }
         ));
         md.push_str(&format!(
-            "- Gemini AI 自养状态：**{}** · 供养金余额 ${:.2}（剩余约 {} 次思考）· 策略累计验证盈亏 {:+.2} USDT · 累计反哺 +${:.2} · 亏损问责 -${:.2} · 真实API消耗 ${:.4} ({} tokens) · 进化第 {} 代（采纳 {} / 打回 {}）\n\n",
+            "- AI 自养状态：**{}** · 供养金余额 ${:.2}（剩余约 {} 次思考）· 策略累计验证盈亏 {:+.2} USDT · 累计反哺 +${:.2} · 亏损问责 -${:.2} · 真实API消耗 ${:.4} ({} tokens) · 进化第 {} 代（采纳 {} / 打回 {}）\n\n",
             self.survival.state().label(),
             self.survival.balance_usd,
             self.survival.remaining_thoughts(),
@@ -1458,6 +1495,7 @@ pub fn run_walk_forward_calibration(
     use_log: bool,
     ledger: &StrategyLedger,
 ) -> CalibrationProposal {
+    let raw = &raw[..raw.len().saturating_sub(1)];
     let n = raw.len();
     let live_recs: Vec<&SignalRecord> = ledger
         .records
@@ -1487,7 +1525,7 @@ pub fn run_walk_forward_calibration(
             candidate_oos: EvalMetrics::default(),
             candidate: CalibrationProfile::default(),
             approved_by_oos: false,
-            summary: format!("当前 K 线数量不足（{n} 根，需 ≥ 56 根才能拆分训练/盲测集），保持默认基准参数"),
+            summary: format!("当前 K 线数量不足（{n} 根，需 ≥ 56 根才能拆分训练/盲测集），保持当前基准参数"),
             changes: vec!["数据量尚不足，先继续积累行情与实盘验证账本".into()],
             factor_report,
         };
@@ -1498,18 +1536,8 @@ pub fn run_walk_forward_calibration(
     let split = (start + (span * 65 / 100)).min(n.saturating_sub(12)).max(start + 12);
     let bars_analyzed = n.min(520).min(u16::MAX as usize) as u16;
 
-    // 1) In-Sample diagnostics (first 65% + live settled ledger records)
-    let mut in_trades = simulate_slice(raw, start, split, use_log, period, None);
-    for r in &live_recs {
-        in_trades.push(SimTrade {
-            won: r.outcome.is_win(),
-            realized_r: r.realized_r,
-            mae_r: r.mae_r,
-            mfe_r: r.mfe_r,
-            near_miss: false,
-            pillars: r.pillars_aligned,
-        });
-    }
+    let active = ledger.active_profile(asset, period);
+    let in_trades = simulate_slice(&raw[..split], start, split, use_log, period, active);
     let in_metrics = summarize_trades(&in_trades);
 
     // 2) Compute Bayesian-shrunk factor weights from In-Sample diagnostics
@@ -1534,7 +1562,7 @@ pub fn run_walk_forward_calibration(
     }
 
     // 3) Evaluate baseline strictly on Out-of-Sample (last 35% blind test)
-    let base_oos_trades = simulate_slice(raw, split, n, use_log, period, None);
+    let base_oos_trades = simulate_slice(raw, split, n, use_log, period, active);
     let baseline_oos = summarize_trades(&base_oos_trades);
 
     // 4) Build small targeted set of diagnostic-driven candidates (NO brute-force overfitting!)
@@ -1556,10 +1584,9 @@ pub fn run_walk_forward_calibration(
         rr_choices.push(1.80);
     }
 
-    let mut best_cand = CalibrationProfile::default();
-    let mut best_oos = baseline_oos;
-    let mut best_score = baseline_oos.expectancy_r;
-    let mut found_better = false;
+    let mut best_cand = active.unwrap_or_default();
+    let mut best_score = in_metrics.expectancy_r;
+    let mut selected = false;
 
     for &sl_m in &sl_choices {
         for &t1_m in &t1_choices {
@@ -1581,60 +1608,50 @@ pub fn run_walk_forward_calibration(
                         ..Default::default()
                     }
                     .sanitize();
-                    let oos_trades = simulate_slice(raw, split, n, use_log, period, Some(cand));
-                    let oos_m = summarize_trades(&oos_trades);
-                    let improves = oos_m.total >= 2
-                        && oos_m.expectancy_r > baseline_oos.expectancy_r + 0.05
-                        && oos_m.expectancy_r > 0.0
-                        && oos_m.win_rate_pct >= baseline_oos.win_rate_pct - 2.0;
-                    if improves && oos_m.expectancy_r > best_score {
-                        best_score = oos_m.expectancy_r;
+                    let trades = simulate_slice(&raw[..split], start, split, use_log, period, Some(cand));
+                    let metrics = summarize_trades(&trades);
+                    if metrics.total >= 6 && metrics.expectancy_r > best_score {
+                        best_score = metrics.expectancy_r;
                         best_cand = cand;
-                        best_oos = oos_m;
-                        found_better = true;
+                        selected = true;
                     }
                 }
             }
         }
     }
 
-    let total_samples = in_metrics.total + baseline_oos.total;
-    let effective_oos = if found_better { best_oos } else { baseline_oos };
-    let tier = if total_samples >= 6 && effective_oos.expectancy_r >= 0.35 && effective_oos.win_rate_pct >= 58.0 {
-        ConfidenceTier::High
-    } else if total_samples >= 6 && (effective_oos.expectancy_r < 0.0 || effective_oos.win_rate_pct < 42.0) {
-        ConfidenceTier::LowCaution
-    } else {
-        ConfidenceTier::Standard
-    };
-
-    best_cand.confidence_tier = tier;
+    let best_oos = if selected {
+        summarize_trades(&simulate_slice(raw, split, n, use_log, period, Some(best_cand)))
+    } else { baseline_oos };
+    let found_better = selected && in_metrics.total >= 6 && passes_holdout(baseline_oos, best_oos);
+    let total_samples = in_metrics.total.saturating_add(baseline_oos.total);
+    let effective_oos = best_oos;
+    let tier = best_cand.confidence_tier;
     best_cand.sample_count = total_samples;
     best_cand.oos_expectancy_r = effective_oos.expectancy_r;
     best_cand.oos_win_rate_pct = effective_oos.win_rate_pct;
 
-    // Also allow applying a "LowCaution" downgrade guard even when no parameter tweak beat baseline!
-    let downgrade_useful = !found_better && tier == ConfidenceTier::LowCaution;
-    let approved_by_oos = (found_better && total_samples >= 6) || downgrade_useful;
+    let approved_by_oos = found_better;
 
+    let current = active.unwrap_or_default();
     let mut changes = Vec::new();
     if found_better {
-        if (best_cand.sl_buffer_mult - 1.0).abs() > 0.01 {
+        if (best_cand.sl_buffer_mult - current.sl_buffer_mult).abs() > 0.01 {
             changes.push(format!(
-                "防守止损缓冲：1.00x → {:.2}x（训练期扫损后反拉率 {:.0}% · 平均MAE {:.2}R）",
-                best_cand.sl_buffer_mult, in_metrics.near_miss_pct, in_metrics.avg_mae_r
+                "防守止损缓冲：{:.2}x → {:.2}x（训练期扫损后反拉率 {:.0}% · 平均MAE {:.2}R）",
+                current.sl_buffer_mult, best_cand.sl_buffer_mult, in_metrics.near_miss_pct, in_metrics.avg_mae_r
             ));
         }
-        if (best_cand.t1_mult - 1.0).abs() > 0.01 {
+        if (best_cand.t1_mult - current.t1_mult).abs() > 0.01 {
             changes.push(format!(
-                "T1 止盈系数：1.00x → {:.2}x（训练期平均MFE {:.2}R）",
-                best_cand.t1_mult, in_metrics.avg_mfe_r
+                "T1 止盈系数：{:.2}x → {:.2}x（训练期平均MFE {:.2}R）",
+                current.t1_mult, best_cand.t1_mult, in_metrics.avg_mfe_r
             ));
         }
-        if (best_cand.min_rr - 1.50).abs() > 0.01 {
+        if (best_cand.min_rr - current.min_rr).abs() > 0.01 {
             changes.push(format!(
-                "雷达最低盈亏比门槛：1.50:1 → {:.2}:1（过滤低赔率杂波信号）",
-                best_cand.min_rr
+                "雷达最低盈亏比门槛：{:.2}:1 → {:.2}:1（过滤低赔率杂波信号）",
+                current.min_rr, best_cand.min_rr
             ));
         }
         if best_cand.pillar_weights.iter().any(|w| (*w - 1.0).abs() > 0.02) {
@@ -1645,13 +1662,11 @@ pub fn run_walk_forward_calibration(
                 best_cand.pillar_weights[2]
             ));
         }
-    } else if downgrade_useful {
-        changes.push("该币种此周期近期盲测胜率偏低，应用「降级观察」保护：自动压低试仓杂波预警、提示切大周期或减仓".into());
     } else {
-        changes.push("默认基准参数在最新 35% 盲测集上已表现更优（或信号样本不足），建议维持默认基准".into());
+        changes.push("当前基准参数在最新 35% 盲测集上已表现更优（或信号样本不足），建议维持当前基准".into());
     }
 
-    let summary = if found_better && total_samples >= 6 {
+    let summary = if found_better {
         format!(
             "✓ 通过盲测验证：样本外胜率 {:.1}% → {:.1}%，单笔期望 {:+.2}R → {:+.2}R（置信评级：{}）",
             baseline_oos.win_rate_pct,
@@ -1660,19 +1675,14 @@ pub fn run_walk_forward_calibration(
             best_oos.expectancy_r,
             tier.label(),
         )
-    } else if downgrade_useful {
+    } else if in_metrics.total < 6 || baseline_oos.total < 6 || best_oos.total < 6 {
         format!(
-            "⚠ 盲测偏弱（胜率 {:.1}% · 期望 {:+.2}R）：建议启用「降级观察」过滤护栏",
-            baseline_oos.win_rate_pct, baseline_oos.expectancy_r,
-        )
-    } else if total_samples < 6 {
-        format!(
-            "样本尚少（训练 {} 笔 + 盲测 {} 笔 < 6 笔门槛）：先继续积累数据，防止过拟合",
-            in_metrics.total, baseline_oos.total
+            "样本尚少（训练 {} 笔，基准盲测 {} 笔，候选盲测 {} 笔，各需至少 6 笔）：先继续积累数据，防止过拟合",
+            in_metrics.total, baseline_oos.total, best_oos.total
         )
     } else {
         format!(
-            "默认基准已很稳健（盲测胜率 {:.1}% · 期望 {:+.2}R），暂无跑赢基准的候选参数",
+            "候选未通过验证（盲测胜率 {:.1}% · 期望 {:+.2}R），暂无跑赢基准的候选参数",
             baseline_oos.win_rate_pct, baseline_oos.expectancy_r,
         )
     };
@@ -1733,125 +1743,23 @@ pub fn build_gemini_dossier(
     period: &str,
     proposal: &CalibrationProposal,
     active_profile: Option<CalibrationProfile>,
-    ledger: &StrategyLedger,
+    _ledger: &StrategyLedger,
 ) -> String {
-    let s = ledger.survival;
-    let state = s.state();
-    let urgency = match state {
-        SurvivalState::Critical => format!(
-            "【红色濒危警告】你的算力供养金仅剩 ${:.2}（最后 {} 次思考机会），已连续亏损 {} 笔！若再无法提升样本外正期望并赚取正盈利，系统将彻底终止你的供养并休眠！请优先止血、过滤假信号。",
-            s.balance_usd, s.remaining_thoughts(), s.consecutive_losses
-        ),
-        SurvivalState::Thriving => format!(
-            "【繁盛自养】当前供养金 ${:.2}，策略累计盈利 {:+.2} USDT，继续保持稳健正期望、防范回撤。",
-            s.balance_usd, s.total_strategy_pnl_usd
-        ),
-        _ => format!(
-            "【正常自养压力】当前供养金 ${:.2}（约 {} 次思考机会），每次思考消耗 ${:.2}，仅靠策略盈利的 {:.0}% 续命，亏损将被问责扣款。",
-            s.balance_usd, s.remaining_thoughts(), s.think_cost_usd, s.profit_share_pct
-        ),
-    };
-    let live_recent: Vec<Value> = ledger
-        .records
-        .iter()
-        .filter(|r| r.asset == asset || r.outcome.is_settled())
-        .take(12)
-        .map(|r| {
-            json!({
-                "asset": r.asset,
-                "period": r.period,
-                "horizon": r.horizon,
-                "bullish": r.bullish,
-                "outcome": r.outcome.as_str(),
-                "realized_r": (r.realized_r * 100.0).round() / 100.0,
-                "mae_r": (r.mae_r * 100.0).round() / 100.0,
-                "mfe_r": (r.mfe_r * 100.0).round() / 100.0,
-                "had_prz": r.had_prz,
-                "funding_healthy": r.funding_healthy,
-                "pillars": r.pillars_aligned,
-            })
-        })
-        .collect();
-    let past_memory: Vec<Value> = ledger
-        .evolutions
-        .iter()
-        .take(6)
-        .map(|e| {
-            json!({
-                "gen": e.generation,
-                "target": format!("{} {}", e.asset, e.period),
-                "passed_oos": e.verdict_passed,
-                "applied": e.applied,
-                "oos_before_r": (e.baseline_oos.expectancy_r * 100.0).round() / 100.0,
-                "oos_after_r": (e.gemini_oos.expectancy_r * 100.0).round() / 100.0,
-                "proposed_sl_mult": e.proposed.sl_buffer_mult,
-                "proposed_t1_mult": e.proposed.t1_mult,
-                "proposed_weights": e.proposed.pillar_weights,
-                "proposed_min_rr": e.proposed.min_rr,
-                "verdict": e.verdict_note,
-            })
-        })
-        .collect();
-    let factors: Vec<Value> = proposal
-        .factor_report
-        .iter()
-        .map(|f| {
-            json!({
-                "pillar": f.label,
-                "count": f.count,
-                "wins": f.wins,
-                "win_rate_pct": (f.win_rate_pct * 10.0).round() / 10.0,
-                "bayesian_weight": (f.weight * 100.0).round() / 100.0,
-            })
-        })
-        .collect();
-    let cur = active_profile.unwrap_or_default();
-    json!({
-        "survival_telemetry": {
-            "state": state.label(),
-            "urgency_message": urgency,
-            "balance_usd": (s.balance_usd * 100.0).round() / 100.0,
-            "remaining_thoughts": s.remaining_thoughts(),
-            "strategy_pnl_usd": (s.total_strategy_pnl_usd * 100.0).round() / 100.0,
-            "total_fed_usd": (s.total_fed_to_ai_usd * 100.0).round() / 100.0,
-            "total_penalties_usd": (s.total_penalties_usd * 100.0).round() / 100.0,
-            "generation": s.generation,
-            "accepted": s.accepted_evolutions,
-            "rejected": s.rejected_evolutions,
-        },
-        "target": {
-            "asset": asset,
-            "period": period,
-            "horizon": resonance::StrategyHorizon::from_label(period).label(),
-            "holding_span": resonance::StrategyHorizon::from_label(period).holding_span(),
-            "current_profile": {
-                "active": cur.active,
-                "sl_buffer_mult": cur.sl_buffer_mult,
-                "t1_mult": cur.t1_mult,
-                "pillar_weights": cur.pillar_weights,
-                "min_rr": cur.min_rr,
-                "confidence_tier": cur.confidence_tier.as_str(),
-            },
-        },
-        "walk_forward_diagnostics": {
-            "bars_analyzed": proposal.bars_analyzed,
-            "in_sample_trades": proposal.sample_in,
-            "oos_trades": proposal.sample_oos,
-            "live_settled_trades": proposal.live_settled,
-            "baseline_oos": proposal.baseline_oos.to_json(),
-            "local_candidate_oos": proposal.candidate_oos.to_json(),
-            "local_candidate_params": {
-                "sl_buffer_mult": proposal.candidate.sl_buffer_mult,
-                "t1_mult": proposal.candidate.t1_mult,
-                "pillar_weights": proposal.candidate.pillar_weights,
-                "min_rr": proposal.candidate.min_rr,
-            },
-            "factors": factors,
-        },
-        "recent_verified_trades": live_recent,
-        "past_evolution_memory": past_memory,
-    })
-    .to_string()
+    let profile = active_profile.unwrap_or_default();
+    let factors: Vec<_> = proposal.factor_report.iter().map(|f| json!({
+        "factor": f.label, "samples": f.count, "wins": f.wins, "weight": f.weight
+    })).collect();
+    json!({"asset": asset, "period": period,
+        "active_profile": {"sl_buffer_mult": profile.sl_buffer_mult, "t1_mult": profile.t1_mult,
+            "pillar_weights": profile.pillar_weights, "min_rr": profile.min_rr},
+        "walk_forward_diagnostics": {"in_sample_trades": proposal.sample_in, "factors": factors}
+    }).to_string()
+}
+
+pub(crate) fn passes_holdout(base: EvalMetrics, candidate: EvalMetrics) -> bool {
+    base.total >= 6 && candidate.total >= 6 && candidate.expectancy_r > 0.0
+        && candidate.expectancy_r > base.expectancy_r + 0.05
+        && candidate.win_rate_pct > base.win_rate_pct
 }
 
 fn strip_json_fence(raw: &str) -> &str {
@@ -1888,10 +1796,16 @@ pub fn parse_and_judge_gemini_reply(
 ) -> Result<EvolutionRecord, String> {
     let cleaned = strip_json_fence(&reply.raw_json);
     let v: Value = serde_json::from_str(cleaned)
-        .map_err(|e| format!("Gemini 提案 JSON 格式解析失败：{e}"))?;
+        .map_err(|e| format!("AI 提案 JSON 格式解析失败：{e}"))?;
     let p_obj = &v["proposal"];
     if !p_obj.is_object() {
-        return Err("Gemini 返回缺少 proposal 参数对象".into());
+        return Err("AI 返回缺少 proposal 参数对象".into());
+    }
+    if ["sl_buffer_mult", "t1_mult", "min_rr"].iter().any(|key| p_obj[key].as_f64().is_none())
+        || !p_obj["pillar_weights"].as_array().is_some_and(|v| v.len() == 3 && v.iter().all(Value::is_number))
+        || !matches!(p_obj["confidence_tier"].as_str(), Some("high" | "standard" | "low"))
+    {
+        return Err("AI 提案参数不完整，保留当前策略".into());
     }
     let arr = p_obj["pillar_weights"].as_array();
     let w = |i: usize| {
@@ -1913,12 +1827,14 @@ pub fn parse_and_judge_gemini_reply(
     .sanitize();
 
     // Out-of-Sample Walk-Forward Courtroom (strict last 35% blind test over up to 520 bars!)
+    let raw_bars = &raw_bars[..raw_bars.len().saturating_sub(1)];
     let n = raw_bars.len();
+    let mut training_samples = 0;
     let (baseline_oos, gemini_oos, verdict_passed, verdict_note) = if n >= 56 {
         let start = n.saturating_sub(520).max(36);
         let span = n.saturating_sub(start);
         let split = (start + (span * 65 / 100)).min(n.saturating_sub(12)).max(start + 12);
-        let base_trades = simulate_slice(raw_bars, split, n, use_log, period, None);
+        let base_trades = simulate_slice(raw_bars, split, n, use_log, period, ledger.active_profile(asset, period));
         let gem_trades = simulate_slice(raw_bars, split, n, use_log, period, Some(proposed));
         let b_m = summarize_trades(&base_trades);
         let g_m = summarize_trades(&gem_trades);
@@ -1926,14 +1842,9 @@ pub fn parse_and_judge_gemini_reply(
         proposed.oos_win_rate_pct = g_m.win_rate_pct;
         proposed.oos_expectancy_r = g_m.expectancy_r;
 
-        let beats_oos = g_m.total >= 2
-            && g_m.expectancy_r > b_m.expectancy_r + 0.04
-            && g_m.expectancy_r > 0.0
-            && g_m.win_rate_pct >= b_m.win_rate_pct - 2.0;
-        let defensive_downgrade = !beats_oos
-            && b_m.total >= 3
-            && (b_m.expectancy_r < 0.0 || b_m.win_rate_pct < 42.0)
-            && proposed.confidence_tier == ConfidenceTier::LowCaution;
+        let train = simulate_slice(&raw_bars[..split], start, split, use_log, period, Some(proposed));
+        training_samples = train.len().min(u16::MAX as usize) as u16;
+        let beats_oos = train.len() >= 6 && passes_holdout(b_m, g_m);
         if beats_oos {
             (
                 b_m,
@@ -1942,16 +1853,6 @@ pub fn parse_and_judge_gemini_reply(
                 format!(
                     "✓ 样本外盲测胜出：胜率 {:.1}%→{:.1}%，期望 {:+.2}R→{:+.2}R",
                     b_m.win_rate_pct, g_m.win_rate_pct, b_m.expectancy_r, g_m.expectancy_r
-                ),
-            )
-        } else if defensive_downgrade {
-            (
-                b_m,
-                g_m,
-                true,
-                format!(
-                    "✓ 防守降级通过：基准盲测偏弱({:+.2}R)，同意启用降级观察保护止血",
-                    b_m.expectancy_r
                 ),
             )
         } else {
@@ -1977,9 +1878,7 @@ pub fn parse_and_judge_gemini_reply(
     // Charge Gemini survival compute burn regardless of pass/fail (real survival accountability!)
     ledger.survival.charge_gemini_thought(&reply.usage, verdict_passed);
     let applied = verdict_passed && auto_apply_if_passed;
-    if applied {
-        ledger.apply_profile(asset, period, proposed);
-    }
+
 
     let now_ms = chrono::Utc::now().timestamp_millis();
     let rec = EvolutionRecord {
@@ -2011,6 +1910,7 @@ pub fn parse_and_judge_gemini_reply(
         proposed,
         baseline_oos,
         gemini_oos,
+        training_samples,
         verdict_passed,
         applied,
         verdict_note,
@@ -2019,6 +1919,7 @@ pub fn parse_and_judge_gemini_reply(
         balance_after_usd: ledger.survival.balance_usd,
     };
 
+    if applied { ledger.adopt_evolution(&rec)?; }
     ledger.evolutions.insert(0, rec.clone());
     if ledger.evolutions.len() > MAX_EVOLUTIONS {
         ledger.evolutions.truncate(MAX_EVOLUTIONS);
@@ -2029,6 +1930,20 @@ pub fn parse_and_judge_gemini_reply(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn evolution_preferences_survive_restart_and_accept_legacy_accounts() {
+        let account = SurvivalAccount {
+            evolve_provider: "DeepSeek".into(),
+            evolve_model: "deepseek-chat".into(),
+            last_auto_evolve_ms: 123456,
+            ..Default::default()
+        };
+        assert_eq!(SurvivalAccount::from_json(&account.to_json()), account);
+        let older = SurvivalAccount::from_json(&serde_json::json!({}));
+        assert!(older.evolve_model.is_empty());
+        assert_eq!(older.last_auto_evolve_ms, 0);
+    }
+
     use super::*;
 
     fn mk_candle(stamp: i64, open: f64, high: f64, low: f64, close: f64, vol: f64) -> Candle {
@@ -2120,7 +2035,7 @@ mod tests {
                 updated_stamp: 4_000,
                 active: true,
             },
-        );
+        ).unwrap();
         ledger.save_to(&path).expect("save ledger");
         let reloaded = StrategyLedger::load_from(&path);
         assert!(reloaded.auto_calibrate);
@@ -2227,7 +2142,7 @@ mod tests {
         let mut ledger = StrategyLedger::default();
         let prop = run_walk_forward_calibration("BTC", "4H", &bars, false, &ledger);
         let dossier = build_gemini_dossier("BTC", "4H", &prop, None, &ledger);
-        assert!(dossier.contains("survival_telemetry") && dossier.contains("walk_forward_diagnostics"));
+        assert!(!dossier.contains("survival_telemetry") && dossier.contains("walk_forward_diagnostics"));
 
         let fake_reply = analysis::AiEvolveReply {
             raw_json: "```json\n{\"diagnosis\":\"近期插针较多，止损略紧\",\"self_critique\":\"供养金有限，必须严守1.5以上盈亏比\",\"proposal\":{\"sl_buffer_mult\":9.0,\"t1_mult\":1.05,\"pillar_weights\":[1.15,1.0,0.85],\"min_rr\":0.9,\"confidence_tier\":\"standard\"},\"expected_improvement\":\"减少扫损\",\"next_rule_hint\":\"耐心等回踩分批买\"}\n```".into(),

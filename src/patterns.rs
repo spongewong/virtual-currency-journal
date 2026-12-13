@@ -133,13 +133,14 @@ struct Flag {
     failure: f64,
 }
 
-pub fn report(candles: &[Candle]) -> Vec<String> {
+pub fn report(candles: &[Candle], short: bool) -> Vec<String> {
     if candles.len() < 20 {
         return vec!["形态识别需要至少 20 根已收盘 K 线。".into()];
     }
     let slice = &candles[candles.len().saturating_sub(180)..];
     let mut results = Vec::with_capacity(8);
     for (name, dir) in [("牛旗", BULL), ("熊旗", BEAR)] {
+        if (dir.0 < 0.0) != short { continue; }
         results.push(match flag(slice, dir) {
             Some(signal) => {
                 let status = match signal.state {
@@ -160,6 +161,7 @@ pub fn report(candles: &[Candle]) -> Vec<String> {
     }
     let pivots = pivots(slice);
     for (name, dir) in [("多头沃尔夫浪", BULL), ("空头沃尔夫浪", BEAR)] {
+        if (dir.0 < 0.0) != short { continue; }
         results.push(match wolfe(slice, &pivots, dir) {
             Some(signal) => {
                 let status = match signal.state {
@@ -199,6 +201,7 @@ pub fn report(candles: &[Candle]) -> Vec<String> {
         ));
     }
     for (name, dir) in [("多头谐波鲨鱼", BULL), ("空头谐波鲨鱼", BEAR)] {
+        if (dir.0 < 0.0) != short { continue; }
         results.push(match shark(slice, &pivots, dir) {
             Some(signal) => {
                 let status = match signal.state {
@@ -230,7 +233,7 @@ pub fn report(candles: &[Candle]) -> Vec<String> {
             None => format!("{name} · 暂未识别"),
         });
     }
-    if let Some(prz) = detect_dual_fib_prz(candles) {
+    if let Some(prz) = detect_dual_fib_prz(candles).filter(|p| p.bullish != short) {
         let dir_label = if prz.bullish {
             "多头双菲波共振 PRZ"
         } else {

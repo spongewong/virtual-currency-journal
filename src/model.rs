@@ -299,7 +299,7 @@ pub fn purchase_at(row: &Value, index: usize) -> Option<Purchase> {
     decode_purchase(row.get("purchases")?.as_array()?.get(index)?)
 }
 
-fn decode_purchase(entry: &Value) -> Option<Purchase> {
+pub(crate) fn decode_purchase(entry: &Value) -> Option<Purchase> {
     let purchase = Purchase {
         side: match entry.get("side").and_then(Value::as_str) {
             None | Some("buy") => Side::Buy,
@@ -341,7 +341,7 @@ fn valid_purchase_values(purchase: &Purchase) -> bool {
         && purchase.cost_override.is_none_or(|value| value > 0.0)
 }
 
-fn purchase_value(purchase: Purchase) -> Value {
+pub(crate) fn purchase_value(purchase: Purchase) -> Value {
     json!({
         "account": purchase.account,
         "side": if purchase.side == Side::Buy { "buy" } else { "sell" },
@@ -385,10 +385,14 @@ pub fn add_purchase(
         .unwrap()
         .entry("purchases")
         .or_insert_with(|| json!([]));
+    let mut id = [0u8; 16];
+    getrandom::getrandom(&mut id).map_err(|_| "无法创建成交编号")?;
+    let mut record = purchase_value(purchase);
+    record["trade_id"] = json!(format!("{:032x}", u128::from_be_bytes(id)));
     trades
         .as_array_mut()
         .ok_or("成交记录格式异常")?
-        .push(purchase_value(purchase));
+        .push(record);
     ensure_inventory(&next)?;
     config[asset] = next;
     Ok(())
@@ -422,6 +426,10 @@ pub fn update_purchase(
     let mut next = row.clone();
     let fields = purchase_value(purchase);
     let entry = &mut purchase_list_mut(&mut next, index)?[index];
+    if entry["trade_id"].as_str().is_none() {
+        let original = decode_purchase(entry).ok_or("无效的成交记录")?;
+        entry["trade_id"] = json!(crate::trade_transfer::legacy_id(index, &original));
+    }
     if let (Some(record), Some(changes)) = (entry.as_object_mut(), fields.as_object()) {
         record.extend(changes.iter().map(|(k, v)| (k.clone(), v.clone())));
     }

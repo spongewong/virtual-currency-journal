@@ -987,15 +987,16 @@ pub fn analyze_with_context(
 
 /// Fast rolling self-check backtest over the recent ~180 closed bars to measure
 /// how accurately this asset + timeframe responded to our Two-Tier opportunities.
-pub fn backtest_recent(raw: &[Candle], use_log: bool, period: &str) -> BacktestStats {
+pub fn backtest_recent(raw: &[Candle], use_log: bool, period: &str) -> [BacktestStats; 2] {
+    let raw = &raw[..raw.len().saturating_sub(1)];
     let n = raw.len();
     if n < 44 {
-        return BacktestStats::default();
+        return [BacktestStats::default(); 2];
     }
     let start = n.saturating_sub(180).max(36);
     let end = n.saturating_sub(5);
-    let mut stats = BacktestStats::default();
-    let mut win_r_sum = 0.0_f64;
+    let mut results = [BacktestStats::default(); 2];
+    let mut sums = [0.0; 2];
     let mut t = start;
     while t < end {
         let prefix = &raw[..=t];
@@ -1019,6 +1020,8 @@ pub fn backtest_recent(raw: &[Candle], use_log: bool, period: &str) -> BacktestS
                     entry - opp.target_1
                 };
                 if risk > 1e-9 && reward > 1e-9 {
+                    let index = usize::from(!opp.bullish);
+                    let stats = &mut results[index];
                     stats.total_signals += 1;
                     let mut settled = false;
                     let horizon = (t + 25).min(n);
@@ -1041,7 +1044,7 @@ pub fn backtest_recent(raw: &[Candle], use_log: bool, period: &str) -> BacktestS
                         }
                         if tp_hit {
                             stats.wins_t1 += 1;
-                            win_r_sum += (reward / risk).clamp(0.5, 5.0);
+                            sums[index] += (reward / risk).clamp(0.5, 5.0);
                             settled = true;
                             break;
                         }
@@ -1056,6 +1059,7 @@ pub fn backtest_recent(raw: &[Candle], use_log: bool, period: &str) -> BacktestS
         }
         t += 1;
     }
+    for (stats, win_r_sum) in results.iter_mut().zip(sums) {
     let closed = stats.closed_trades();
     if closed > 0 {
         let p_win = f64::from(stats.wins_t1) / f64::from(closed);
@@ -1068,7 +1072,8 @@ pub fn backtest_recent(raw: &[Candle], use_log: bool, period: &str) -> BacktestS
         stats.avg_rr = avg_win_r;
         stats.expectancy_r = p_win * avg_win_r - (1.0 - p_win);
     }
-    stats
+    }
+    results
 }
 
 fn base_stats(closed: &[Bar], ref_price: f64) -> (f64, f64, bool) {
@@ -1569,6 +1574,22 @@ fn eval_wyckoff_vsa(
     }
 }
 
+fn buy_flow_share(flow: &[Bar]) -> (Option<f64>, bool) {
+    let mut total = 0.0;
+    let mut buy = 0.0;
+    let mut exact = true;
+    for bar in flow.iter().filter(|bar| bar.has_vol && bar.vol > 0.0) {
+        total += bar.vol;
+        buy += bar.taker_buy.unwrap_or_else(|| {
+            exact = false;
+            let range = bar.high - bar.low;
+            let share = if range > 0.0 { (bar.close - bar.low) / range } else { 0.5 };
+            bar.vol * share.clamp(0.0, 1.0)
+        });
+    }
+    ((total > 0.0).then(|| 100.0 * (buy / total)), exact)
+}
+
 fn eval_liquidity(
     closed: &[Bar],
     live: Bar,
@@ -1682,19 +1703,11 @@ fn eval_liquidity(
     }
 
     let flow = &slice[slice.len().saturating_sub(8)..];
-    let exact = flow.iter().all(|b| b.vol == 0.0 || b.taker_buy.is_some());
-    let (mut buy_f, mut sell_f) = (0.0, 0.0);
-    for b in flow {
-        let v = if b.has_vol { b.vol } else { 1.0 };
-        let buy = if exact {
-            b.taker_buy.unwrap_or(0.0)
-        } else {
-            v * ((b.close - b.low) / (b.high - b.low).max(1e-9)).clamp(0.0, 1.0)
-        };
-        buy_f += buy;
-        sell_f += (v - buy).max(0.0);
-    }
-    let buy_pct = 100.0 * buy_f / (buy_f + sell_f).max(1e-9);
+    let (flow_pct, exact) = buy_flow_share(flow);
+    let buy_pct = flow_pct.unwrap_or(50.0);
+    let flow_label = flow_pct.map_or_else(|| "买盘占比未知".into(), |pct| {
+        format!("{} {pct:.0}%", if exact { "主动买量" } else { "估算买盘" })
+    });
 
     let mut vote = (i32::from(bull_sweep.is_some()) - i32::from(bear_sweep.is_some())) * 34
         + if buy_pct >= 56.0 { 16 } else if buy_pct <= 44.0 { -16 } else { 0 };
@@ -1718,8 +1731,8 @@ fn eval_liquidity(
             ("探底拉回·买盘强", format!("跌破 {} 后快速收回，下方抄底接盘明显", chart::price(s)))
         }
     } else {
-        let t = if buy_pct <= 44.0 { "卖盘更主动" } else if buy_pct >= 56.0 { "买盘更主动" } else { "买卖力量均衡" };
-        (t, format!("主动买盘约 {buy_pct:.0}% · 密集区 下 {lo_s} / 上 {up_s}"))
+        let t = if flow_pct.is_none() { "缺少成交量" } else if buy_pct <= 44.0 { "卖盘更主动" } else if buy_pct >= 56.0 { "买盘更主动" } else { "买卖力量均衡" };
+        (t, format!("{flow_label} · 密集区 下 {lo_s} / 上 {up_s}"))
     };
     let sweep_dir = if bear_sweep.is_some() {
         Bias::Down
@@ -1735,7 +1748,7 @@ fn eval_liquidity(
             caution: false,
             tag: tag.into(),
             summary,
-            detail: format!("{} {buy_pct:.0}% · 筹码密集 下 {lo_s} / 上 {up_s}", if exact { "主动买量" } else { "估算买盘" }),
+            detail: format!("{flow_label} · 筹码密集 下 {lo_s} / 上 {up_s}"),
         },
         upper_pool,
         lower_pool,
@@ -2621,6 +2634,18 @@ mod tests {
     }
 
     #[test]
+    fn flow_uses_observed_volume_and_preserves_known_taker_data() {
+        let mut flat = mk_bar(0, 100.0, 100.0, 100.0, 100.0, 10.0);
+        let estimated = Bar::sanitize(&flat).unwrap();
+        flat.taker_buy_volume = Some(10.0);
+        let measured = Bar::sanitize(&flat).unwrap();
+        flat.volume = None;
+        let missing = Bar::sanitize(&flat).unwrap();
+        assert_eq!(buy_flow_share(&[missing]).0, None);
+        assert_eq!(buy_flow_share(&[measured, estimated, missing]), (Some(75.0), false));
+    }
+
+    #[test]
     fn handles_insufficient_nan_zero_vol_and_flat_edge_cases() {
         let short = vec![mk_bar(0, 100.0, 102.0, 99.0, 101.0, 1000.0); 12];
         assert!(analyze(&short, &wyckoff::read(&short), None, "1H").is_none());
@@ -3070,7 +3095,7 @@ mod tests {
             bt_bars.push(mk_bar(32 + k, p - 0.3, p + 0.8, p - 0.5, p, 35_000.0));
         }
         let stats = backtest_recent(&bt_bars, false, "4H");
-        assert!(stats.win_rate_pct >= 0.0 && stats.win_rate_pct <= 100.0);
+        assert!(stats.iter().all(|s| (0.0..=100.0).contains(&s.win_rate_pct)));
     }
 
     #[test]

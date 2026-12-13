@@ -1,71 +1,22 @@
-name: 构建安装包
-on:
-  workflow_dispatch:
-  push:
-    tags: ["v*"]
+name: Mac PKG 2.19.5
+on: workflow_dispatch
 permissions:
-  contents: write
+  contents: read
 jobs:
-  prepare-release:
-    runs-on: ubuntu-latest
-    outputs:
-      tag: ${{ steps.tag.outputs.tag }}
-    steps:
-      - id: tag
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            TAG="${GITHUB_REF_NAME}"
-            TITLE="${TAG}"
-            EXTRA=""
-          else
-            TAG="latest"
-            TITLE="最新构建 (main)"
-            EXTRA="--prerelease"
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          if ! gh release view "$TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release create "$TAG" -R "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" --title "$TITLE" --notes "自动构建安装包（提交 ${GITHUB_SHA::7}）" $EXTRA
-          else
-            gh release edit "$TAG" -R "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" --title "$TITLE" --notes "自动构建安装包（提交 ${GITHUB_SHA::7}）"
-          fi
-  windows:
-    needs: prepare-release
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup update stable
-      - run: cargo test --locked
-      - run: cargo build --locked --release
-      - shell: pwsh
-        run: |
-          $iss = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (!(Test-Path -LiteralPath $iss)) {
-            choco install innosetup -y --no-progress
-            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup installation failed' }
-          }
-          $exe = (Resolve-Path 'target/release/virtual-diary.exe').Path
-          $dist = (New-Item -ItemType Directory -Force -Path dist).FullName
-          & $iss "/DBuildExe=$exe" "/DReleaseDirectory=$dist" packaging/windows.iss
-          if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
-      - shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare-release.outputs.tag }}
-        run: |
-          $files = (Get-Item dist\*.exe).FullName
-          gh release upload $env:TAG $files -R "${{ github.repository }}" --clobber
   macos:
-    needs: prepare-release
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - run: rustup update stable
-      - run: cargo test --locked
+        with:
+          persist-credentials: false
       - run: bash packaging/macos.sh
-      - env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.prepare-release.outputs.tag }}
-        run: |
-          gh release upload "$TAG" dist/*.pkg -R "${{ github.repository }}" --clobber
+      - run: |
+          pkgutil --expand-full dist/*.pkg "$RUNNER_TEMP/expanded"
+          cd "$RUNNER_TEMP/expanded/Payload"
+          codesign --verify --deep --strict *.app
+          lipo -verify_arch arm64 x86_64 *.app/Contents/MacOS/virtual-diary
+          lipo -verify_arch arm64 x86_64 *.app/Contents/MacOS/purchase-ocr
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: dist/*.pkg

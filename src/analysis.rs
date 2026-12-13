@@ -95,7 +95,8 @@ impl Provider {
         names.iter().find_map(|&name| {
             std::env::var(name)
                 .ok()
-                .filter(|key| !key.trim().is_empty())
+                .map(|key| key.trim().to_owned())
+                .filter(|key| !key.is_empty())
                 .map(|key| (name, key))
         })
     }
@@ -110,9 +111,9 @@ impl Provider {
 
     pub fn key_hint(self) -> &'static str {
         match self {
-            Self::Gemini => "Gemini API 密钥（仅本次运行）",
-            Self::DeepSeek => "DeepSeek API 密钥（仅本次运行）",
-            Self::OpenAI => "OpenAI GPT API 密钥（仅本次运行）",
+            Self::Gemini => "Gemini API 密钥（本机自动保存）",
+            Self::DeepSeek => "DeepSeek API 密钥（本机自动保存）",
+            Self::OpenAI => "OpenAI GPT API 密钥（本机自动保存）",
         }
     }
 }
@@ -122,36 +123,46 @@ pub struct Panel {
     pub method: Method,
     pub provider: Provider,
     pub model: String,
+    dirty_keys: [Option<std::time::Instant>; 3],
+    key_status: [String; 3],
     pub gemini_key: String,
     pub deepseek_key: String,
     pub openai_key: String,
     pub pending: Option<mpsc::Receiver<Result<String, &'static str>>>,
     pub result: Option<Result<String, &'static str>>,
     pub request_label: String,
+    pub request_context: Option<(String, crate::Period, Method, bool, String)>,
 }
 
 impl Default for Panel {
     fn default() -> Self {
-        let provider = if Provider::Gemini.env_key().is_some() {
-            Provider::Gemini
-        } else if Provider::DeepSeek.env_key().is_some() {
-            Provider::DeepSeek
-        } else if Provider::OpenAI.env_key().is_some() {
-            Provider::OpenAI
-        } else {
-            Provider::Gemini
-        };
+        let mut key_status = [String::new(),String::new(),String::new()];
+        let [gemini_key, deepseek_key, openai_key] = Provider::ALL.map(|provider| {
+            match crate::credentials::load(provider.short_label()) {
+                Ok(key) => {
+                    if !key.is_empty() {key_status[provider as usize] = "已保存在本机".into();}
+                    key
+                }
+                Err(e) => {key_status[provider as usize] = format!("读取本机凭据失败：{e}"); String::new()}
+            }
+        });
+        let keys = [&gemini_key,&deepseek_key,&openai_key];
+        let provider = Provider::ALL.into_iter().find(|p| p.env_key().is_some())
+            .or_else(||Provider::ALL.into_iter().find(|p| !keys[*p as usize].is_empty())).unwrap_or_default();
         Self {
+            dirty_keys: [None;3],
+            key_status,
             open: false,
             method: Method::default(),
             model: provider.default_model().into(),
             provider,
-            gemini_key: String::new(),
-            deepseek_key: String::new(),
-            openai_key: String::new(),
+            gemini_key,
+            deepseek_key,
+            openai_key,
             pending: None,
             result: None,
             request_label: String::new(),
+            request_context: None,
         }
     }
 }
@@ -180,8 +191,38 @@ impl Panel {
         }
     }
 
-    pub fn active_key_mut(&mut self) -> &mut String {
-        self.key_for_mut(self.provider)
+    pub fn key_input(&mut self, ui: &mut eframe::egui::Ui, p: Provider, width: f32) {
+        let i = p as usize;
+        let edit = ui.add(eframe::egui::TextEdit::singleline(self.key_for_mut(p))
+            .password(true).desired_width(width).hint_text(p.key_hint()));
+        if edit.changed() {
+            self.dirty_keys[i] = Some(std::time::Instant::now());
+            self.key_status[i] = "正在保存…".into();
+            ui.ctx().request_repaint_after(Duration::from_millis(700));
+        }
+        if edit.lost_focus() && self.dirty_keys[i].is_some() { self.persist_key(p); }
+        if !self.key_status[i].is_empty() {
+            ui.small(&self.key_status[i]);
+        }
+    }
+
+    fn persist_key(&mut self,p:Provider) {
+        let key = self.key_for(p).trim();
+        let status = match crate::credentials::store(p.short_label(),key) {
+            Ok(()) if key.is_empty() => "已移除本机密钥".into(),
+            Ok(()) => "已保存在本机".into(),
+            Err(e) => format!("保存失败，仅本次可用：{e}"),
+        };
+        self.key_status[p as usize]=status;
+        self.dirty_keys[p as usize]=None;
+    }
+
+    pub fn flush_keys(&mut self, force:bool) {
+        for p in Provider::ALL {
+            if self.dirty_keys[p as usize].is_some_and(|t| force || t.elapsed()>=Duration::from_millis(650)) {
+                self.persist_key(p);
+            }
+        }
     }
 
     pub fn active_key(&self) -> &str {
@@ -207,17 +248,19 @@ pub fn true_range(prev_close: f64, bar: &Candle) -> f64 {
 
 pub fn report(
     method: Method,
+    short: bool,
     candles: &[Candle],
     averages: [Option<f64>; 4],
     levels: (Option<f64>, Option<f64>),
 ) -> Vec<String> {
     if method == Method::Patterns {
-        return patterns::report(candles);
+        return patterns::report(candles, short);
     }
     if method == Method::Synthesis {
         return synthesis(candles, averages, levels).map_or_else(
             || vec!["趋势总览至少需要 15 根已收盘 K 线。".into()],
             |mut summary| {
+                summary.facts.insert(0, direction_summary(&summary, short));
                 summary.facts.push(
                     summary
                         .signals
@@ -235,6 +278,7 @@ pub fn report(
     let Some(last) = candles.last() else {
         return vec!["历史数据不足".into()];
     };
+    let side = if short { "做空" } else { "做多" };
     let mut lines = Vec::new();
     let price = |v: Option<f64>| v.map(chart::price).unwrap_or_else(|| "—".into());
     if matches!(method, Method::Overview | Method::Trend) {
@@ -245,8 +289,10 @@ pub fn report(
             _ if averages.iter().any(Option::is_none) => "部分均线历史不足",
             _ => "均线交错",
         };
+        let aligned = if short { structure == "空头排列" } else { structure == "多头排列" };
+        let relation = if aligned { "均线结构支持" } else { "尚未获得同向均线确认" };
         lines.push(format!(
-            "{structure}。EMA 144 / 166 / 200 / 360：{} / {} / {} / {}。",
+            "{side} · {relation}。{structure}。EMA 144 / 166 / 200 / 360：{} / {} / {} / {}。",
             price(fast),
             price(middle),
             price(slow),
@@ -255,21 +301,23 @@ pub fn report(
     }
     if matches!(method, Method::Overview | Method::Levels) {
         lines.push(format!(
-            "摆动支撑 {}，压力 {}。基于近期高低点。",
-            price(levels.0),
-            price(levels.1)
+            "{side} · {} {}；{} {}。",
+            if short { "关注反抽受阻的压力位" } else { "关注回踩守住的支撑位" },
+            price(if short {levels.1} else {levels.0}),
+            if short { "下方观察支撑" } else { "上方观察压力" },
+            price(if short {levels.0} else {levels.1})
         ));
     }
     if matches!(method, Method::Overview | Method::Momentum) {
         lines.push(match rsi(candles) {
             Some(value) => format!(
-                "RSI(14) {value:.1}，{}。",
-                if value >= 70.0 {
-                    "进入超买区"
+                "{side} · RSI(14) {value:.1}，{}。",
+                if short && value <= 30.0 { "动量偏空，留意超卖反弹" } else if !short && value >= 70.0 { "动量偏多，留意超买回撤" } else if (short && value < 50.0) || (!short && value > 50.0) { "动量支持所选方向" } else if value >= 70.0 {
+                    "多头动量强，做空等待转弱"
                 } else if value <= 30.0 {
-                    "进入超卖区"
+                    "空头动量强，做多等待转强"
                 } else {
-                    "处于中性区"
+                    "动量尚未确认所选方向"
                 }
             ),
             None => "RSI(14) 需要至少 15 根已结束 K 线。".into(),
@@ -278,7 +326,10 @@ pub fn report(
     if matches!(method, Method::Overview | Method::Volatility) {
         lines.push(match atr(candles) {
             Some(value) => format!(
-                "ATR(14) {}，约为收盘价的 {:.2}%。",
+                "{side} · {}波动参考 {}（收盘价{}一个 ATR）。ATR(14) {}，占收盘价 {:.2}%。",
+                if short { "上方逆向" } else { "下方逆向" },
+                price(Some(if short {last.close + value} else {last.close - value}).filter(|p| *p > 0.0)),
+                if short { "加" } else { "减" },
                 chart::price(value),
                 value / last.close * 100.0
             ),
@@ -286,6 +337,28 @@ pub fn report(
         });
     }
     lines
+}
+
+pub fn direction_relation(bias: Bias, short: bool) -> &'static str {
+    match (bias, short) {
+        (Bias::Up, false) | (Bias::Down, true) => "同向",
+        (Bias::Neutral, _) => "中性",
+        _ => "反向",
+    }
+}
+
+pub fn direction_summary(summary: &Synthesis, short: bool) -> String {
+    let mut aligned = 0;
+    let mut opposed = 0;
+    for (_, bias) in summary.signals {
+        match bias.map(|b| direction_relation(b, short)) {
+            Some("同向") => aligned += 1,
+            Some("反向") => opposed += 1,
+            _ => {}
+        }
+    }
+    format!("{}视角 · {} 项同向，{} 项反向。{}", if short { "做空" } else { "做多" }, aligned, opposed,
+        if aligned > opposed { "同向证据较多" } else if opposed > aligned { "反向证据较多，等待确认" } else { "方向尚不明确" })
 }
 
 #[derive(Clone)]
@@ -641,7 +714,7 @@ const OPENAI_URL: &str = "https://api.openai.com/v1/responses";
 const DEEPSEEK_URL: &str = "https://api.deepseek.com/chat/completions";
 const GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 const SYSTEM_INSTRUCTIONS: &str = "你负责解读公开现货行情。用简体中文纯文本，简短说明现有数据支持的观察、相反情景和需要进一步确认的条件。不要编造数据、新闻或实时价格，不给下单指令或确定性预测。OHLC 只有已结束的K线，每行为UTC毫秒时间戳、开、高、低、收。仅使用提供的资料。";
-const AI_EVOLVE_SYSTEM: &str = "你是「虚拟日记」的自主现货策略进化大脑（AI 自养体）。你的算力供养完全来自这套现货策略在真实行情验证账本中赚到的盈利：策略胜率高、数学期望为正，你就能获得持续算力供养并繁盛进化；若长期亏损或瞎调参数导致回撤，你的供养金会耗尽并被硬性断供休眠。\n\n你的任务：基于提供的历史回测诊断、MAE(最大浮亏)/MFE(最大浮盈)、扫损反拉率、三大支柱条件胜率、实盘验证错题以及历代进化成败记忆，进行深刻自我反思，并提出一组更优且抗过拟合的现货参数提案。你的提案会被立即送入「后35%样本外盲测法庭」检验，只有跑赢基准才会被采纳。\n\n硬性参数护栏（不得越界）：\n- sl_buffer_mult: 0.75 ~ 1.55（防守止损缓冲倍率，越大越防插针扫损）\n- t1_mult: 0.80 ~ 1.30（T1分批止盈距离倍率）\n- pillar_weights: 长度3数组 [价格结构, 威科夫量价, 流动性扫损]，每项 0.70 ~ 1.35\n- min_rr: 1.50 ~ 2.20（雷达最低盈亏比门槛，绝不低于1.50）\n- confidence_tier: 仅可为 \"high\" | \"standard\" | \"low\"\n\n严格只返回合法 JSON 对象，不要 markdown 代码块，字段如下：\n{\"diagnosis\":\"中文诊断核心丢分或优势原因(<=120字)\",\"self_critique\":\"结合当前供养金与历史成败的自我鞭策反思(<=120字)\",\"proposal\":{\"sl_buffer_mult\":1.0,\"t1_mult\":1.0,\"pillar_weights\":[1.0,1.0,1.0],\"min_rr\":1.5,\"confidence_tier\":\"standard\"},\"expected_improvement\":\"预期如何改善样本外胜率与期望(<=100字)\",\"next_rule_hint\":\"给现货交易者的一句纪律提示(<=80字)\"}";
+const AI_EVOLVE_SYSTEM: &str = "你为虚拟日记的现货共振策略提出候选参数。根据输入的训练段因子统计和现行参数，提出一组有依据的调整；样本不足时说明原因。仅使用输入提供的证据。应用会在独立留出段比较当前方案与候选方案的胜率及期望。\n\n硬性参数护栏（不得越界）：\n- sl_buffer_mult: 0.75 ~ 1.55（防守止损缓冲倍率，越大越防插针扫损）\n- t1_mult: 0.80 ~ 1.30（T1分批止盈距离倍率）\n- pillar_weights: 长度3数组 [价格结构, 威科夫量价, 流动性扫损]，每项 0.70 ~ 1.35\n- min_rr: 1.50 ~ 2.20（雷达最低盈亏比门槛，绝不低于1.50）\n- confidence_tier: 仅可为 \"high\" | \"standard\" | \"low\"\n\n严格只返回合法 JSON 对象，不要 markdown 代码块，字段如下：\n{\"diagnosis\":\"中文诊断核心丢分或优势原因(<=120字)\",\"self_critique\":\"训练样本的局限与可能失效条件(<=120字)\",\"proposal\":{\"sl_buffer_mult\":1.0,\"t1_mult\":1.0,\"pillar_weights\":[1.0,1.0,1.0],\"min_rr\":1.5,\"confidence_tier\":\"standard\"},\"expected_improvement\":\"预期如何改善样本外胜率与期望(<=100字)\",\"next_rule_hint\":\"给现货交易者的一句纪律提示(<=80字)\"}";
 
 #[derive(Clone, Debug)]
 pub struct AiUsage {
@@ -821,7 +894,7 @@ fn evolve_gemini_once(
 ) -> Result<AiEvolveReply, GeminiErr> {
     let url = format!("{GEMINI_BASE_URL}/{model}:generateContent");
     let mut gen_cfg = json!({
-        "maxOutputTokens": 950,
+        "maxOutputTokens": 4096,
         "responseMimeType": "application/json"
     });
     if with_temp {
@@ -979,19 +1052,15 @@ fn evolve_deepseek(model: &str, key: &str, dossier_json: &str) -> Result<AiEvolv
 }
 
 fn evolve_openai(model: &str, key: &str, dossier_json: &str) -> Result<AiEvolveReply, &'static str> {
-    let mut body = json!({
+    let body = json!({
         "model": model,
         "store": false,
-        "max_output_tokens": 950,
+        "max_output_tokens": 4096,
         "instructions": AI_EVOLVE_SYSTEM,
         "input": dossier_json,
         "text": {"format": {"type": "json_object"}}
     });
-    if model.starts_with("gpt-5") || model.starts_with("o3") || model.starts_with("o4") {
-        body["reasoning"] = json!({"effort": "minimal"});
-    } else {
-        body["temperature"] = json!(0.25);
-    }
+
     let result = openai_agent()
         .post(OPENAI_URL)
         .set("Authorization", &format!("Bearer {key}"))
@@ -1022,6 +1091,8 @@ fn evolve_openai(model: &str, key: &str, dossier_json: &str) -> Result<AiEvolveR
                 model: format!("GPT/{model}"),
             })
         }
+        Err(ureq::Error::Status(400, _)) => Err("OpenAI 拒绝了当前模型的请求格式（HTTP 400），请切换 GPT 模型后重试。"),
+        Err(ureq::Error::Status(404, _)) => Err("OpenAI 未找到模型（HTTP 404），请切换至此 API 项目可用的模型。"),
         Err(ureq::Error::Status(401, _)) => Err("OpenAI GPT API 密钥无效或已失效。"),
         Err(ureq::Error::Status(403, _)) => Err("OpenAI 拒绝访问，请检查项目权限或地区代理。"),
         Err(ureq::Error::Status(429, response)) => {
@@ -1134,7 +1205,7 @@ fn windows_proxy_for(host: &str) -> Option<ureq::Proxy> {
     if address.contains("://") {
         ureq::Proxy::new(address).ok()
     } else {
-        ureq::Proxy::new(&format!("http://{address}")).ok()
+        ureq::Proxy::new(format!("http://{address}")).ok()
     }
 }
 
@@ -1176,7 +1247,7 @@ fn analyze_gemini_once(
     with_temp: bool,
 ) -> Result<String, GeminiErr> {
     let url = format!("{GEMINI_BASE_URL}/{model}:generateContent");
-    let mut gen_cfg = json!({"maxOutputTokens": 1100});
+    let mut gen_cfg = json!({"maxOutputTokens": 4096});
     if with_temp {
         gen_cfg["temperature"] = json!(0.3);
     }
@@ -1288,16 +1359,14 @@ fn analyze_deepseek(model: &str, key: &str, input: &str) -> Result<String, &'sta
 }
 
 fn analyze_openai(model: &str, key: &str, input: &str) -> Result<String, &'static str> {
-    let mut body = json!({
+    let body = json!({
         "model": model,
         "store": false,
-        "max_output_tokens": 1100,
+        "max_output_tokens": 4096,
         "instructions": SYSTEM_INSTRUCTIONS,
         "input": input
     });
-    if model.starts_with("gpt-5") || model.starts_with("o3") || model.starts_with("o4") {
-        body["reasoning"] = json!({"effort": "minimal"});
-    }
+
     let result = openai_agent()
         .post(OPENAI_URL)
         .set("Authorization", &format!("Bearer {key}"))
@@ -1308,6 +1377,8 @@ fn analyze_openai(model: &str, key: &str, input: &str) -> Result<String, &'stati
             .ok()
             .and_then(|value| response_text(&value))
             .ok_or("AI 未返回可显示的解读。"),
+        Err(ureq::Error::Status(400, _)) => Err("OpenAI 拒绝了当前模型的请求格式（HTTP 400），请切换 GPT 模型后重试。"),
+        Err(ureq::Error::Status(404, _)) => Err("OpenAI 未找到模型（HTTP 404），请切换至此 API 项目可用的模型。"),
         Err(ureq::Error::Status(401, _)) => Err("API 密钥无效或已失效。"),
         Err(ureq::Error::Status(403, _)) => Err("OpenAI 拒绝访问，请检查项目或地区权限。"),
         Err(ureq::Error::Status(429, response)) => {
@@ -1327,6 +1398,9 @@ fn analyze_openai(model: &str, key: &str, input: &str) -> Result<String, &'stati
 }
 
 fn gemini_response_text(value: &Value) -> Option<String> {
+    if value["candidates"][0]["finishReason"] == "MAX_TOKENS" {
+        return None;
+    }
     let text = value["candidates"]
         .as_array()?
         .first()?
@@ -1353,6 +1427,9 @@ fn chat_completion_text(value: &Value) -> Option<String> {
 }
 
 fn response_text(value: &Value) -> Option<String> {
+    if value["status"] == "incomplete" {
+        return None;
+    }
     let text = value["output"]
         .as_array()?
         .iter()
@@ -1427,6 +1504,20 @@ mod tests {
             matches!(reply, Err(ureq::Error::Status(401, _))),
             "expected an authentication response from OpenAI"
         );
+    }
+
+    #[test]
+    #[ignore = "requires network access to Gemini"]
+    fn gemini_endpoint_is_reachable_without_a_key() {
+        let reply = gemini_agent().get(GEMINI_BASE_URL).call();
+        assert!(matches!(reply, Err(ureq::Error::Status(401 | 403, _))),
+            "expected an authentication response from Gemini");
+    }
+
+    #[test]
+    fn truncated_provider_replies_are_rejected() {
+        assert!(response_text(&json!({"status":"incomplete","output":[{"type":"message","content":[{"type":"output_text","text":"partial"}]}]})).is_none());
+        assert!(gemini_response_text(&json!({"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"text":"partial"}]}}]})).is_none());
     }
 
     #[test]

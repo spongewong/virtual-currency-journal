@@ -171,7 +171,7 @@ pub struct Chart {
     closed_levels: (Option<f64>, Option<f64>),
     closed_key: Option<(usize, i64)>,
     cached_synthesis: Option<analysis::Synthesis>,
-    cached_reports: HashMap<analysis::Method, Vec<String>>,
+    cached_reports: HashMap<(analysis::Method,bool), Vec<String>>,
     cached_overlay: patterns::StructureOverlay,
     overlay_log_scale: bool,
     cached_wyckoff_box: Option<(usize, usize, f64, f64)>,
@@ -306,18 +306,19 @@ impl Chart {
         &self.candles[..self.candles.len().saturating_sub(1)]
     }
 
-    pub fn analysis_facts(&mut self, method: analysis::Method) -> Vec<String> {
-        if let Some(cached) = self.cached_reports.get(&method) {
+    pub fn analysis_facts(&mut self, method: analysis::Method, short: bool) -> Vec<String> {
+        if let Some(cached) = self.cached_reports.get(&(method,short)) {
             return cached.clone();
         }
         let closed = self.closed_candles();
         let report = analysis::report(
             method,
+            short,
             closed,
             self.closed_averages(closed.len()),
             self.closed_levels,
         );
-        self.cached_reports.insert(method, report.clone());
+        self.cached_reports.insert((method,short), report.clone());
         report
     }
 

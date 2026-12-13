@@ -1,6 +1,6 @@
 [package]
 name = "virtual-diary"
-version = "2.18.1"
+version = "2.19.5"
 edition = "2021"
 
 [dependencies]
@@ -8,15 +8,19 @@ eframe = { version = "0.31.1", default-features = false, features = ["glow", "de
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tempfile = "3"
+getrandom = "0.2"
 ureq = { version = "2.12", features = ["json"] }
 url = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Credentials", "Win32_Networking_WinHttp", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+rfd = { version = "0.18", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-rfd = { version = "0.18", default-features = false }
+security-framework = "3"
 
 [profile.release]
 strip = true

@@ -2,14 +2,21 @@
 
 mod analysis;
 mod calibration;
+mod strategy_archive;
 mod chart;
+mod credentials;
+mod directional_strategy;
+mod directional_panel;
 mod glass;
 mod icons;
 mod market;
 mod model;
+mod mini_tip;
+use mini_tip::mini_tip;
 mod notify;
 mod patterns;
 mod purchase;
+mod trade_transfer;
 mod purchase_ocr;
 mod rebuy;
 mod resonance;
@@ -54,6 +61,9 @@ const DASHBOARD_SCALE_HEIGHT: f32 = 730.0;
 // Translucent frosted-glass Plum-Obsidian Bento palette (blurred desktop visible through cards).
 const CARD_RADIUS: f32 = 20.0;
 const BG: Color32 = Color32::TRANSPARENT;
+// Windows uses a 0–100 opacity scale. Draw the tint once on the background surface.
+#[cfg(windows)]
+const WINDOW_TINT: Color32 = Color32::from_rgba_premultiplied(19, 16, 31, 204);
 const CARD: Color32 = Color32::from_rgba_premultiplied(13, 11, 21, 138);
 const WELL: Color32 = Color32::from_rgba_premultiplied(7, 6, 12, 132);
 const SUBCARD: Color32 = Color32::from_rgba_premultiplied(22, 20, 34, 156);
@@ -222,6 +232,10 @@ fn fit_zoom(window: Vec2, chart_fullscreen: bool) -> f32 {
 }
 
 fn close_control(ui: &mut egui::Ui, rect: egui::Rect) -> bool {
+    draw_close_control(ui, rect).on_hover_text("关闭").clicked()
+}
+
+fn draw_close_control(ui: &mut egui::Ui, rect: egui::Rect) -> egui::Response {
     let response = ui.interact(rect, ui.id().with("close control"), egui::Sense::click());
     if response.hovered() {
         ui.painter()
@@ -234,7 +248,7 @@ fn close_control(ui: &mut egui::Ui, rect: egui::Rect) -> bool {
         egui::FontId::proportional(16.0),
         if response.hovered() { INK } else { DIM },
     );
-    response.on_hover_text("关闭").clicked()
+    response
 }
 
 fn popup_frame() -> Frame {
@@ -275,7 +289,8 @@ enum PopupAction {
     Primary,
 }
 
-fn show_trend_summary(ui: &mut egui::Ui, summary: analysis::Synthesis) {
+fn show_trend_summary(ui: &mut egui::Ui, summary: analysis::Synthesis, short: bool) {
+    ui.strong(analysis::direction_summary(&summary, short));
     for (index, fact) in summary.facts.into_iter().enumerate() {
         if index == 0 {
             ui.strong(fact);
@@ -297,7 +312,7 @@ fn show_trend_summary(ui: &mut egui::Ui, summary: analysis::Synthesis) {
                     None => DIM,
                 };
                 ui.label(label);
-                ui.colored_label(color, signal.map_or("数据不足", wyckoff::Bias::label));
+                ui.colored_label(color, signal.map_or_else(|| "数据不足".into(), |b| format!("{} · {}", b.label(), analysis::direction_relation(b,short))));
                 ui.end_row();
             }
         });
@@ -1066,7 +1081,7 @@ struct WyckoffSnapshot {
     bars: Vec<market::Candle>,
     reading: wyckoff::Reading,
     resonance: Option<resonance::Report>,
-    backtest: resonance::BacktestStats,
+    backtest: [resonance::BacktestStats; 2],
     backtest_key: (usize, i64),
     received: Instant,
     updated_stamp: i64,
@@ -1112,12 +1127,12 @@ struct Diary {
     calibration_open: bool,
     calibration_period_idx: usize,
     calibration_proposal: Option<calibration::CalibrationProposal>,
+    archive_path: String,
     calibration_status: Option<String>,
     gemini_evolve_pending: Option<GeminiEvolveJob>,
     evolve_provider: analysis::Provider,
     gemini_model: String,
-    pending_auto_gemini_slot: Option<usize>,
-    last_auto_gemini_stamp: i64,
+    pending_auto_gemini_slot: Option<(String, usize)>,
     derivatives: HashMap<String, market::DerivativesSnapshot>,
     scan_results: HashMap<String, market::ScanSnapshot>,
     structure_layers: chart::StructureLayers,
@@ -1129,6 +1144,7 @@ struct Diary {
     resonance_period_idx: usize,
     dismissed_opportunity_key: Option<String>,
     dashboard_tab: DashboardTab,
+    directional: directional_panel::Panel,
     holding_asset: Option<String>,
     holding_notice: String,
     scroll_to_holding: bool,
@@ -1297,15 +1313,15 @@ impl Diary {
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let rx = market::start(selection.clone(), stop.clone(), ctx.clone());
-        let default_evolve_provider = if analysis::Provider::Gemini.env_key().is_some() {
-            analysis::Provider::Gemini
-        } else if analysis::Provider::DeepSeek.env_key().is_some() {
-            analysis::Provider::DeepSeek
-        } else if analysis::Provider::OpenAI.env_key().is_some() {
-            analysis::Provider::OpenAI
-        } else {
-            analysis::Provider::Gemini
-        };
+        let analysis_panel = analysis::Panel::default();
+        let default_evolve_provider = analysis_panel.provider;
+        let ledger = calibration::StrategyLedger::load();
+        let default_evolve_provider = analysis::Provider::ALL.into_iter()
+            .find(|p| p.short_label() == ledger.survival.evolve_provider)
+            .unwrap_or(default_evolve_provider);
+        let model = default_evolve_provider.models().iter().copied()
+            .find(|m| *m == ledger.survival.evolve_model)
+            .unwrap_or(default_evolve_provider.default_model()).to_owned();
         Self {
             purchase: None,
             wyckoff: [None, None, None, None, None],
@@ -1314,16 +1330,16 @@ impl Diary {
             deep_fetch_attempted: HashMap::new(),
             chart_plan_cache_key: None,
             chart_plan_cache: None,
-            ledger: calibration::StrategyLedger::load(),
+            ledger,
             calibration_open: false,
             calibration_period_idx: 1,
             calibration_proposal: None,
+            archive_path: String::new(),
             calibration_status: None,
             gemini_evolve_pending: None,
             evolve_provider: default_evolve_provider,
-            gemini_model: default_evolve_provider.default_model().into(),
+            gemini_model: model,
             pending_auto_gemini_slot: None,
-            last_auto_gemini_stamp: 0,
             derivatives: HashMap::new(),
             scan_results: HashMap::new(),
             structure_layers: chart::StructureLayers::default(),
@@ -1335,6 +1351,7 @@ impl Diary {
             resonance_period_idx: 0,
             dismissed_opportunity_key: None,
             dashboard_tab: DashboardTab::Holdings,
+            directional: directional_panel::Panel::default(),
             holding_asset: None,
             holding_notice: String::new(),
             scroll_to_holding: false,
@@ -1354,7 +1371,7 @@ impl Diary {
             quotes: HashMap::new(),
             supplemental: HashMap::new(),
             chart: chart::Chart::default(),
-            analysis: analysis::Panel::default(),
+            analysis: analysis_panel,
             chart_input: chart_asset.clone(),
             chart_asset,
             chart_period,
@@ -1474,24 +1491,26 @@ impl Diary {
                     let settled = self.ledger.update_with_bars(&asset, lbl, &bars, now_ms);
                     if settled > 0 {
                         if self.ledger.auto_calibrate {
-                            if let Some(prop) = self.ledger.maybe_auto_calibrate(
+                            match self.ledger.maybe_auto_calibrate(
                                 &asset,
                                 lbl,
                                 &bars,
                                 index >= 2 || self.chart_log_scale,
                             ) {
-                                self.calibration_status = Some(format!(
+                                Ok(Some(prop)) => self.calibration_status = Some(format!(
                                     "自动温和校准已更新：{asset} {lbl}（盲测期望 {:+.2}R）",
                                     prop.candidate_oos.expectancy_r
-                                ));
+                                )),
+                                Err(e) => self.calibration_status = Some(format!("自动采纳失败：{e}")),
+                                Ok(None) => {}
                             }
                         }
                         if self.ledger.survival.auto_gemini_evolve
                             && self.ledger.survival.can_fund_gemini()
                             && self.gemini_evolve_pending.is_none()
-                            && now_ms.saturating_sub(self.last_auto_gemini_stamp) >= 1_800_000
+                            && now_ms.saturating_sub(self.ledger.survival.last_auto_evolve_ms) >= 1_800_000
                         {
-                            self.pending_auto_gemini_slot = Some(index.min(4));
+                            self.pending_auto_gemini_slot = Some((asset.clone(), index.min(4)));
                         }
                     }
                     let backtest = if index < 5 {
@@ -1504,7 +1523,7 @@ impl Diary {
                             resonance::backtest_recent(&bars, index >= 2 || self.chart_log_scale, lbl)
                         }
                     } else {
-                        resonance::BacktestStats::default()
+                        [resonance::BacktestStats::default(); 2]
                     };
                     self.wyckoff[index] = Some(WyckoffSnapshot {
                         asset,
@@ -2258,7 +2277,7 @@ impl Diary {
             ui.memory_mut(|mem| mem.toggle_popup(struct_popup_id));
         }
         let (has_box, has_channel, has_fvg, has_prz, has_wedge, has_wolfe) = self.chart.layer_status();
-        let active_tp = self.active_chart_trade_plan();
+        let active_tp = if self.directional.short { None } else { self.active_chart_trade_plan() };
         let has_trade_plan = active_tp.is_some();
         egui::popup_below_widget(
             ui,
@@ -2452,7 +2471,7 @@ impl Diary {
             let cal_resp = ui
                 .put(cal_btn_rect, cal_btn)
                 .on_hover_text(format!(
-                    "打开 Gemini AI 自养与盲测校准（当前：{} · 供养金 ${:.2}）",
+                    "打开 AI 自养与盲测校准（当前：{} · 供养金 ${:.2}）",
                     self.ledger.survival.state().label(),
                     self.ledger.survival.balance_usd,
                 ));
@@ -2545,6 +2564,9 @@ impl Diary {
                     }
                 });
             }
+        } else if self.directional.short {
+            canvas.detail_at(egui::pos2(strip_rect.left()+10.0,strip_rect.top()+7.5),
+                self.directional.short_summary(&self.chart_asset, self.wyckoff_market()), INK, strip_rect.width()-20.0);
         } else {
             let hz = resonance::StrategyHorizon::from_period(period);
             canvas.detail_at(
@@ -3504,7 +3526,7 @@ impl Diary {
                 cal_btn,
             )
             .on_hover_text(format!(
-                "Gemini AI 自养与样本外盲测校准（状态：{} · 供养金 ${:.2} · 策略累计 {:+.1} USDT）",
+                "AI 自养与样本外盲测校准（状态：{} · 供养金 ${:.2} · 策略累计 {:+.1} USDT）",
                 self.ledger.survival.state().label(),
                 self.ledger.survival.balance_usd,
                 self.ledger.survival.total_strategy_pnl_usd,
@@ -3602,6 +3624,8 @@ impl Diary {
             macro_anchor,
         ];
         let (mtf_text, mtf_color) = match biases {
+            [_, Some(wyckoff::Bias::Up), Some(wyckoff::Bias::Up)] if self.directional.short => ("做空逆势 · 等结构转弱", ALERT),
+            [_, Some(wyckoff::Bias::Down), Some(wyckoff::Bias::Down)] if !self.directional.short => ("做多逆势 · 等结构转强", ALERT),
             [Some(wyckoff::Bias::Up), Some(wyckoff::Bias::Up), Some(wyckoff::Bias::Up)] => {
                 ("三周期共振偏多", GAIN)
             }
@@ -3609,7 +3633,7 @@ impl Diary {
                 ("三周期共振偏空", LOSS)
             }
             [_, Some(wyckoff::Bias::Up), Some(wyckoff::Bias::Up)] => ("大中周期偏多 · 顺势低吸", GAIN),
-            [_, Some(wyckoff::Bias::Down), Some(wyckoff::Bias::Down)] => ("大中周期偏空 · 防守为主", LOSS),
+            [_, Some(wyckoff::Bias::Down), Some(wyckoff::Bias::Down)] => ("大中周期偏空 · 看反抽承压", LOSS),
             [Some(wyckoff::Bias::Up), _, Some(wyckoff::Bias::Down)]
             | [_, Some(wyckoff::Bias::Up), Some(wyckoff::Bias::Down)] => {
                 ("大空小多 · 反弹防诱多", ALERT)
@@ -3680,7 +3704,7 @@ impl Diary {
                     } else {
                         range
                     };
-                    format!("{}{tag}{conf}{detail}", reading.bias.label())
+                    format!("{} · {}{tag}{conf}{detail}", analysis::direction_relation(reading.bias,self.directional.short), reading.bias.label())
                 } else if item.source.is_empty() {
                     "行情暂不可用".into()
                 } else {
@@ -3755,7 +3779,7 @@ impl Diary {
                 );
         }
         let daily = snapshots[2].map(|item| &item.reading);
-        let bearish = daily.is_some_and(|reading| reading.bias == wyckoff::Bias::Down);
+        let bearish = self.directional.short;
         let targets = if bearish {
             daily.and_then(wyckoff::Reading::downside_targets)
         } else {
@@ -3836,18 +3860,18 @@ impl Diary {
         );
         let levels = [
             (
-                "底部防守",
-                snapshots[1].and_then(|s| s.reading.range.map(|(low, _)| low)),
+                if bearish { "上方防守" } else { "底部防守" },
+                snapshots[1].and_then(|s| s.reading.range.map(|(low, high)| if bearish {high} else {low})),
                 GAIN,
             ),
             (
-                "短线转强",
-                snapshots[0].and_then(|s| s.reading.range.map(|(_, high)| high)),
+                if bearish { "短线转弱" } else { "短线转强" },
+                snapshots[0].and_then(|s| s.reading.range.map(|(low, high)| if bearish {low} else {high})),
                 ACCENT_CYAN,
             ),
             (
-                "结构突破",
-                snapshots[2].and_then(|s| s.reading.range.map(|(_, high)| high)),
+                if bearish { "结构下破" } else { "结构突破" },
+                snapshots[2].and_then(|s| s.reading.range.map(|(low, high)| if bearish {low} else {high})),
                 ACCENT_ROSE,
             ),
         ];
@@ -3858,7 +3882,7 @@ impl Diary {
             let delta = level.zip(live_price).filter(|(lv, _)| *lv > 0.0).map(|(lv, p)| {
                 (p / lv - 1.0) * 100.0
             });
-            let triggered = match (i, delta) {
+            let triggered = match (i, delta.map(|d| if bearish { -d } else { d })) {
                 (0, Some(d)) => d <= 0.0,
                 (1 | 2, Some(d)) => d >= 0.0,
                 _ => false,
@@ -3874,9 +3898,9 @@ impl Diary {
             canvas.text_at(egui::pos2(b.left() + 21.0, b.top() + 5.0), label, 10.5, DIM);
             if let Some(d) = delta {
                 let arrow = if d >= 0.0 { "↗" } else { "↘" };
-                let tag = if i == 0 && d <= 0.0 {
-                    format!("已失守 {d:+.2}% {arrow}")
-                } else if i != 0 && d >= 0.0 {
+                let tag = if i == 0 && triggered {
+                    format!("防守失效 {d:+.2}% {arrow}")
+                } else if i != 0 && triggered {
                     format!("已突破 {d:+.2}% {arrow}")
                 } else {
                     format!("{d:+.2}% {arrow}")
@@ -3951,7 +3975,9 @@ impl Diary {
         let idx = self.resonance_period_idx.min(4);
         let active = snapshots[idx];
         let report = active.and_then(|s| s.resonance.as_ref());
-        let fallback_plan = if report.and_then(|r| r.plan.trade_plan.as_ref()).is_none() {
+        let short = self.directional.short;
+        let aligned = |r: &resonance::Report| analysis::direction_relation(r.bias, short) == "同向";
+        let fallback_plan = if !short && report.and_then(|r| r.plan.trade_plan.as_ref()).is_none() {
             active.and_then(|s| {
                 let ctx = resonance::AnalysisContext {
                     use_log: idx >= 2 || self.chart_log_scale,
@@ -3987,7 +4013,7 @@ impl Diary {
                         wyckoff::Bias::Neutral => ACCENT_LAVENDER,
                     }
                 };
-                (r.verdict_badge.as_str(), c)
+                (if aligned(r) {r.verdict_badge.as_str()} else if short {"做空待确认"} else {"做多待确认"}, c)
             }
             None => ("等待共振数据", MUTED),
         };
@@ -4022,10 +4048,10 @@ impl Diary {
 
         let right_meta = match (active, report) {
             (Some(snap), Some(r)) => {
-                let bt = snap.backtest;
+                let bt = snap.backtest[usize::from(short)];
                 let bt_s = if bt.closed_trades() > 0 {
                     format!(
-                        " · 近90K自检{}次 胜率{:.0}%({:+.1}R)",
+                        " · 本方向近180K自检{}次 胜率{:.0}%({:+.1}R)",
                         bt.closed_trades(),
                         bt.win_rate_pct,
                         bt.expectancy_r
@@ -4039,9 +4065,13 @@ impl Diary {
                     format!(" · {}", snap.source)
                 };
                 format!(
-                    "{}/{}一致 · 信号{}{bt_s} · {}{src}",
-                    r.aligned,
+                    "{}/{}支持{} · 市场信号{}{bt_s} · {}{src}",
+                    if aligned(r) { usize::from(r.aligned) } else {
+                        r.dimensions.iter().take(usize::from(r.total))
+                            .filter(|d| analysis::direction_relation(d.bias, short) == "同向").count()
+                    },
                     r.total,
+                    self.directional.side_label(),
                     r.strength.label(),
                     beijing(snap.updated_stamp, "%H:%M:%S"),
                 )
@@ -4050,11 +4080,11 @@ impl Diary {
             (None, _) => waiting.into(),
         };
         let meta_color = active
-            .filter(|s| s.backtest.closed_trades() >= 3)
+            .filter(|s| s.backtest[usize::from(short)].closed_trades() >= 3)
             .map_or(MUTED, |s| {
-                if s.backtest.win_rate_pct >= 60.0 {
+                if s.backtest[usize::from(short)].win_rate_pct >= 60.0 {
                     GAIN
-                } else if s.backtest.win_rate_pct < 45.0 {
+                } else if s.backtest[usize::from(short)].win_rate_pct < 45.0 {
                     ACCENT_AMBER
                 } else {
                     DIM
@@ -4079,8 +4109,8 @@ impl Diary {
                 egui::Sense::hover(),
             )
             .on_hover_ui(|ui| {
-                let bt = snap.backtest;
-                ui.label(RichText::new("近 90 根 K 线历史胜率自检回测").strong().color(ACCENT_LAVENDER));
+                let bt = snap.backtest[usize::from(short)];
+                ui.label(RichText::new("本方向近 180 根 K 线历史回测").strong().color(ACCENT_LAVENDER));
                 if bt.total_signals == 0 {
                     ui.label("近 90 根 K 线内暂无满足两级雷达条件的历史信号（过滤严格）");
                 } else {
@@ -4131,7 +4161,7 @@ impl Diary {
                 INK,
             );
 
-            let tag_str = dim.map_or("待数据", |d| d.tag.as_str());
+            let tag_str = dim.map_or_else(|| "待数据".to_owned(), |d| format!("{} · {}",analysis::direction_relation(d.bias,short),d.tag));
             let tag_galley = canvas.painter.layout_no_wrap(
                 tag_str.to_owned(),
                 egui::FontId::proportional(9.8),
@@ -4197,6 +4227,13 @@ impl Diary {
         let text_start_x = plan_rect.left() + 132.0;
         let scenario_text_w = (plan_rect.right() - text_start_x - 12.0).max(200.0);
         let (a_label, a_text, a_color, b_label, b_text, b_color) = match report {
+            Some(r) if !aligned(r) || short => {
+                let confirmation = if aligned(r) && short { "量价偏空，关注支撑跌破后反抽能否受阻" }
+                    else if short { "空头共振未确认，等待支撑破位或反抽受阻" }
+                    else { "多头共振未确认，等待支撑守稳或压力突破" };
+                (if short { "做空确认" } else { "做多确认" }, confirmation, ACCENT_LAVENDER,
+                 "反向观察", if short { "收复压力并企稳，做空依据减弱" } else { "跌破支撑且反抽失败，做多依据减弱" }, DIM)
+            }
             Some(r) => {
                 let ac = match r.bias {
                     wyckoff::Bias::Up => GAIN,
@@ -4258,16 +4295,24 @@ impl Diary {
         if let Some(r) = report {
             plan_resp.on_hover_ui(|ui| {
                 ui.label(RichText::new(format!("逻辑链：{}", r.chain_note)).small().color(ACCENT_LAVENDER));
-                ui.label(format!("{}：{}", r.plan.scenario_a_label, r.plan.scenario_a_text));
-                ui.label(format!("{}：{}", r.plan.scenario_b_label, r.plan.scenario_b_text));
+                ui.label(format!("{a_label}：{a_text}"));
+                ui.label(format!("{b_label}：{b_text}"));
             });
         }
 
         // Bottom 4 actionable Spot Trade Plan cards tailored by horizon (1H / 4H / 日K / 周K / 月K).
         let trade_plan = report
             .and_then(|r| r.plan.trade_plan.as_ref())
-            .or(fallback_plan.as_ref());
-        let cards: [(String, Option<f64>, String, Color32); 4] = if let Some(tp) = trade_plan {
+            .or(fallback_plan.as_ref()).filter(|_| !short);
+        let cards: [(String, Option<f64>, String, Color32); 4] = if short {
+            let opp = report.and_then(|r| r.opportunity.as_ref()).filter(|o| !o.bullish);
+            [
+                ("上方压力".into(),report.and_then(|r|r.plan.resistance),"观察反抽能否受阻".into(),ACCENT_AMBER),
+                ("空头触发".into(),opp.and_then(|o|o.trigger_price),"待空头信号确认".into(),ACCENT_CYAN),
+                ("空头失效位".into(),opp.map(|o|o.invalidation),"收复后重新评估".into(),ALERT),
+                ("下方目标 T1".into(),opp.map(|o|o.target_1),"依据当前空头机会".into(),LOSS),
+            ]
+        } else if let Some(tp) = trade_plan {
             use resonance::SpotMode;
             match tp.mode {
                 SpotMode::TrendBuy => [
@@ -4524,7 +4569,7 @@ impl Diary {
                 let max_d_w = (strip_rect.right() - lx - 245.0).max(80.0);
                 canvas.detail_at(egui::pos2(lx, ly + 1.0), detail, DIM, max_d_w);
             }
-            let sizing_text = if let Some(usd) = self.portfolio_usd() {
+            let sizing_text = if short { "做空视角 · 关注资金费率与挤空风险".into() } else if let Some(usd) = self.portfolio_usd() {
                 let probe = usd * (r.plan.sizing.probe_pct / 100.0);
                 let cap = usd * (r.plan.sizing.max_pct / 100.0);
                 format!(
@@ -4572,6 +4617,7 @@ impl Diary {
                 if let Some(ref conf) = r.macro_confluence {
                     ui.label(RichText::new(format!("大周期对数共振：{conf}")).color(ACCENT_AMBER));
                 }
+                if short { ui.label("做空时关注反抽与压力位的反应。"); return; }
                 if let Some(add_px) = r.plan.sizing.add_trigger {
                     ui.label(format!(
                         "仓位纪律：本周期首档 {:.0}% 建仓，二档防扫/深跌至 {} 附近再补 {:.0}%，单币严控 ≤{:.0}%（解锁总资产可自动换算 USDT 金额）",
@@ -4597,6 +4643,7 @@ impl Diary {
         let market = self.wyckoff_market();
         let mut best: Option<(u8, bool, f64, usize, String, resonance::EntryOpportunity)> = None;
         let mut consider = |slot: usize, asset: String, is_active: bool, opp: resonance::EntryOpportunity| {
+            if opp.bullish == self.directional.short { return; }
             let tier_rank = match opp.tier {
                 resonance::OpportunityTier::Confirmed => 2,
                 resonance::OpportunityTier::Prepare => 1,
@@ -5065,7 +5112,8 @@ impl Diary {
             (window.bottom() - origin.y - DASHBOARD_BODY_TOP - 6.0).max(0.0),
         );
         let banner_h = if show_opp_banner { 60.0 } else { 0.0 };
-        let extra_h = banner_h
+        let direction_height = 70.0;
+        let extra_h = banner_h + direction_height
             + if self.home_analysis_mode == HomeAnalysisMode::Resonance {
                 108.0
             } else {
@@ -5104,9 +5152,15 @@ impl Diary {
                             self.entry_opportunity_banner(ui, &canvas, *slot_idx, asset, opp, key);
                         }
                     }
+                    let dy = 50.0 + banner_h;
+                    canvas.panel_styled(132.0, dy, 708.0, direction_height - 6.0, BORDER_SUBTLE, Some(ACCENT_VIOLET));
+                    let market = self.wyckoff_market().to_owned();
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(canvas.rect(146.0,dy+6.0,680.0,54.0)), |ui|{
+                        self.directional.show(ui, &self.chart_asset, &market);
+                    });
                     let wyckoff_canvas = Board {
                         painter: canvas.painter.clone(),
-                        origin: canvas.pos(0.0, banner_h),
+                        origin: canvas.pos(0.0, banner_h + direction_height),
                         content_scale_x,
                     };
                     self.wyckoff_panel(ui, &wyckoff_canvas);
@@ -5467,6 +5521,10 @@ impl Diary {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
         // Unified frosted-glass top toolbar capsule matching main titlebar() height (TITLE_HEIGHT).
+        #[cfg(windows)]
+        let strip_fill = WINDOW_TINT;
+        #[cfg(not(windows))]
+        let strip_fill = CARD;
         ui.painter().rect_stroke(
             bar_rect,
             14.0,
@@ -5476,7 +5534,7 @@ impl Diary {
         ui.painter().rect(
             bar_rect,
             14.0,
-            CARD,
+            strip_fill,
             Stroke::new(1.0_f32, BORDER_SUBTLE),
             egui::StrokeKind::Inside,
         );
@@ -5615,16 +5673,7 @@ impl Diary {
                         lines.push(format!("持仓市值：{:.2}", qty * p));
                     }
                     lines.push(status_tip.clone());
-                    egui::show_tooltip_at_pointer(
-                        ctx,
-                        ui.layer_id(),
-                        ui.id().with(("mini tip", index)),
-                        |ui| {
-                            for line in &lines {
-                                ui.label(line);
-                            }
-                        },
-                    );
+                    mini_tip(ctx, tile_rect, &lines);
                 }
             }
         }
@@ -5682,9 +5731,9 @@ impl Diary {
                     rect,
                     ui.id().with(("compact window button", index)),
                     egui::Sense::click(),
-                )
-                .on_hover_text(*tip);
+                );
             if control.hovered() {
+                mini_tip(ctx, rect, &[tip.to_string()]);
                 ui.painter().rect_filled(
                     rect.shrink2(Vec2::new(4.0, 3.0)),
                     8.0,
@@ -5710,7 +5759,11 @@ impl Diary {
             egui::pos2(controls_right - WINDOW_BUTTON_WIDTH, bar_rect.top()),
             egui::pos2(controls_right, bar_rect.bottom()),
         );
-        if close_control(ui, close) {
+        let close_response = draw_close_control(ui, close);
+        if close_response.hovered() {
+            mini_tip(ctx, close, &["关闭".into()]);
+        }
+        if close_response.clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -5848,6 +5901,7 @@ impl Diary {
             currency(&self.chart_asset),
             self.chart.source()
         );
+        let market = self.wyckoff_market().to_owned();
         let action = Self::popup(
             &self.glass,
             ctx,
@@ -5856,11 +5910,19 @@ impl Diary {
             "关闭",
             "请 AI 解读",
             |ui| {
+                self.directional.show(ui, &self.chart_asset, &market);
                 ui.horizontal_wrapped(|ui| {
                     for method in analysis::Method::ALL {
                         ui.selectable_value(&mut self.analysis.method, method, method.label());
                     }
                 });
+                if self.analysis.request_context.as_ref().is_some_and(|(asset, period, method, short, source)|
+                    asset != &self.chart_asset || *period != self.chart_period || *method != self.analysis.method
+                    || *short != self.directional.short || source != self.chart.source()) {
+                    self.analysis.result = None;
+                    self.analysis.pending = None;
+                    self.analysis.request_context = None;
+                }
                 ui.add_space(6.0);
                 ui.label(RichText::new("本机分析").strong());
                 if ready {
@@ -5869,9 +5931,9 @@ impl Diary {
                         .then(|| self.chart.synthesis())
                         .flatten()
                     {
-                        show_trend_summary(ui, summary);
+                        show_trend_summary(ui, summary, self.directional.short);
                     } else {
-                        for fact in self.chart.analysis_facts(self.analysis.method) {
+                        for fact in self.chart.analysis_facts(self.analysis.method, self.directional.short) {
                             ui.label(fact);
                         }
                     }
@@ -5925,15 +5987,9 @@ impl Diary {
                                     .color(GAIN),
                             );
                         } else {
-                            let hint = self.analysis.provider.key_hint();
                             let url = self.analysis.provider.key_url();
                             ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(self.analysis.active_key_mut())
-                                        .password(true)
-                                        .desired_width(270.0)
-                                        .hint_text(hint),
-                                );
+                                self.analysis.key_input(ui,self.analysis.provider,270.0);
                                 ui.hyperlink_to("获取密钥", url);
                             });
                         }
@@ -5971,18 +6027,21 @@ impl Diary {
                 .map(|(_, value)| value)
                 .unwrap_or_else(|| self.analysis.active_key().trim().into());
             let method = self.analysis.method;
-            let facts = self.chart.analysis_facts(method);
-            let market_label = label.clone();
+            let mut facts = self.chart.analysis_facts(method, self.directional.short);
+            let side = self.directional.side_label();
+            facts.push(format!("分析方向：{side}。评估该方向的支持、反证及失效条件；依据不足时说明观望。"));
+            let market_label = format!("{label} · {side}");
             let closed = self.chart.closed_candles();
             let data = closed[closed.len().saturating_sub(48)..].to_vec();
             let (send, receive) = mpsc::channel();
             let ctx = ctx.clone();
             self.analysis.request_label = format!(
-                "{} ({model}) · {} · {label}",
+                "{} ({model}) · {} · {label} · {side}",
                 provider.label(),
                 method.label()
             );
             self.analysis.result = None;
+            self.analysis.request_context = Some((self.chart_asset.clone(), self.chart_period, method, self.directional.short, self.chart.source().to_owned()));
             self.analysis.pending = Some(receive);
             std::thread::spawn(move || {
                 let _ = send.send(analysis::analyze(
@@ -6177,7 +6236,7 @@ impl Diary {
     fn launch_gemini_evolution(&mut self, ctx: &egui::Context, idx: usize, auto_apply: bool) {
         if !self.ledger.survival.can_fund_gemini() {
             self.calibration_status = Some(
-                "☠ Gemini 供养金已耗尽（$0.00），系统已硬性终止供养！需策略在实盘验证中重新赚回正盈利，或手动注入种子金复活。".into(),
+                "☠ AI 供养金已耗尽（$0.00），系统已硬性终止供养！需策略在实盘验证中重新赚回正盈利，或手动注入种子金复活。".into(),
             );
             return;
         }
@@ -6284,7 +6343,7 @@ impl Diary {
         };
         let done = match job.rx.try_recv() {
             Ok(res) => Some(res),
-            Err(mpsc::TryRecvError::Disconnected) => Some(Err("Gemini 进化请求已中断。".into())),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("AI 进化请求已中断。".into())),
             Err(mpsc::TryRecvError::Empty) => None,
         };
         let Some(result) = done else {
@@ -6316,7 +6375,7 @@ impl Diary {
                         let terminated_now = !self.ledger.survival.can_fund_gemini();
                         self.calibration_status = Some(if terminated_now {
                             format!(
-                                "☠ Gen #{} 完成（基于 {bar_count} 根K线）：{}｜供养金已耗尽（$0.00），系统已终止 Gemini 供养！",
+                                "☠ Gen #{} 完成（基于 {bar_count} 根K线）：{}｜供养金已耗尽（$0.00），系统已终止 AI 供养！",
                                 ev.generation, ev.verdict_note
                             )
                         } else if ev.applied {
@@ -6337,9 +6396,9 @@ impl Diary {
                         });
                         if self.alert_notify && (terminated_now || ev.verdict_passed) {
                             let title = if terminated_now {
-                                "虚拟日记 · Gemini 供养已终止"
+                                "虚拟日记 · AI 供养已终止"
                             } else {
-                                "虚拟日记 · Gemini 策略进化通过盲测"
+                                "虚拟日记 · AI 策略进化通过盲测"
                             };
                             notify::send(
                                 title,
@@ -6350,12 +6409,12 @@ impl Diary {
                         }
                     }
                     Err(err) => {
-                        self.calibration_status = Some(format!("Gemini 提案校验失败：{err}"));
+                        self.calibration_status = Some(format!("AI 提案校验失败：{err}"));
                     }
                 }
             }
             Err(err) => {
-                self.calibration_status = Some(format!("Gemini 唤醒失败：{err}"));
+                self.calibration_status = Some(format!("AI 唤醒失败：{err}"));
             }
         }
     }
@@ -6391,6 +6450,8 @@ impl Diary {
         let (total_rec, open_rec, settled_rec, live_wr, live_exp) =
             self.ledger.overall_live_summary();
 
+        let mut want_import = false;
+        let mut want_archive_export = false;
         let mut want_apply = false;
         let mut want_reset = false;
         let mut want_track_now = false;
@@ -6417,7 +6478,7 @@ impl Diary {
         {
             self.launch_deep_history_fetch(ctx, selected_idx);
         }
-        let survival = self.ledger.survival;
+        let survival = self.ledger.survival.clone();
         let surv_state = survival.state();
         let can_fund = survival.can_fund_gemini();
         let gemini_busy = self.gemini_evolve_pending.is_some();
@@ -6499,6 +6560,7 @@ impl Diary {
                         }
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
+                            let previous = (self.evolve_provider, self.gemini_model.clone());
                             let mut chosen_provider = self.evolve_provider;
                             for p in analysis::Provider::ALL {
                                 if ui
@@ -6522,6 +6584,13 @@ impl Diary {
                                         ui.selectable_value(&mut self.gemini_model, m.into(), m);
                                     }
                                 });
+                            if previous != (cur_provider, self.gemini_model.clone()) {
+                                self.ledger.survival.evolve_provider = cur_provider.short_label().into();
+                                self.ledger.survival.evolve_model = self.gemini_model.clone();
+                                if let Err(err) = self.ledger.save() {
+                                    self.calibration_status = Some(format!("模型配置保存失败：{err}"));
+                                }
+                            }
                             let env_cur = cur_provider.env_key().map(|(n, _)| n);
                             if let Some(env_name) = env_cur {
                                 ui.label(
@@ -6530,14 +6599,7 @@ impl Diary {
                                         .color(GAIN),
                                 );
                             } else {
-                                ui.add(
-                                    egui::TextEdit::singleline(
-                                        self.analysis.key_for_mut(cur_provider),
-                                    )
-                                    .password(true)
-                                    .desired_width(172.0)
-                                    .hint_text(cur_provider.key_hint()),
-                                );
+                                self.analysis.key_input(ui,cur_provider,172.0);
                             }
                         });
                         ui.add_space(3.0);
@@ -6556,7 +6618,7 @@ impl Diary {
                             } else if !can_fund {
                                 "☠ 已断供（锁定）".to_owned()
                             } else {
-                                format!("🧠 唤醒 {p_short} 自我诊断并优化")
+                                format!("🧠 一键调教 {p_short}（盲测通过后采纳）")
                             };
                             let evolve_btn = ui
                                 .add_enabled(evolve_enabled, primary_action(&evolve_label))
@@ -6565,7 +6627,7 @@ impl Diary {
                                 } else if !cur_has_key {
                                     format!("请先输入 {p_short} API 密钥或设置对应环境变量")
                                 } else {
-                                    format!("将本地验证账本、MAE/MFE、错题与历代进化记忆发给 {p_short}，令其自我鞭策并提出参数提案，由后35%样本外盲测法庭裁决（消耗 $0.25 代谢供养金）")
+                                    format!("将训练段因子统计和当前参数发送给 {p_short}。候选通过后段行情验证后自动归档和采纳。")
                                 });
                             if evolve_btn.clicked() {
                                 want_gemini_evolve = true;
@@ -6584,7 +6646,8 @@ impl Diary {
                                 want_revive = true;
                             }
                         });
-                        ui.checkbox(&mut auto_gemini, "实盘结算后自动唤醒当前 AI 反思进化（每30分钟限频 · 断供自动停用）");
+                        ui.checkbox(&mut auto_gemini, "结算后自动调教")
+                            .on_hover_text("使用当前供应商与模型，每 30 分钟最多一次。余额不足时暂停。");
 
                         // Latest Gemini Self-Critique & OOS Courtroom Verdict
                         if let Some(ev) = self.ledger.evolutions.first() {
@@ -6635,7 +6698,7 @@ impl Diary {
                             if self.ledger.evolutions.len() > 1 {
                                 ui.add_space(3.0);
                                 ui.label(
-                                    RichText::new("历代进化记忆（供 Gemini 下次反思对照）：")
+                                    RichText::new("历代进化记忆（供 AI 下次反思对照）：")
                                         .small()
                                         .color(MUTED),
                                 );
@@ -6717,14 +6780,24 @@ impl Diary {
                         want_deep_fetch = true;
                     }
                     ui.separator();
-                    ui.checkbox(&mut auto_cal, "达标后自动温和校准")
+                    ui.checkbox(&mut auto_cal, "达标后自动本地校准")
                         .on_hover_text(
-                            "开启后，每当某币种×周期新结算满5笔且总样本≥10笔时，自动跑样本外盲测；仅在严格跑赢默认基准且在护栏范围内时才平滑更新",
+                            "开启后，每当某币种×周期新结算满5笔且总样本≥10笔时，自动跑样本外盲测；仅在严格跑赢当前基准且在护栏范围内时才平滑更新",
                         );
                 });
 
                 ui.add_space(4.0);
                 // Row 2: Active calibration status + quick buttons
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("共振档案 JSON 路径").on_hover_text(format!("自动归档目录：{}",strategy_archive::directory().display()));
+                    ui.text_edit_singleline(&mut self.archive_path);
+                    want_import = ui.add(action("导入并恢复")).clicked();
+                    want_archive_export = ui.add(action("导出最近采纳")).clicked();
+                    if ui.add(action("打开档案目录")).clicked() {
+                        self.calibration_status = Some(strategy_archive::open_directory()
+                            .unwrap_or_else(|e| format!("打开档案目录失败：{e}")));
+                    }
+                });
                 ui.horizontal_wrapped(|ui| {
                     if let Some(prof) = active_profile {
                         ui.label(
@@ -6809,7 +6882,7 @@ impl Diary {
                             }
                             ui.end_row();
                             let b = prop.baseline_oos;
-                            ui.label(RichText::new("默认基准").small().color(INK));
+                            ui.label(RichText::new("当前基准").small().color(INK));
                             ui.label(RichText::new(format!("{}笔({}胜/{}负)", b.total, b.wins, b.losses)).small());
                             ui.label(RichText::new(format!("{:.1}%", b.win_rate_pct)).small());
                             ui.label(RichText::new(format!("{:+.2}R", b.expectancy_r)).small());
@@ -6979,16 +7052,16 @@ impl Diary {
             self.ledger.survival.auto_gemini_evolve = auto_gemini;
             let _ = self.ledger.save();
             self.calibration_status = Some(if auto_gemini {
-                "✓ 已开启「实盘结算后自动唤醒 Gemini 反思」（受供养金余额与30分钟限频保护）".into()
+                "✓ 已开启「实盘结算后自动唤醒 AI 反思」（受供养金余额与30分钟限频保护）".into()
             } else {
-                "已关闭自动唤醒 Gemini 反思（改为手动唤醒模式）".into()
+                "已关闭自动唤醒 AI 反思（改为手动唤醒模式）".into()
             });
         }
         if want_revive {
             self.ledger.survival.revive_grant(5.0);
             let _ = self.ledger.save();
             self.calibration_status = Some(format!(
-                "✓ 已向 Gemini 生存池注入 +$5.00 种子算力金（当前余额 ${:.2} · 第 {} 次复活）",
+                "✓ 已向 AI 生存池注入 +$5.00 种子算力金（当前余额 ${:.2} · 第 {} 次复活）",
                 self.ledger.survival.balance_usd, self.ledger.survival.revive_count
             ));
         }
@@ -6999,23 +7072,23 @@ impl Diary {
             ));
         }
         if want_gemini_evolve {
-            self.launch_gemini_evolution(ctx, selected_idx, false);
+            self.launch_gemini_evolution(ctx, selected_idx, true);
+        }
+        if want_import || want_archive_export {
+            let path = std::path::Path::new(self.archive_path.trim());
+            let result = if want_import { strategy_archive::import(path,&mut self.ledger) } else { strategy_archive::export(&asset,active_lbl,path) };
+            if want_import && result.is_ok() { self.recompute_resonance(); }
+            self.calibration_status=Some(result.unwrap_or_else(|e|format!("档案操作失败：{e}")));
         }
         if let Some(ev_idx) = want_adopt_gen {
-            if let Some(ev) = self.ledger.evolutions.get_mut(ev_idx) {
-                if ev.verdict_passed {
-                    ev.applied = true;
-                    let (a, p, prof, gen_num) = (
-                        ev.asset.clone(),
-                        ev.period.clone(),
-                        ev.proposed,
-                        ev.generation,
-                    );
-                    self.ledger.apply_profile(&a, &p, prof);
-                    self.recompute_resonance();
-                    self.calibration_status = Some(format!(
-                        "✓ 已采纳 Gemini Gen #{gen_num} 进化提案并上线至 {a} {p}！"
-                    ));
+            if let Some(ev) = self.ledger.evolutions.get(ev_idx).cloned() {
+                match self.ledger.adopt_evolution(&ev) {
+                    Ok(()) => {
+                        self.ledger.evolutions[ev_idx].applied=true;
+                        self.calibration_status=Some(self.ledger.save().map(|_|format!("已采纳并归档 Gen #{}",ev.generation)).unwrap_or_else(|e|e));
+                        self.recompute_resonance();
+                    }
+                    Err(e)=>self.calibration_status=Some(e),
                 }
             }
         }
@@ -7026,8 +7099,7 @@ impl Diary {
         if want_apply {
             if let Some(prop) = self.calibration_proposal.clone() {
                 if prop.approved_by_oos {
-                    self.ledger
-                        .apply_profile(&prop.asset, &prop.period, prop.candidate);
+                    if let Err(e) = self.ledger.adopt_proposal(&prop) { self.calibration_status=Some(e); return; }
                     self.recompute_resonance();
                     self.calibration_status = Some(format!(
                         "✓ 已应用 {} {} 盲测校准参数（实时生效于雷达、挂单计划与K线投影线）",
@@ -7293,11 +7365,58 @@ impl Diary {
         self.purchase = Some(purchase::Dialog::new(asset, account, mode));
     }
 
+    fn finish_trade_import(&mut self, draft:&mut purchase::Dialog, overwrite:bool) {
+        let Some(plan)=draft.transfer_plan.as_ref() else {return};
+        let (added,duplicates)=plan.counts();
+        let result=plan.apply(&self.config,overwrite).and_then(|next|{
+            if added>0 || overwrite { model::save(&next)?; }
+            Ok(next)
+        });
+        match result {
+            Ok(next)=>{
+                self.set_config(next);
+                lock_mut(&self.selection).assets=self.cache.assets.clone();
+                if !self.cache.assets.contains(&draft.asset) {
+                    draft.asset=self.cache.assets.first().cloned().unwrap_or_default();
+                }
+                draft.account="*".into();
+                draft.set_history_notice(format!("已新增 {added} 笔，{} {duplicates} 笔重复成交。持仓已更新。",if overwrite {"覆盖"}else{"跳过"}));
+                draft.error.clear();
+                draft.transfer_plan=None;
+            }
+            Err(e)=>{
+                draft.error=e;
+                if duplicates==0 { draft.transfer_plan=None; }
+            }
+        }
+    }
+
     fn purchase_dialog(&mut self, ctx: &egui::Context) {
         use purchase::Mode;
         let Some(mut draft) = self.purchase.take() else {
             return;
         };
+        if let Some(plan) = &draft.transfer_plan {
+            let (new_count, conflicts) = plan.counts();
+            let mut skip = false;
+            let answer = Self::popup(&self.glass, ctx, "confirm trade import", "发现重复成交", "取消", "覆盖重复并导入", |ui| {
+                ui.label(format!("新增 {new_count} 笔，重复 {conflicts} 笔。覆盖后按文件中的数据重新计算持仓。"));
+                egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                    for line in plan.conflicts() { ui.small(line); }
+                });
+                if ui.add(action("跳过重复，仅导入新增")).clicked() { skip = true; }
+                if !draft.error.is_empty() { ui.colored_label(ALERT,&draft.error); }
+                true
+            });
+            if answer == PopupAction::Dismiss {
+                draft.transfer_plan = None;
+                draft.error.clear();
+            } else if skip || answer == PopupAction::Primary {
+                self.finish_trade_import(&mut draft, !skip);
+            }
+            self.purchase = Some(draft);
+            return;
+        }
         let (id, title, dismiss, primary) = match draft.mode {
             Mode::History => ("purchase history", "现货成交明细", "关闭", "录入成交"),
             Mode::Add => ("purchase add", "录入现货成交", "取消", "保存"),
@@ -7308,6 +7427,28 @@ impl Diary {
         let action = Self::popup(&self.glass, ctx, id, title, dismiss, primary, |ui| {
             draft.show(ui, &self.config, &self.cache, &mut requested)
         });
+        if let Some(exporting) = draft.transfer_action.take() {
+            if let Some(path) = trade_transfer::pick(exporting) {
+                draft.error.clear();
+                if exporting {
+                    match trade_transfer::export(&self.config,&path) {
+                        Ok(count) => draft.set_history_notice(format!("已导出全部账户的 {count} 笔成交至 {}",path.display())),
+                        Err(e) => draft.error=e,
+                    }
+                } else {
+                    match trade_transfer::read(&self.config,&path) {
+                        Ok(plan) => {
+                            let conflicts = plan.counts().1;
+                            draft.transfer_plan=Some(plan);
+                            if conflicts == 0 { self.finish_trade_import(&mut draft, false); }
+                        }
+                        Err(e)=>draft.error=e,
+                    }
+                }
+            }
+            self.purchase=Some(draft);
+            return;
+        }
         if action == PopupAction::Dismiss {
             self.purchase = draft
                 .history_account
@@ -7655,6 +7796,7 @@ impl Diary {
 impl Drop for Diary {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.analysis.flush_keys(true);
         self.analysis.scrub_key();
     }
 }
@@ -7666,6 +7808,7 @@ impl eframe::App for Diary {
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.stop.store(true, Ordering::Relaxed);
+        self.analysis.flush_keys(true);
         self.analysis.scrub_key();
         if let Some(gl) = gl {
             lock_mut(&self.glass).release(gl);
@@ -7720,8 +7863,12 @@ impl eframe::App for Diary {
         {
             self.toggle_chart_fullscreen(ctx);
         }
+        #[cfg(windows)]
+        let background = if self.compact { BG } else { WINDOW_TINT };
+        #[cfg(not(windows))]
+        let background = BG;
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(Color32::TRANSPARENT).inner_margin(0))
+            .frame(Frame::new().fill(background).inner_margin(0))
             .show(ctx, |ui| {
                 if self.compact {
                     self.strip(ui, ctx);
@@ -7739,14 +7886,19 @@ impl eframe::App for Diary {
             });
         self.poll_deep_history_fetch();
         self.poll_gemini_evolution();
-        if let Some(slot) = self.pending_auto_gemini_slot.take() {
-            if self.ledger.survival.auto_gemini_evolve
+        self.analysis.flush_keys(false);
+        if let Some((asset, slot)) = self.pending_auto_gemini_slot.take() {
+            if asset == self.chart_asset && self.ledger.survival.auto_gemini_evolve
                 && self.ledger.survival.can_fund_gemini()
                 && self.gemini_evolve_pending.is_none()
                 && self.gemini_api_key().is_some()
             {
-                self.last_auto_gemini_stamp = chrono::Utc::now().timestamp_millis();
-                self.launch_gemini_evolution(ctx, slot, true);
+                self.ledger.survival.last_auto_evolve_ms = chrono::Utc::now().timestamp_millis();
+                if let Err(err) = self.ledger.save() {
+                    self.calibration_status = Some(format!("无法保存自动调度时间：{err}"));
+                } else {
+                    self.launch_gemini_evolution(ctx, slot, true);
+                }
             }
         }
         if !self.compact {
@@ -7767,6 +7919,36 @@ impl eframe::App for Diary {
 
 #[cfg(test)]
 mod popup_tests {
+    #[test]
+    fn switching_side_refreshes_every_method_on_the_same_chart() {
+        use crate::{analysis::Method, chart::Chart, market::Candle};
+        let mut chart = Chart::default();
+        let bars = (0..400).map(|i| {
+            let close = 100.0 + f64::from(i);
+            Candle {
+                stamp: i64::from(i) * 3_600_000, open: close - 0.5,
+                high: close + 1.0, low: close - 1.0, close,
+                volume: Some(50.0), taker_buy_volume: Some(30.0),
+            }
+        }).collect();
+        chart.update("OKX".into(), bars);
+        for method in Method::ALL {
+            let long = chart.analysis_facts(method, false);
+            let short = chart.analysis_facts(method, true);
+            assert_ne!(long, short, "{}", method.label());
+            assert_eq!(chart.analysis_facts(method, false), long);
+            if method == Method::Patterns {
+                assert!(long.iter().any(|line| line.starts_with("牛旗")));
+                assert!(!short.iter().any(|line| line.starts_with("牛旗")));
+                assert!(short.iter().any(|line| line.starts_with("熊旗")));
+            }
+            if method == Method::Trend {
+                assert!(long[0].contains("均线结构支持"));
+                assert!(short[0].contains("尚未获得同向均线确认"));
+                assert!(short[0].contains("多头排列"));
+            }
+        }
+    }
     use super::*;
 
     #[test]
@@ -7926,13 +8108,13 @@ mod popup_tests {
             .collect();
         let mut chart = chart::Chart::default();
         chart.update("Binance".into(), candles.clone());
-        let _ = chart.analysis_facts(analysis::Method::Patterns);
+        let _ = chart.analysis_facts(analysis::Method::Patterns,false);
         let _ = chart.synthesis();
 
         let t2 = Instant::now();
         for _ in 0..FRAMES {
             let _ = analysis::report(
-                analysis::Method::Patterns,
+                analysis::Method::Patterns, false,
                 chart.closed_candles(),
                 [None; 4],
                 (None, None),
@@ -7946,7 +8128,7 @@ mod popup_tests {
         candles.last_mut().unwrap().close += 0.01;
         chart.update("Binance".into(), candles.clone());
         for _ in 0..FRAMES {
-            let _ = chart.analysis_facts(analysis::Method::Patterns);
+            let _ = chart.analysis_facts(analysis::Method::Patterns,false);
             let _ = chart.synthesis();
         }
         let cached_ta = t3.elapsed();

@@ -115,6 +115,8 @@ pub struct Dialog {
     pub asset: String,
     pub account: String,
     pub mode: Mode,
+    pub transfer_plan: Option<crate::trade_transfer::Plan>,
+    pub transfer_action: Option<bool>,
     side: model::Side,
     pub history_account: Option<String>,
     original_stamp: Option<i64>,
@@ -350,6 +352,8 @@ pub fn holding_trades(ui: &mut egui::Ui, asset: &str, row: &Value, account: Opti
 }
 
 impl Dialog {
+    pub fn set_history_notice(&mut self, message:String) { self.image_note=message; }
+
     pub fn history(asset: String, account: String, notice: String) -> Self {
         let mut dialog = Self::new(asset, account, Mode::History);
         dialog.image_note = notice;
@@ -361,6 +365,8 @@ impl Dialog {
             asset,
             account,
             mode,
+            transfer_plan: None,
+            transfer_action: None,
             side: model::Side::Buy,
             history_account: None,
             original_stamp: None,
@@ -444,6 +450,14 @@ impl Dialog {
         requested: &mut Option<Mode>,
     ) -> bool {
         self.poll_image();
+        if self.mode == Mode::History {
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(action("导出全部成交")).clicked() { self.transfer_action = Some(true); }
+                if ui.add(action("导入成交文件")).clicked() { self.transfer_action = Some(false); }
+            });
+
+        }
+
         if let Mode::Delete(index) = self.mode {
             let Some(trade) = model::purchase_at(&config[&self.asset], index) else {
                 ui.label("这笔成交记录不存在。");
@@ -490,6 +504,7 @@ impl Dialog {
             assets.push(self.asset.clone());
         }
         if assets.is_empty() {
+            if !self.error.is_empty() { ui.colored_label(ALERT, &self.error); }
             ui.label("可在持仓设置添加币种，或识别现货成交截图。");
             return false;
         }
