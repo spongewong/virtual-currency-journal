@@ -1834,6 +1834,45 @@ impl Diary {
         ctx.set_zoom_factor(1.0);
     }
 
+    fn restored_window_rect(
+        saved: Option<(egui::Pos2, Vec2)>,
+        monitor: Vec2,
+    ) -> (egui::Pos2, Vec2) {
+        let min_size = Vec2::from(DASHBOARD_MIN_SIZE);
+        let safe_top = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
+        let avail_w = monitor.x.max(320.0);
+        let avail_h = (monitor.y - safe_top).max(320.0);
+        let raw_size = saved.map(|(_, size)| size).unwrap_or(min_size);
+        let size = Vec2::new(
+            raw_size.x.max(min_size.x).min(avail_w),
+            raw_size.y.max(min_size.y).min(avail_h),
+        );
+        let default_pos = egui::pos2(
+            ((monitor.x - size.x) * 0.5).max(0.0),
+            (safe_top + (avail_h - size.y) * 0.5).max(safe_top),
+        );
+        let pos = match saved {
+            Some((pos, _))
+                if pos.x.is_finite()
+                    && pos.y.is_finite()
+                    && (pos.x < -size.x * 0.25
+                        || pos.x >= monitor.x
+                        || pos.y < -size.y * 0.25
+                        || pos.y >= monitor.y) =>
+            {
+                // Window belongs to an external secondary display; keep its coordinates intact.
+                pos
+            }
+            Some((pos, _)) if pos.x.is_finite() && pos.y.is_finite() => {
+                let max_x = (monitor.x - size.x).max(0.0);
+                let max_y = (monitor.y - size.y).max(safe_top);
+                egui::pos2(pos.x.clamp(0.0, max_x), pos.y.clamp(safe_top, max_y))
+            }
+            _ => default_pos,
+        };
+        (pos, size)
+    }
+
     fn restore(&mut self, ctx: &egui::Context) {
         let scale = ctx.zoom_factor();
         self.compact_position = ctx.input(|input| {
@@ -1842,17 +1881,24 @@ impl Diary {
                 .outer_rect
                 .map(|rect| (rect.min.to_vec2() * scale).to_pos2())
         });
+        let monitor = ctx
+            .input(|input| input.viewport().monitor_size)
+            .map(|size| size * scale)
+            .unwrap_or(Vec2::new(1440.0, 900.0));
+        let (position, size) = Self::restored_window_rect(self.normal, monitor);
+        self.normal = Some((position, size));
         self.compact = false;
         self.compact_hover_expanded = false;
+        // Order matters on macOS AppKit: set MinInnerSize & InnerSize FIRST so the window frame has
+        // its full restored height before OuterPosition converts top-left coordinates to Cocoa's
+        // bottom-left origin; otherwise setContentSize grows upward and pushes the top off-screen.
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
             Vec2::from(DASHBOARD_MIN_SIZE) / scale,
         ));
-        if let Some((position, size)) = self.normal {
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
-                (position.to_vec2() / scale).to_pos2(),
-            ));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size / scale));
-        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size / scale));
+        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+            (position.to_vec2() / scale).to_pos2(),
+        ));
         self.zoomed = self.zoom_before_compact;
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.zoomed));
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(if self.topmost {
@@ -1860,6 +1906,7 @@ impl Diary {
         } else {
             egui::WindowLevel::Normal
         }));
+        ctx.request_repaint();
     }
 
     fn zoom(&mut self, ctx: &egui::Context) {
@@ -6102,8 +6149,14 @@ impl Diary {
             );
             if control.clicked() {
                 match index {
-                    0 => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
-                    1 => self.restore(ctx),
+                    0 => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        return;
+                    }
+                    1 => {
+                        self.restore(ctx);
+                        return;
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -6133,6 +6186,10 @@ impl Diary {
         );
         if close_resp.clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if !self.compact {
+            return;
         }
 
         // Dynamically expand transparent window strictly BELOW `bar_rect` when hovering so ticker data is NEVER covered!
@@ -9125,5 +9182,34 @@ mod popup_tests {
             (0.82..=0.86).contains(&well_a),
             "well composite opacity should stay crisply translucent, got {well_a:.3}"
         );
+    }
+
+    #[test]
+    fn restored_window_rect_enforces_full_dashboard_size_and_visibility() {
+        let monitor = Vec2::new(1440.0, 900.0);
+        let safe_top = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
+
+        // 1) Missing saved geometry still restores at least DASHBOARD_MIN_SIZE centered on screen.
+        let (pos, size) = Diary::restored_window_rect(None, monitor);
+        assert_eq!(size, Vec2::from(DASHBOARD_MIN_SIZE));
+        assert!(pos.x >= 0.0 && pos.x + size.x <= monitor.x);
+        assert!(pos.y >= safe_top && pos.y + size.y <= monitor.y);
+
+        // 2) Undersized / edge-clipped saved geometry expands to full dashboard and clamps onscreen.
+        let (pos2, size2) = Diary::restored_window_rect(
+            Some((egui::pos2(950.0, 600.0), Vec2::new(520.0, 64.0))),
+            monitor,
+        );
+        assert_eq!(size2, Vec2::from(DASHBOARD_MIN_SIZE));
+        assert!(pos2.x + size2.x <= monitor.x);
+        assert!(pos2.y + size2.y <= monitor.y);
+
+        // 3) External secondary display coordinates are preserved intact.
+        let (pos3, size3) = Diary::restored_window_rect(
+            Some((egui::pos2(-1200.0, 120.0), Vec2::new(1120.0, 740.0))),
+            monitor,
+        );
+        assert_eq!(pos3, egui::pos2(-1200.0, 120.0));
+        assert_eq!(size3, Vec2::new(1120.0, 740.0));
     }
 }
