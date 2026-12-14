@@ -1448,11 +1448,11 @@ impl Chart {
                             let pt = pos2(x_global(idx), y(val));
                             painter.circle_filled(pt, 7.0, dot_halo);
                             painter.circle_filled(pt, 4.0, dot_fill);
-                            painter.circle_stroke(pt, 4.0, Stroke::new(1.1_f32, crate::WELL));
+                            painter.circle_stroke(pt, 4.0, Stroke::new(1.1_f32, crate::BADGE_WELL));
 
                             let is_top = if w.bullish { k % 2 == 1 } else { k % 2 == 0 };
                             let badge = pt + vec2(0.0, if is_top { -14.0 } else { 14.0 });
-                            painter.circle_filled(badge, 7.0, crate::WELL);
+                            painter.circle_filled(badge, 7.0, crate::BADGE_WELL);
                             painter.circle_stroke(badge, 7.0, Stroke::new(1.3_f32, WOLFE_WHITE));
                             painter.text(
                                 badge,
@@ -1573,7 +1573,7 @@ impl Chart {
                 painter.rect(
                     pill_rect,
                     99.0,
-                    crate::WELL,
+                    crate::BADGE_WELL,
                     Stroke::new(
                         1.0_f32,
                         Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 120),

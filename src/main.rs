@@ -51,12 +51,42 @@ const HOLDING_TOP: f32 = 312.0;
 const HOLDING_CARD_HEIGHT: f32 = 142.0;
 const TITLE_HEIGHT: f32 = 34.0;
 const DASHBOARD_SCALE_HEIGHT: f32 = 730.0;
-// Translucent frosted-glass Plum-Obsidian Bento palette (blurred desktop visible through cards).
+// Translucent frosted-glass Plum-Obsidian Bento palette (floating cards over transparent window).
 const CARD_RADIUS: f32 = 20.0;
 const BG: Color32 = Color32::TRANSPARENT;
+// macOS floating Bento cards & toolbar buttons sit directly at 80% opacity (alpha 204/255 = 80%,
+// 20% blurred desktop visible) with no outer window backdrop; inner wells/subcards use calibrated
+// low-alpha layers over `CARD` so composite opacity stays cleanly translucent around 84%.
+#[cfg(target_os = "macos")]
+const CARD: Color32 = Color32::from_rgba_premultiplied(19, 16, 31, 204);
+#[cfg(target_os = "macos")]
+const WELL: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 56);
+#[cfg(target_os = "macos")]
+const SUBCARD: Color32 = Color32::from_rgba_premultiplied(16, 15, 28, 56);
+#[cfg(target_os = "macos")]
+const BUTTON_FILL: Color32 = Color32::from_rgba_premultiplied(23, 22, 38, 204);
+#[cfg(target_os = "macos")]
+const STRIP_DRAWER_BG: Color32 = Color32::from_rgba_premultiplied(21, 18, 33, 214);
+#[cfg(target_os = "macos")]
+const BADGE_WELL: Color32 = Color32::from_rgba_premultiplied(11, 9, 18, 214);
+#[cfg(target_os = "macos")]
+const ICON_SUBCARD: Color32 = Color32::from_rgba_premultiplied(29, 26, 45, 204);
+
+#[cfg(not(target_os = "macos"))]
 const CARD: Color32 = Color32::from_rgba_premultiplied(13, 11, 21, 138);
+#[cfg(not(target_os = "macos"))]
 const WELL: Color32 = Color32::from_rgba_premultiplied(7, 6, 12, 132);
+#[cfg(not(target_os = "macos"))]
 const SUBCARD: Color32 = Color32::from_rgba_premultiplied(22, 20, 34, 156);
+#[cfg(not(target_os = "macos"))]
+const BUTTON_FILL: Color32 = Color32::from_rgba_premultiplied(17, 16, 28, 148);
+#[cfg(not(target_os = "macos"))]
+const STRIP_DRAWER_BG: Color32 = MODAL_BG;
+#[cfg(not(target_os = "macos"))]
+const BADGE_WELL: Color32 = WELL;
+#[cfg(not(target_os = "macos"))]
+const ICON_SUBCARD: Color32 = SUBCARD;
+
 const ELEVATED: Color32 = Color32::from_rgba_premultiplied(35, 31, 53, 184);
 const MODAL_BG: Color32 = Color32::from_rgba_premultiplied(22, 20, 34, 228);
 const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(39, 37, 46, 46);
@@ -66,7 +96,6 @@ const GRID_LINE: Color32 = Color32::from_rgba_premultiplied(16, 16, 21, 22);
 const DIM: Color32 = Color32::from_rgb(176, 172, 202);
 const MUTED: Color32 = Color32::from_rgb(126, 122, 154);
 const INK: Color32 = Color32::from_rgb(248, 247, 255);
-const BUTTON_FILL: Color32 = Color32::from_rgba_premultiplied(17, 16, 28, 148);
 const BUTTON_TEXT: Color32 = Color32::from_rgb(232, 230, 246);
 const PRIMARY_FILL: Color32 = Color32::from_rgba_premultiplied(49, 38, 87, 188);
 const PRIMARY_BORDER: Color32 = Color32::from_rgb(138, 118, 252);
@@ -849,8 +878,8 @@ impl Board {
             self.pos(x, y),
             radius,
             asset,
-            WELL,
-            SUBCARD,
+            BADGE_WELL,
+            ICON_SUBCARD,
             INK,
         );
     }
@@ -3119,8 +3148,8 @@ impl Diary {
             egui::pos2(r.left() + 26.0, r.top() + 24.0),
             12.0,
             asset,
-            WELL,
-            SUBCARD,
+            BADGE_WELL,
+            ICON_SUBCARD,
             INK,
         );
         canvas
@@ -3616,8 +3645,8 @@ impl Diary {
                 egui::pos2(hx + 8.0, hy + 12.0),
                 8.0,
                 &self.chart_asset,
-                WELL,
-                SUBCARD,
+                BADGE_WELL,
+                ICON_SUBCARD,
                 INK,
             );
             hx += 21.0;
@@ -5903,7 +5932,7 @@ impl Diary {
 
                 // Crisp mini coin logo scaled to fit inside the 34px toolbar.
                 let icon_center = canvas.pos(x + 13.0, cy);
-                icons::paint(&clipped, icon_center, 7.6, asset, WELL, SUBCARD, INK);
+                icons::paint(&clipped, icon_center, 7.6, asset, BADGE_WELL, ICON_SUBCARD, INK);
 
                 // Inline ticker + live price + compact delta/PnL badge.
                 let mut cursor_x = x + 24.0;
@@ -6136,7 +6165,7 @@ impl Diary {
                 ui.painter().rect(
                     drawer_rect,
                     9.0,
-                    MODAL_BG,
+                    STRIP_DRAWER_BG,
                     Stroke::new(1.0_f32, with_alpha(ACCENT_VIOLET, 165)),
                     egui::StrokeKind::Inside,
                 );
@@ -9075,5 +9104,26 @@ mod popup_tests {
             "[BENCH] Chart+TA 60 frames: uncached={uncached_ta:?}, cached={cached_ta:?}, speedup={ta_speedup:.1}x"
         );
         assert!(ta_speedup > 15.0, "expected >15x TA speedup, got {ta_speedup:.1}x");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_window_opacity_matches_80_percent_target() {
+        // Outer window backdrop stays fully transparent (floating Bento cards).
+        assert_eq!(BG, Color32::TRANSPARENT);
+        // Cards, titlebar, mini strip & floating toolbar buttons sit directly at 80% opaque (204/255).
+        assert_eq!(CARD.a(), 204);
+        assert_eq!(BUTTON_FILL.a(), 204);
+
+        // Verify Porter-Duff SOURCE_OVER compositing keeps recessed wells over `CARD`
+        // cleanly translucent near 84% rather than double-compounding toward solid black.
+        let over = |dst: f32, src: f32| 1.0 - (1.0 - dst) * (1.0 - src);
+        let card_a = CARD.a() as f32 / 255.0;
+        let well_a = over(card_a, WELL.a() as f32 / 255.0);
+        assert!((card_a - 0.80).abs() < 0.005, "card_a={card_a:.3}");
+        assert!(
+            (0.82..=0.86).contains(&well_a),
+            "well composite opacity should stay crisply translucent, got {well_a:.3}"
+        );
     }
 }
