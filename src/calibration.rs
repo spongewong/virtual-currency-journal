@@ -584,6 +584,11 @@ pub struct SignalRecord {
     pub hit_t1: bool,
     pub max_high_seen: f64,
     pub min_low_seen: f64,
+    /// Directional % move 1h after exit (+ = continued in trade direction / sold early; - = reversed / dodged dump).
+    pub post_exit_1h_pct: Option<f64>,
+    /// Directional % move 4h after exit.
+    pub post_exit_4h_pct: Option<f64>,
+    pub exit_verdict: String,
 }
 
 impl SignalRecord {
@@ -614,6 +619,9 @@ impl SignalRecord {
             "hit_t1": self.hit_t1,
             "max_high_seen": self.max_high_seen,
             "min_low_seen": self.min_low_seen,
+            "post_exit_1h_pct": self.post_exit_1h_pct,
+            "post_exit_4h_pct": self.post_exit_4h_pct,
+            "exit_verdict": self.exit_verdict,
         })
     }
 
@@ -660,6 +668,9 @@ impl SignalRecord {
             hit_t1: v["hit_t1"].as_bool().unwrap_or(false),
             max_high_seen: v["max_high_seen"].as_f64().unwrap_or(entry_price),
             min_low_seen: v["min_low_seen"].as_f64().unwrap_or(entry_price),
+            post_exit_1h_pct: v["post_exit_1h_pct"].as_f64(),
+            post_exit_4h_pct: v["post_exit_4h_pct"].as_f64(),
+            exit_verdict: v["exit_verdict"].as_str().unwrap_or("").to_owned(),
         })
     }
 }
@@ -820,6 +831,26 @@ pub struct CalibrationProposal {
     pub summary: String,
     pub changes: Vec<String>,
     pub factor_report: [FactorStat; 3],
+    /// `(stamp_ms, strategy_cum_pct, buy_and_hold_cum_pct)` sampled chronologically across the OOS window.
+    pub oos_equity_curve: Vec<(i64, f64, f64)>,
+    pub oos_strategy_return_pct: f64,
+    pub oos_buy_and_hold_pct: f64,
+    pub oos_alpha_pct: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RadarStats {
+    pub total: usize,
+    pub settled: usize,
+    pub confirmed_total: usize,
+    pub confirmed_wins: usize,
+    pub prepare_total: usize,
+    pub prepare_wins: usize,
+    pub win_rate_pct: f64,
+    pub avg_r: f64,
+    pub sold_early_count: usize,
+    pub dodged_dump_count: usize,
+    pub tight_stop_count: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -832,6 +863,8 @@ pub struct StrategyLedger {
     pub profile_history: HashMap<String, Vec<CalibrationProfile>>,
     pub blind_test_snapshots: HashMap<String, BlindTestSnapshot>,
     pub last_auto_settled: HashMap<String, u16>,
+    /// Permanent cross-session distilled trading lessons injected into future AI evolutions.
+    pub distilled_lessons: Vec<String>,
 }
 
 impl StrategyLedger {
@@ -901,6 +934,17 @@ impl StrategyLedger {
                 }
             }
         }
+        let distilled_lessons = v["distilled_lessons"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             auto_calibrate,
             survival,
@@ -910,6 +954,7 @@ impl StrategyLedger {
             profile_history,
             blind_test_snapshots,
             last_auto_settled,
+            distilled_lessons,
         }
     }
 
@@ -949,6 +994,7 @@ impl StrategyLedger {
             "last_auto_settled": auto_map,
             "records": self.records.iter().map(SignalRecord::to_json).collect::<Vec<_>>(),
             "evolutions": self.evolutions.iter().map(EvolutionRecord::to_json).collect::<Vec<_>>(),
+            "distilled_lessons": self.distilled_lessons,
         });
         let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
         serde_json::to_writer_pretty(&mut file, &payload).map_err(|e| e.to_string())?;
@@ -1081,6 +1127,9 @@ impl StrategyLedger {
             hit_t1: false,
             max_high_seen: snap.price,
             min_low_seen: snap.price,
+            post_exit_1h_pct: None,
+            post_exit_4h_pct: None,
+            exit_verdict: String::new(),
         });
         true
     }
@@ -1440,6 +1489,9 @@ impl StrategyLedger {
             hit_t1: false,
             max_high_seen: live_price,
             min_low_seen: live_price,
+            post_exit_1h_pct: None,
+            post_exit_4h_pct: None,
+            exit_verdict: String::new(),
         });
         true
     }
@@ -1498,6 +1550,9 @@ impl StrategyLedger {
             hit_t1: false,
             max_high_seen: live_price,
             min_low_seen: live_price,
+            post_exit_1h_pct: None,
+            post_exit_4h_pct: None,
+            exit_verdict: String::new(),
         });
         true
     }
@@ -1528,7 +1583,34 @@ impl StrategyLedger {
         let mut settled_rs: Vec<f64> = Vec::new();
 
         for rec in &mut self.records {
-            if rec.outcome.is_settled() || rec.asset != asset || rec.period != period {
+            if rec.asset != asset || rec.period != period {
+                continue;
+            }
+            if rec.outcome.is_settled() {
+                if let (Some(s_ts), Some(s_px)) = (rec.settled_stamp, rec.settled_price) {
+                    if s_px > 0.0 && (rec.post_exit_1h_pct.is_none() || rec.post_exit_4h_pct.is_none()) {
+                        let dir = if rec.bullish { 1.0 } else { -1.0 };
+                        if rec.post_exit_1h_pct.is_none() {
+                            if let Some(b1) = bars.iter().find(|b| b.stamp >= s_ts + 3_600_000 && b.close.is_finite()) {
+                                rec.post_exit_1h_pct = Some(((b1.close - s_px) / s_px) * 100.0 * dir);
+                                dirty = true;
+                            }
+                        }
+                        if rec.post_exit_4h_pct.is_none() {
+                            if let Some(b4) = bars.iter().find(|b| b.stamp >= s_ts + 14_400_000 && b.close.is_finite()) {
+                                rec.post_exit_4h_pct = Some(((b4.close - s_px) / s_px) * 100.0 * dir);
+                                dirty = true;
+                            }
+                        }
+                        if let Some(p4) = rec.post_exit_4h_pct.or(rec.post_exit_1h_pct) {
+                            let verdict = classify_post_exit_verdict(rec.outcome, p4);
+                            if rec.exit_verdict != verdict {
+                                rec.exit_verdict = verdict.to_owned();
+                                dirty = true;
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let risk = if rec.bullish {
@@ -1671,10 +1753,102 @@ impl StrategyLedger {
             self.survival.on_trade_settled(r);
         }
 
+        // Backfill post-exit 1h/4h directional tracking for records settled earlier in this pass.
+        for rec in &mut self.records {
+            if !rec.outcome.is_settled() || rec.asset != asset || rec.period != period {
+                continue;
+            }
+            if let (Some(s_ts), Some(s_px)) = (rec.settled_stamp, rec.settled_price) {
+                if s_px > 0.0 && (rec.post_exit_1h_pct.is_none() || rec.post_exit_4h_pct.is_none()) {
+                    let dir = if rec.bullish { 1.0 } else { -1.0 };
+                    if rec.post_exit_1h_pct.is_none() {
+                        if let Some(b1) = bars.iter().find(|b| b.stamp >= s_ts + 3_600_000 && b.close.is_finite()) {
+                            rec.post_exit_1h_pct = Some(((b1.close - s_px) / s_px) * 100.0 * dir);
+                            dirty = true;
+                        }
+                    }
+                    if rec.post_exit_4h_pct.is_none() {
+                        if let Some(b4) = bars.iter().find(|b| b.stamp >= s_ts + 14_400_000 && b.close.is_finite()) {
+                            rec.post_exit_4h_pct = Some(((b4.close - s_px) / s_px) * 100.0 * dir);
+                            dirty = true;
+                        }
+                    }
+                    if let Some(p4) = rec.post_exit_4h_pct.or(rec.post_exit_1h_pct) {
+                        let verdict = classify_post_exit_verdict(rec.outcome, p4);
+                        if rec.exit_verdict != verdict {
+                            rec.exit_verdict = verdict.to_owned();
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+
         if dirty {
             self.persist();
         }
         newly_settled
+    }
+
+    /// Aggregates historical radar hit rates (`Confirmed` vs `Prepare`) & post-exit verdict stats.
+    pub fn radar_hit_stats(&self) -> RadarStats {
+        let mut st = RadarStats::default();
+        let mut r_sum = 0.0_f64;
+        let mut wins = 0usize;
+        for r in &self.records {
+            let is_confirmed = r.tier.contains("Confirmed");
+            let is_prepare = r.tier.contains("Prepare");
+            if is_confirmed || is_prepare {
+                st.total += 1;
+            }
+            if !r.outcome.is_settled() {
+                continue;
+            }
+            if r.exit_verdict.contains("卖飞") {
+                st.sold_early_count += 1;
+            } else if r.exit_verdict.contains("躲过大跌") || r.exit_verdict.contains("精准逃顶") {
+                st.dodged_dump_count += 1;
+            } else if r.exit_verdict.contains("止损过紧") {
+                st.tight_stop_count += 1;
+            }
+            if is_confirmed || is_prepare {
+                st.settled += 1;
+                r_sum += r.realized_r;
+                if r.outcome.is_win() {
+                    wins += 1;
+                }
+                if is_confirmed {
+                    st.confirmed_total += 1;
+                    if r.outcome.is_win() {
+                        st.confirmed_wins += 1;
+                    }
+                } else {
+                    st.prepare_total += 1;
+                    if r.outcome.is_win() {
+                        st.prepare_wins += 1;
+                    }
+                }
+            }
+        }
+        if st.settled > 0 {
+            st.win_rate_pct = 100.0 * wins as f64 / st.settled as f64;
+            st.avg_r = r_sum / st.settled as f64;
+        }
+        st
+    }
+
+    pub fn push_distilled_lesson(&mut self, lesson: &str) {
+        let clean = lesson.trim();
+        if clean.len() < 8 {
+            return;
+        }
+        let key: String = clean.chars().take(28).collect();
+        self.distilled_lessons
+            .retain(|existing| !existing.starts_with(&key));
+        self.distilled_lessons.insert(0, clean.to_owned());
+        if self.distilled_lessons.len() > 10 {
+            self.distilled_lessons.truncate(10);
+        }
     }
 
     pub fn settled_count_for(&self, asset: &str, period: &str) -> u16 {
@@ -1911,6 +2085,84 @@ pub enum TradeExitKind {
     Expired,
 }
 
+fn classify_post_exit_verdict(outcome: Outcome, post_pct: f64) -> &'static str {
+    if outcome.is_win() {
+        if post_pct >= 2.5 {
+            "卖飞(可放宽止盈)"
+        } else if post_pct <= -1.5 {
+            "精准逃顶"
+        } else {
+            "止盈稳健"
+        }
+    } else if outcome == Outcome::LossSl {
+        if post_pct >= 2.0 {
+            "扫损反拉(止损过紧)"
+        } else if post_pct <= -2.0 {
+            "躲过大跌(止损有效)"
+        } else {
+            "止损中性"
+        }
+    } else if post_pct >= 2.5 {
+        "离场过早"
+    } else if post_pct <= -2.0 {
+        "躲过回撤"
+    } else {
+        "中性"
+    }
+}
+
+/// Builds chronological `(stamp_ms, strategy_cum_pct, buy_and_hold_cum_pct)` over the OOS bars
+/// (assuming 2.0% account risk per 1R trade so strategy return compares directly with holding spot).
+fn compute_oos_equity_curve(
+    oos_bars: &[Candle],
+    trades: &[SimTrade],
+) -> (Vec<(i64, f64, f64)>, f64, f64, f64) {
+    let Some(first) = oos_bars.first() else {
+        return (Vec::new(), 0.0, 0.0, 0.0);
+    };
+    let start_px = first.close.max(1e-9);
+    let mut sorted: Vec<(i64, f64)> = trades
+        .iter()
+        .filter(|t| t.exit_stamp > 0)
+        .map(|t| (t.exit_stamp, t.realized_r))
+        .collect();
+    sorted.sort_by_key(|&(ts, _)| ts);
+
+    const RISK_PER_R_PCT: f64 = 2.0;
+    let total_bars = oos_bars.len();
+    let step = (total_bars / 44).max(1);
+    let mut curve = Vec::with_capacity(48);
+    let mut t_idx = 0usize;
+    let mut strat_equity = 1.0_f64;
+
+    for (i, bar) in oos_bars.iter().enumerate() {
+        while t_idx < sorted.len() && sorted[t_idx].0 <= bar.stamp {
+            let ret = (sorted[t_idx].1 * RISK_PER_R_PCT / 100.0).clamp(-0.35, 0.80);
+            strat_equity *= (1.0 + ret).max(0.05);
+            t_idx += 1;
+        }
+        if i == 0 || i + 1 == total_bars || i % step == 0 {
+            let strat_pct = (strat_equity - 1.0) * 100.0;
+            let bh_pct = ((bar.close - start_px) / start_px) * 100.0;
+            curve.push((bar.stamp, strat_pct, bh_pct));
+        }
+    }
+    while t_idx < sorted.len() {
+        let ret = (sorted[t_idx].1 * RISK_PER_R_PCT / 100.0).clamp(-0.35, 0.80);
+        strat_equity *= (1.0 + ret).max(0.05);
+        t_idx += 1;
+    }
+    let strat_final = (strat_equity - 1.0) * 100.0;
+    let bh_final = oos_bars
+        .last()
+        .map_or(0.0, |b| ((b.close - start_px) / start_px) * 100.0);
+    if let Some(last) = curve.last_mut() {
+        last.1 = strat_final;
+        last.2 = bh_final;
+    }
+    (curve, strat_final, bh_final, strat_final - bh_final)
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SimTrade {
     exit_kind: TradeExitKind,
@@ -1922,6 +2174,7 @@ struct SimTrade {
     mfe_r: f64,
     near_miss: bool,
     pillars: [bool; 3],
+    exit_stamp: i64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1975,6 +2228,7 @@ fn settle_trade_path(
                 mfe_r: 0.0,
                 near_miss: false,
                 pillars,
+                exit_stamp: entry_bar.stamp,
             },
             0,
         ));
@@ -2046,6 +2300,7 @@ fn settle_trade_path(
                     mfe_r,
                     near_miss,
                     pillars,
+                    exit_stamp: bar.stamp,
                 },
                 offset,
             ));
@@ -2073,6 +2328,7 @@ fn settle_trade_path(
                     mfe_r,
                     near_miss: false,
                     pillars,
+                    exit_stamp: bar.stamp,
                 },
                 offset,
             ));
@@ -2097,6 +2353,7 @@ fn settle_trade_path(
             mfe_r,
             near_miss: false,
             pillars,
+            exit_stamp: last_bar.stamp,
         },
         horizon_bars - 1,
     ))
@@ -2344,6 +2601,10 @@ pub fn run_walk_forward_calibration(
             summary: format!("当前 K 线数量不足（{n} 根，需 ≥ 56 根才能拆分训练/盲测集），保持默认基准参数"),
             changes: vec!["数据量尚不足，先点击「拉取深度历史(3000根)」扩充盲测样本".into()],
             factor_report,
+            oos_equity_curve: Vec::new(),
+            oos_strategy_return_pct: 0.0,
+            oos_buy_and_hold_pct: 0.0,
+            oos_alpha_pct: 0.0,
         };
     }
 
@@ -2368,6 +2629,7 @@ pub fn run_walk_forward_calibration(
             mfe_r: r.mfe_r,
             near_miss: false,
             pillars: r.pillars_aligned,
+            exit_stamp: r.settled_stamp.unwrap_or(r.created_stamp),
         });
     }
     let in_metrics = summarize_trades(&in_trades, in_sim.incomplete);
@@ -2417,6 +2679,7 @@ pub fn run_walk_forward_calibration(
 
     let mut best_cand = CalibrationProfile::default();
     let mut best_oos = baseline_oos;
+    let mut best_oos_trades = base_oos_sim.trades.clone();
     let mut best_score = baseline_oos.expectancy_r;
     let mut found_better = false;
 
@@ -2452,6 +2715,7 @@ pub fn run_walk_forward_calibration(
                         best_score = oos_m.expectancy_r;
                         best_cand = cand;
                         best_oos = oos_m;
+                        best_oos_trades = oos_sim.trades;
                         found_better = true;
                     }
                 }
@@ -2568,6 +2832,9 @@ pub fn run_walk_forward_calibration(
         )
     };
 
+    let (oos_equity_curve, oos_strategy_return_pct, oos_buy_and_hold_pct, oos_alpha_pct) =
+        compute_oos_equity_curve(&raw[oos_start..n], &best_oos_trades);
+
     CalibrationProposal {
         asset: asset.to_owned(),
         period: period.to_owned(),
@@ -2585,6 +2852,10 @@ pub fn run_walk_forward_calibration(
         summary,
         changes,
         factor_report,
+        oos_equity_curve,
+        oos_strategy_return_pct,
+        oos_buy_and_hold_pct,
+        oos_alpha_pct,
     }
 }
 
@@ -2660,6 +2931,9 @@ pub fn build_gemini_dossier(
                 "realized_r": (r.realized_r * 100.0).round() / 100.0,
                 "mae_r": (r.mae_r * 100.0).round() / 100.0,
                 "mfe_r": (r.mfe_r * 100.0).round() / 100.0,
+                "post_exit_1h_pct": r.post_exit_1h_pct.map(|v| (v * 100.0).round() / 100.0),
+                "post_exit_4h_pct": r.post_exit_4h_pct.map(|v| (v * 100.0).round() / 100.0),
+                "exit_verdict": r.exit_verdict,
                 "had_prz": r.had_prz,
                 "funding_healthy": r.funding_healthy,
                 "pillars": r.pillars_aligned,
@@ -2734,6 +3008,11 @@ pub fn build_gemini_dossier(
             "live_settled_trades": proposal.live_settled,
             "baseline_oos": proposal.baseline_oos.to_json(),
             "local_candidate_oos": proposal.candidate_oos.to_json(),
+            "oos_vs_buy_and_hold": {
+                "strategy_return_pct": (proposal.oos_strategy_return_pct * 100.0).round() / 100.0,
+                "buy_and_hold_pct": (proposal.oos_buy_and_hold_pct * 100.0).round() / 100.0,
+                "alpha_pct": (proposal.oos_alpha_pct * 100.0).round() / 100.0,
+            },
             "local_candidate_params": {
                 "sl_buffer_mult": proposal.candidate.sl_buffer_mult,
                 "t1_mult": proposal.candidate.t1_mult,
@@ -2742,6 +3021,16 @@ pub fn build_gemini_dossier(
             },
             "factors": factors,
         },
+        "radar_hit_stats": {
+            "total": ledger.radar_hit_stats().total,
+            "settled": ledger.radar_hit_stats().settled,
+            "win_rate_pct": (ledger.radar_hit_stats().win_rate_pct * 10.0).round() / 10.0,
+            "avg_r": (ledger.radar_hit_stats().avg_r * 100.0).round() / 100.0,
+            "sold_early": ledger.radar_hit_stats().sold_early_count,
+            "dodged_dump": ledger.radar_hit_stats().dodged_dump_count,
+            "tight_stop": ledger.radar_hit_stats().tight_stop_count,
+        },
+        "permanent_distilled_lessons": ledger.distilled_lessons,
         "recent_verified_trades": live_recent,
         "past_evolution_memory": past_memory,
     })
@@ -2894,6 +3183,35 @@ pub fn parse_and_judge_gemini_reply(
         ledger.apply_profile(asset, period, proposed);
     }
 
+    let critic_note = v["critic_risks"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("；")
+        })
+        .unwrap_or_default();
+    let self_critique_raw = v["self_critique"]
+        .as_str()
+        .unwrap_or("（未提供自我鞭策说明）")
+        .trim();
+    let self_critique_full = if critic_note.is_empty() {
+        self_critique_raw.to_owned()
+    } else {
+        format!("{self_critique_raw} | 反方风控审校：{critic_note}")
+    };
+    let next_rule = v["next_rule_hint"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if !next_rule.is_empty() {
+        ledger.push_distilled_lesson(&format!("[{asset} {period}] {next_rule}"));
+    }
+
     let now_ms = chrono::Utc::now().timestamp_millis();
     let rec = EvolutionRecord {
         generation: ledger.survival.generation,
@@ -2906,21 +3224,13 @@ pub fn parse_and_judge_gemini_reply(
             .unwrap_or("（未提供诊断说明）")
             .trim()
             .to_owned(),
-        self_critique: v["self_critique"]
-            .as_str()
-            .unwrap_or("（未提供自我鞭策说明）")
-            .trim()
-            .to_owned(),
+        self_critique: self_critique_full,
         expected_improvement: v["expected_improvement"]
             .as_str()
             .unwrap_or("")
             .trim()
             .to_owned(),
-        next_rule_hint: v["next_rule_hint"]
-            .as_str()
-            .unwrap_or("")
-            .trim()
-            .to_owned(),
+        next_rule_hint: next_rule,
         proposed,
         baseline_oos,
         gemini_oos,
@@ -3155,6 +3465,7 @@ mod tests {
                 ),
             },
             model: "DeepSeek/deepseek-chat".into(),
+            failover_from: None,
         };
         let bal_before = ledger.survival.balance_usd;
         let ev = parse_and_judge_gemini_reply("BTC", "4H", &bars, false, &fake_reply, &mut ledger, false)
@@ -3246,6 +3557,7 @@ mod tests {
                 mfe_r: 1.6,
                 near_miss: false,
                 pillars: [true; 3],
+                exit_stamp: 0,
             });
         }
         for _ in 0..20 {
@@ -3259,6 +3571,7 @@ mod tests {
                 mfe_r: 0.2,
                 near_miss: false,
                 pillars: [true; 3],
+                exit_stamp: 0,
             });
         }
         for _ in 0..30 {
@@ -3272,6 +3585,7 @@ mod tests {
                 mfe_r: 0.4,
                 near_miss: false,
                 pillars: [true; 3],
+                exit_stamp: 0,
             });
         }
         let m = summarize_trades(&trades, 4);
@@ -3367,5 +3681,79 @@ mod tests {
         let ready = ledger.readiness_assessment(None);
         assert!(!ready.reached_excellent);
         assert!(ready.progress_pct < 30.0);
+    }
+
+    #[test]
+    fn post_exit_tracking_radar_stats_and_equity_curve_work() {
+        let mut ledger = StrategyLedger::default();
+        let base_ts = 1_700_000_000_000_i64;
+        ledger.records.push(SignalRecord {
+            id: "BTC:1H:1".into(),
+            asset: "BTC".into(),
+            period: "1H".into(),
+            horizon: "波段".into(),
+            bullish: true,
+            tier: "Confirmed".into(),
+            created_stamp: base_ts,
+            entry_price: 100.0,
+            ambush_entry: 100.0,
+            stop_loss: 95.0,
+            target_1: 108.0,
+            target_2: 112.0,
+            pillars_aligned: [true, true, true],
+            had_prz: false,
+            funding_healthy: true,
+            rr_planned: 1.6,
+            outcome: Outcome::Open,
+            settled_stamp: None,
+            settled_price: None,
+            realized_r: 0.0,
+            mae_r: 0.0,
+            mfe_r: 0.0,
+            hit_t1: false,
+            max_high_seen: 100.0,
+            min_low_seen: 100.0,
+            post_exit_1h_pct: None,
+            post_exit_4h_pct: None,
+            exit_verdict: String::new(),
+        });
+        let bars = vec![
+            Candle { stamp: base_ts + 3_600_000, open: 100.0, high: 113.0, low: 99.5, close: 112.0, volume: Some(100.0), taker_buy_volume: None },
+            Candle { stamp: base_ts + 7_200_000, open: 112.0, high: 115.0, low: 111.0, close: 114.0, volume: Some(100.0), taker_buy_volume: None },
+            Candle { stamp: base_ts + 18_000_000, open: 114.0, high: 118.0, low: 113.0, close: 116.5, volume: Some(100.0), taker_buy_volume: None },
+        ];
+        // Settle at bar 0 (+1h), then verify +1h and +4h post-exit prices flag "卖飞"
+        let settled = ledger.update_with_bars("BTC", "1H", &bars, base_ts + 3_600_000);
+        assert_eq!(settled, 1);
+        let rec = &ledger.records[0];
+        assert_eq!(rec.outcome, Outcome::WinT2);
+        assert!(rec.post_exit_1h_pct.is_some_and(|p| p > 1.0));
+        assert!(rec.post_exit_4h_pct.is_some_and(|p| p > 3.5));
+        assert!(rec.exit_verdict.contains("卖飞"), "got {}", rec.exit_verdict);
+
+        let stats = ledger.radar_hit_stats();
+        assert_eq!(stats.total, 1);
+        assert_eq!(stats.settled, 1);
+        assert_eq!(stats.confirmed_wins, 1);
+        assert_eq!(stats.sold_early_count, 1);
+
+        // OOS equity curve vs Buy & Hold
+        let trades = vec![SimTrade {
+            exit_kind: TradeExitKind::TakeProfit,
+            won: true,
+            breakeven: false,
+            realized_r: 2.0,
+            cost_r: 0.05,
+            mae_r: 0.2,
+            mfe_r: 2.1,
+            near_miss: false,
+            pillars: [true, true, true],
+            exit_stamp: base_ts + 7_200_000,
+        }];
+        let (curve, strat_ret, bh_ret, alpha) = compute_oos_equity_curve(&bars, &trades);
+        assert!(!curve.is_empty());
+        assert!((strat_ret - 4.0).abs() < 0.05, "strat_ret={strat_ret}");
+        assert!((bh_ret - ((116.5 - 112.0) / 112.0 * 100.0)).abs() < 0.05);
+        assert!((alpha - (strat_ret - bh_ret)).abs() < 1e-6);
     }
 }

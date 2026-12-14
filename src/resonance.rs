@@ -599,8 +599,33 @@ fn eval_derivatives(
     let oi_part = snap
         .open_interest_usd
         .map_or_else(String::new, |oi| format!(" · OI {}", compact_usd(oi)));
+    let ob_part = snap.orderbook_imbalance.map_or_else(String::new, |imb| {
+        let pct = imb * 100.0;
+        let lbl = if pct >= 18.0 {
+            "买盘占优"
+        } else if pct <= -18.0 {
+            "卖压偏重"
+        } else {
+            "盘口均衡"
+        };
+        format!(" · 盘口{lbl}({pct:+.0}%)")
+    });
+    let ls_part = match (snap.top_ls_ratio, snap.global_ls_ratio) {
+        (Some(top), _) => {
+            let mood = if top >= 2.2 {
+                "偏多拥挤"
+            } else if top <= 0.65 {
+                "大户偏空"
+            } else {
+                "中性"
+            };
+            format!(" · 大户多空比 {top:.2}({mood})")
+        }
+        (None, Some(g)) => format!(" · 全网多空比 {g:.2}"),
+        _ => String::new(),
+    };
     let detail = format!(
-        "{} 永续费率 {:+.4}%{oi_part} · {note}",
+        "{} 永续费率 {:+.4}%{oi_part}{ob_part}{ls_part} · {note}",
         snap.source, cur_pct
     );
     ((tag.into(), bias, caution), detail)
@@ -3318,6 +3343,7 @@ mod tests {
             recent_rates: vec![0.000036, -0.000034, -0.000071],
             open_interest_usd: Some(1_600_000_000.0),
             updated_stamp: 0,
+            ..Default::default()
         };
         let ctx = AnalysisContext {
             macro_bias: Some(Bias::Down),
@@ -3454,6 +3480,7 @@ mod tests {
             recent_rates: vec![0.00002, 0.00001],
             open_interest_usd: Some(1_200_000_000.0),
             updated_stamp: 0,
+            ..Default::default()
         };
         let ok_ctx = AnalysisContext {
             macro_bias: Some(Bias::Up),
@@ -3513,6 +3540,7 @@ mod tests {
             recent_rates: vec![0.00025, 0.00020],
             open_interest_usd: Some(2_000_000_000.0),
             updated_stamp: 0,
+            ..Default::default()
         };
         let crowded_ctx = AnalysisContext {
             macro_bias: Some(Bias::Up),

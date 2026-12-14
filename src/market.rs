@@ -21,12 +21,18 @@ pub struct Quote {
     pub received: Instant,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct DerivativesSnapshot {
     pub source: String,
     pub funding_rate: f64,
     pub recent_rates: Vec<f64>,
     pub open_interest_usd: Option<f64>,
+    /// Top-20 spot order book depth imbalance `(bid_usd - ask_usd) / (bid_usd + ask_usd)` in `[-1.0, 1.0]`.
+    pub orderbook_imbalance: Option<f64>,
+    /// Top-trader / whale long-short position ratio (e.g. `1.45` = 1.45x long vs short).
+    pub top_ls_ratio: Option<f64>,
+    /// Global account long-short ratio.
+    pub global_ls_ratio: Option<f64>,
     pub updated_stamp: i64,
 }
 
@@ -84,6 +90,7 @@ pub enum Event {
         asset: String,
         snapshot: DerivativesSnapshot,
     },
+    Intel(crate::intel::IntelSnapshot),
     Scan(ScanSnapshot),
 }
 
@@ -1063,6 +1070,9 @@ fn parse_gate_derivatives(contract: &Value, history: Option<&Value>, now_ms: i64
         funding_rate: funding,
         recent_rates: recent,
         open_interest_usd: oi_usd,
+        orderbook_imbalance: None,
+        top_ls_ratio: None,
+        global_ls_ratio: None,
         updated_stamp: now_ms,
     })
 }
@@ -1093,6 +1103,9 @@ fn parse_okx_derivatives(
         funding_rate: funding,
         recent_rates: recent,
         open_interest_usd: oi_usd,
+        orderbook_imbalance: None,
+        top_ls_ratio: None,
+        global_ls_ratio: None,
         updated_stamp: now_ms,
     })
 }
@@ -1180,10 +1193,157 @@ fn fetch_derivatives_from(
                 funding_rate: funding,
                 recent_rates: recent,
                 open_interest_usd: oi_usd,
+                orderbook_imbalance: None,
+                top_ls_ratio: None,
+                global_ls_ratio: None,
                 updated_stamp: now_ms,
             })
         }
         _ => None,
+    }
+}
+
+fn parse_orderbook_imbalance(bids: &[Value], asks: &[Value]) -> Option<f64> {
+    let sum_side = |levels: &[Value]| -> f64 {
+        levels
+            .iter()
+            .take(20)
+            .filter_map(|lvl| {
+                let arr = lvl.as_array()?;
+                let px = float(arr.first()?)?;
+                let qty = float(arr.get(1)?)?;
+                (px > 0.0 && qty > 0.0).then_some(px * qty)
+            })
+            .sum()
+    };
+    let bid_usd = sum_side(bids);
+    let ask_usd = sum_side(asks);
+    let total = bid_usd + ask_usd;
+    (total > 0.0).then_some(((bid_usd - ask_usd) / total).clamp(-1.0, 1.0))
+}
+
+fn fetch_orderbook_imbalance(agent: &ureq::Agent, market: &str, asset: &str) -> Option<f64> {
+    match market {
+        "Gate" => {
+            let pair = format!("{asset}_USDT");
+            let val = get(
+                agent,
+                &format!("{GATE}/spot/order_book"),
+                &[("currency_pair", pair.as_str()), ("limit", "20")],
+            )?;
+            parse_orderbook_imbalance(val["bids"].as_array()?, val["asks"].as_array()?)
+        }
+        "OKX" => {
+            let inst = format!("{asset}-USDT");
+            let val = OKX.into_iter().find_map(|base| {
+                get(
+                    agent,
+                    &format!("{base}/market/books"),
+                    &[("instId", inst.as_str()), ("sz", "20")],
+                )
+                .filter(|v| v["code"] == "0")
+            })?;
+            let first = val["data"].as_array()?.first()?;
+            parse_orderbook_imbalance(first["bids"].as_array()?, first["asks"].as_array()?)
+        }
+        "Binance" => {
+            let pair = format!("{asset}USDT");
+            let val = BINANCE.into_iter().find_map(|base| {
+                get(
+                    agent,
+                    &format!("{base}/api/v3/depth"),
+                    &[("symbol", pair.as_str()), ("limit", "20")],
+                )
+            })?;
+            parse_orderbook_imbalance(val["bids"].as_array()?, val["asks"].as_array()?)
+        }
+        _ => None,
+    }
+}
+
+fn fetch_ls_ratios(agent: &ureq::Agent, market: &str, asset: &str) -> (Option<f64>, Option<f64>) {
+    match market {
+        "Gate" => {
+            let contract = format!("{asset}_USDT");
+            let rows = get(
+                agent,
+                &format!("{GATE}/futures/usdt/contract_stats"),
+                &[("contract", contract.as_str()), ("interval", "1h"), ("limit", "1")],
+            )
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+            let Some(last) = rows.last() else {
+                return (None, None);
+            };
+            let top = float(&last["top_lsr_size"])
+                .or_else(|| float(&last["top_lsr_account"]))
+                .filter(|v| *v > 0.0);
+            let global = float(&last["lsr_account"])
+                .or_else(|| float(&last["lsr_taker"]))
+                .filter(|v| *v > 0.0);
+            (top, global)
+        }
+        "OKX" => {
+            let inst = format!("{asset}-USDT-SWAP");
+            let top = OKX
+                .into_iter()
+                .find_map(|base| {
+                    get(
+                        agent,
+                        &format!("{base}/rubik/stat/contracts/long-short-position-ratio-contract-top-trader"),
+                        &[("instId", inst.as_str()), ("period", "1H")],
+                    )
+                    .filter(|v| v["code"] == "0")
+                })
+                .and_then(|v| {
+                    v["data"]
+                        .as_array()?
+                        .first()?
+                        .as_array()?
+                        .get(1)
+                        .and_then(float)
+                })
+                .filter(|v| *v > 0.0);
+            let global = OKX
+                .into_iter()
+                .find_map(|base| {
+                    get(
+                        agent,
+                        &format!("{base}/rubik/stat/contracts/long-short-account-ratio"),
+                        &[("ccy", asset), ("period", "1H")],
+                    )
+                    .filter(|v| v["code"] == "0")
+                })
+                .and_then(|v| {
+                    v["data"]
+                        .as_array()?
+                        .first()?
+                        .as_array()?
+                        .get(1)
+                        .and_then(float)
+                })
+                .filter(|v| *v > 0.0);
+            (top, global)
+        }
+        "Binance" => {
+            let pair = format!("{asset}USDT");
+            let top = get(
+                agent,
+                "https://fapi.binance.com/futures/data/topLongShortPositionRatio",
+                &[("symbol", pair.as_str()), ("period", "1h"), ("limit", "1")],
+            )
+            .and_then(|v| float(&v.as_array()?.last()?["longShortRatio"]))
+            .filter(|v| *v > 0.0);
+            let global = get(
+                agent,
+                "https://fapi.binance.com/futures/data/globalLongShortAccountRatio",
+                &[("symbol", pair.as_str()), ("period", "1h"), ("limit", "1")],
+            )
+            .and_then(|v| float(&v.as_array()?.last()?["longShortRatio"]))
+            .filter(|v| *v > 0.0);
+            (top, global)
+        }
+        _ => (None, None),
     }
 }
 
@@ -1192,9 +1352,29 @@ fn fetch_derivatives(agent: &ureq::Agent, preferred: &str, asset: &str) -> Optio
         return None;
     }
     let order = ["Gate", "OKX", "Binance"];
-    std::iter::once(preferred)
+    let mut snap = std::iter::once(preferred)
         .chain(order.into_iter().filter(|m| *m != preferred))
-        .find_map(|market| fetch_derivatives_from(agent, market, asset))
+        .find_map(|market| fetch_derivatives_from(agent, market, asset))?;
+    snap.orderbook_imbalance = fetch_orderbook_imbalance(agent, &snap.source, asset).or_else(|| {
+        order
+            .into_iter()
+            .filter(|&m| m != snap.source)
+            .find_map(|m| fetch_orderbook_imbalance(agent, m, asset))
+    });
+    let (mut top_ls, mut global_ls) = fetch_ls_ratios(agent, &snap.source, asset);
+    if top_ls.is_none() && global_ls.is_none() {
+        for m in order.into_iter().filter(|&m| m != snap.source) {
+            let (t, g) = fetch_ls_ratios(agent, m, asset);
+            if t.is_some() || g.is_some() {
+                top_ls = t;
+                global_ls = g;
+                break;
+            }
+        }
+    }
+    snap.top_ls_ratio = top_ls;
+    snap.global_ls_ratio = global_ls;
+    Some(snap)
 }
 
 fn emit(tx: &mpsc::Sender<Event>, ctx: &eframe::egui::Context, event: Event) -> bool {
@@ -1233,6 +1413,7 @@ pub fn start(
             let mut previous = (String::new(), String::new());
             let mut next_at = [Instant::now(); 5];
             let mut next_deriv = Instant::now();
+            let mut next_intel = Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 let key = {
                     let choice = lock_mut(&selection);
@@ -1246,6 +1427,7 @@ pub fn start(
                 if key != previous {
                     next_at = [Instant::now(); 5];
                     next_deriv = Instant::now();
+                    next_intel = Instant::now();
                     previous = key.clone();
                 }
                 let now = Instant::now();
@@ -1322,6 +1504,17 @@ pub fn start(
                         }
                     } else {
                         next_deriv = Instant::now() + Duration::from_secs(15);
+                    }
+                }
+                if now >= next_intel {
+                    if !key.1.is_empty() && key.1 != "USDT" {
+                        let intel = crate::intel::fetch_intel(&key.1);
+                        next_intel = Instant::now() + Duration::from_secs(180);
+                        if !emit(&tx, &ctx, Event::Intel(intel)) {
+                            return;
+                        }
+                    } else {
+                        next_intel = Instant::now() + Duration::from_secs(30);
                     }
                 }
                 thread::sleep(Duration::from_millis(200));
@@ -1994,5 +2187,19 @@ mod tests {
             parse_windows_proxy_server("socks=127.0.0.1:1080"),
             None
         );
+    }
+
+    #[test]
+    fn computes_orderbook_depth_imbalance() {
+        let bids = vec![
+            serde_json::json!(["100.0", "30.0"]),
+            serde_json::json!(["99.5", "20.0"]),
+        ];
+        let asks = vec![
+            serde_json::json!(["100.5", "10.0"]),
+            serde_json::json!(["101.0", "10.0"]),
+        ];
+        let imb = parse_orderbook_imbalance(&bids, &asks).expect("imbalance");
+        assert!(imb > 0.4 && imb < 0.5, "got {imb}");
     }
 }
