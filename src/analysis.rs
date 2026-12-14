@@ -107,9 +107,26 @@ impl Provider {
 
     pub fn key_hint(self) -> &'static str {
         match self {
-            Self::Gemini => "Gemini API 密钥（仅本次运行）",
-            Self::DeepSeek => "DeepSeek API 密钥（仅本次运行）",
-            Self::OpenAI => "OpenAI GPT API 密钥（仅本次运行）",
+            Self::Gemini => "Gemini API 密钥（自动保存本机）",
+            Self::DeepSeek => "DeepSeek API 密钥（自动保存本机）",
+            Self::OpenAI => "OpenAI GPT API 密钥（自动保存本机）",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini",
+            Self::DeepSeek => "deepseek",
+            Self::OpenAI => "openai",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "gemini" => Some(Self::Gemini),
+            "deepseek" => Some(Self::DeepSeek),
+            "openai" => Some(Self::OpenAI),
+            _ => None,
         }
     }
 }
@@ -194,6 +211,113 @@ impl Panel {
             }
             key.clear();
         }
+    }
+
+    /// Dedicated local secrets file isolated from `positions.json`, `strategy_ledger.json`,
+    /// exported Markdown reports, and Strategy Archives.
+    pub fn keys_path() -> std::path::PathBuf {
+        crate::model::path()
+            .parent()
+            .map_or_else(std::env::temp_dir, std::path::Path::to_path_buf)
+            .join("ai_keys.json")
+    }
+
+    pub fn load_saved_keys(&mut self) -> Option<(Provider, String)> {
+        self.load_keys_from(&Self::keys_path())
+    }
+
+    pub fn load_keys_from(&mut self, path: &std::path::Path) -> Option<(Provider, String)> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let val: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+        if !val.is_object() {
+            return None;
+        }
+        for (field, target) in [
+            ("gemini", &mut self.gemini_key),
+            ("deepseek", &mut self.deepseek_key),
+            ("openai", &mut self.openai_key),
+        ] {
+            if let Some(s) = val[field].as_str().map(str::trim) {
+                if !s.is_empty() {
+                    *target = s.to_owned();
+                }
+            }
+        }
+        let saved_provider = val["last_provider"]
+            .as_str()
+            .and_then(Provider::from_id);
+        if let Some(p) = saved_provider {
+            self.provider = p;
+            if let Some(m) = val["last_model"]
+                .as_str()
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && is_safe_model_id(m))
+            {
+                self.model = m.to_owned();
+            } else {
+                self.model = p.default_model().into();
+            }
+            return Some((p, self.model.clone()));
+        }
+        // If no explicit last_provider yet, prefer the first provider that has a saved key.
+        let inferred = Provider::ALL
+            .into_iter()
+            .find(|&p| !self.key_for(p).trim().is_empty());
+        if let Some(p) = inferred {
+            self.provider = p;
+            self.model = p.default_model().into();
+            return Some((p, self.model.clone()));
+        }
+        None
+    }
+
+    pub fn save_keys(&self, last_provider: Provider, last_model: &str) {
+        #[cfg(not(test))]
+        let _ = self.save_keys_to(&Self::keys_path(), last_provider, last_model);
+        #[cfg(test)]
+        let _ = (last_provider, last_model);
+    }
+
+    pub fn save_keys_to(
+        &self,
+        path: &std::path::Path,
+        last_provider: Provider,
+        last_model: &str,
+    ) -> Result<(), String> {
+        use std::io::Write;
+        let dir = path.parent().ok_or("无效的密钥保存目录")?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let payload = json!({
+            "version": 1,
+            "gemini": self.gemini_key.trim(),
+            "deepseek": self.deepseek_key.trim(),
+            "openai": self.openai_key.trim(),
+            "last_provider": last_provider.id(),
+            "last_model": last_model.trim(),
+        });
+        let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        serde_json::to_writer_pretty(&mut file, &payload).map_err(|e| e.to_string())?;
+        file.flush().map_err(|e| e.to_string())?;
+        file.persist(path).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn clear_key(&mut self, provider: Provider, last_provider: Provider, last_model: &str) {
+        let key = self.key_for_mut(provider);
+        unsafe {
+            for byte in key.as_bytes_mut() {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+        key.clear();
+        self.save_keys(last_provider, last_model);
     }
 }
 
@@ -2008,5 +2132,31 @@ mod tests {
         );
         assert!(normalize_proxy_url("").is_none());
         assert!(normalize_proxy_url("socks5://127.0.0.1:10022").is_none());
+
+        // Local AI keys save/load/clear roundtrip (strictly isolated in temp dir)
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kpath = dir.path().join("ai_keys.json");
+        let mut p1 = Panel {
+            gemini_key: "AIza-test-gemini".into(),
+            deepseek_key: "sk-test-deepseek".into(),
+            openai_key: "sk-proj-test-openai".into(),
+            ..Default::default()
+        };
+        p1.save_keys_to(&kpath, Provider::OpenAI, "gpt-4.1-mini")
+            .expect("save keys");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&kpath).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "ai_keys.json must be owner-only readable");
+        }
+        let mut p2 = Panel::default();
+        let restored = p2.load_keys_from(&kpath).expect("load saved keys");
+        assert_eq!(restored, (Provider::OpenAI, "gpt-4.1-mini".to_owned()));
+        assert_eq!(p2.gemini_key, "AIza-test-gemini");
+        assert_eq!(p2.deepseek_key, "sk-test-deepseek");
+        assert_eq!(p2.openai_key, "sk-proj-test-openai");
+        p1.scrub_key();
+        assert!(p1.gemini_key.is_empty() && p1.deepseek_key.is_empty() && p1.openai_key.is_empty());
     }
 }

@@ -1324,14 +1324,30 @@ impl Diary {
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let rx = market::start(selection.clone(), stop.clone(), ctx.clone());
-        let default_evolve_provider = if analysis::Provider::Gemini.env_key().is_some() {
-            analysis::Provider::Gemini
+        let mut analysis_panel = analysis::Panel::default();
+        let restored_ai = analysis_panel.load_saved_keys();
+        let (default_evolve_provider, default_evolve_model) = if let Some((p, m)) = restored_ai {
+            (p, m)
+        } else if analysis::Provider::Gemini.env_key().is_some() {
+            (
+                analysis::Provider::Gemini,
+                analysis::Provider::Gemini.default_model().into(),
+            )
         } else if analysis::Provider::DeepSeek.env_key().is_some() {
-            analysis::Provider::DeepSeek
+            (
+                analysis::Provider::DeepSeek,
+                analysis::Provider::DeepSeek.default_model().into(),
+            )
         } else if analysis::Provider::OpenAI.env_key().is_some() {
-            analysis::Provider::OpenAI
+            (
+                analysis::Provider::OpenAI,
+                analysis::Provider::OpenAI.default_model().into(),
+            )
         } else {
-            analysis::Provider::Gemini
+            (
+                analysis::Provider::Gemini,
+                analysis::Provider::Gemini.default_model().into(),
+            )
         };
         Self {
             purchase: None,
@@ -1353,7 +1369,7 @@ impl Diary {
             ai_conn_test_status: None,
             gemini_evolve_pending: None,
             evolve_provider: default_evolve_provider,
-            gemini_model: default_evolve_provider.default_model().into(),
+            gemini_model: default_evolve_model,
             ai_proxy_override,
             detected_sys_proxy: None,
             detected_sys_proxy_at: None,
@@ -1389,7 +1405,7 @@ impl Diary {
             quotes: HashMap::new(),
             supplemental: HashMap::new(),
             chart: chart::Chart::default(),
-            analysis: analysis::Panel::default(),
+            analysis: analysis_panel,
             chart_input: chart_asset.clone(),
             chart_asset,
             chart_period,
@@ -5903,6 +5919,8 @@ impl Diary {
         }
         let sys_proxy_cached = self.cached_system_proxy(false);
         let mut proxy_changed = false;
+        let mut keys_changed = false;
+        let mut want_clear_key = false;
         let mut want_refresh_proxy = false;
         let mut want_test_conn = false;
         let closed_len = self.chart.closed_candles().len();
@@ -5972,13 +5990,18 @@ impl Diary {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("AI 引擎").color(DIM));
+                            let prev_provider = self.analysis.provider;
                             let mut provider = self.analysis.provider;
                             for option in analysis::Provider::ALL {
                                 ui.selectable_value(&mut provider, option, option.label());
                             }
                             self.analysis.set_provider(provider);
+                            if self.analysis.provider != prev_provider {
+                                keys_changed = true;
+                            }
                             ui.add_space(6.0);
                             ui.label(RichText::new("模型").color(DIM));
+                            let prev_model = self.analysis.model.clone();
                             egui::ComboBox::from_id_salt("ai model picker")
                                 .width(154.0)
                                 .selected_text(&self.analysis.model)
@@ -5987,6 +6010,9 @@ impl Diary {
                                         ui.selectable_value(&mut self.analysis.model, m.into(), m);
                                     }
                                 });
+                            if self.analysis.model != prev_model {
+                                keys_changed = true;
+                            }
                         });
                         ui.add_space(6.0);
                         let active_env = self.analysis.provider.env_key();
@@ -5999,13 +6025,28 @@ impl Diary {
                         } else {
                             let hint = self.analysis.provider.key_hint();
                             let url = self.analysis.provider.key_url();
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(self.analysis.active_key_mut())
-                                        .password(true)
-                                        .desired_width(270.0)
-                                        .hint_text(hint),
-                                );
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(self.analysis.active_key_mut())
+                                            .password(true)
+                                            .desired_width(250.0)
+                                            .hint_text(hint),
+                                    )
+                                    .changed()
+                                {
+                                    keys_changed = true;
+                                }
+                                if !self.analysis.active_key().trim().is_empty() {
+                                    ui.label(RichText::new("✓ 已记住本机").small().color(GAIN));
+                                    if ui
+                                        .small_button("清除")
+                                        .on_hover_text("清除本机保存的当前 AI 密钥")
+                                        .clicked()
+                                    {
+                                        want_clear_key = true;
+                                    }
+                                }
                                 ui.hyperlink_to("获取密钥", url);
                             });
                         }
@@ -6080,6 +6121,15 @@ impl Diary {
                 self.analysis.pending.is_none() && ready && has_key
             },
         );
+        if want_clear_key {
+            let p = self.analysis.provider;
+            let m = self.analysis.model.clone();
+            self.analysis.clear_key(p, p, &m);
+        } else if keys_changed {
+            let p = self.analysis.provider;
+            let m = self.analysis.model.clone();
+            self.analysis.save_keys(p, &m);
+        }
         if want_refresh_proxy {
             self.cached_system_proxy(true);
         }
@@ -6697,6 +6747,8 @@ impl Diary {
         let mut want_adopt_gen: Option<usize> = None;
         let mut want_refresh_proxy = false;
         let mut proxy_changed = false;
+        let mut keys_changed = false;
+        let mut want_clear_key = false;
         let sys_proxy_cached = self.cached_system_proxy(false);
         let batch_busy = self.batch_blind_pending.is_some();
         let conn_test_busy = self.ai_conn_test_pending.is_some();
@@ -6906,9 +6958,11 @@ impl Diary {
                             if chosen_provider != self.evolve_provider {
                                 self.evolve_provider = chosen_provider;
                                 self.gemini_model = chosen_provider.default_model().into();
+                                keys_changed = true;
                             }
                             ui.separator();
                             let cur_provider = self.evolve_provider;
+                            let prev_evolve_model = self.gemini_model.clone();
                             egui::ComboBox::from_id_salt("ai evolve model")
                                 .width(140.0)
                                 .selected_text(&self.gemini_model)
@@ -6917,6 +6971,9 @@ impl Diary {
                                         ui.selectable_value(&mut self.gemini_model, m.into(), m);
                                     }
                                 });
+                            if self.gemini_model != prev_evolve_model {
+                                keys_changed = true;
+                            }
                             let env_cur = cur_provider.env_key().map(|(n, _)| n);
                             if let Some(env_name) = env_cur {
                                 ui.label(
@@ -6925,14 +6982,29 @@ impl Diary {
                                         .color(GAIN),
                                 );
                             } else {
-                                ui.add(
-                                    egui::TextEdit::singleline(
-                                        self.analysis.key_for_mut(cur_provider),
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(
+                                            self.analysis.key_for_mut(cur_provider),
+                                        )
+                                        .password(true)
+                                        .desired_width(168.0)
+                                        .hint_text(cur_provider.key_hint()),
                                     )
-                                    .password(true)
-                                    .desired_width(172.0)
-                                    .hint_text(cur_provider.key_hint()),
-                                );
+                                    .changed()
+                                {
+                                    keys_changed = true;
+                                }
+                                if !self.analysis.key_for(cur_provider).trim().is_empty() {
+                                    ui.label(RichText::new("✓ 已记住本机").small().color(GAIN));
+                                    if ui
+                                        .small_button("清除")
+                                        .on_hover_text("清除本机保存的当前 AI 密钥")
+                                        .clicked()
+                                    {
+                                        want_clear_key = true;
+                                    }
+                                }
                             }
                         });
                         ui.add_space(3.0);
@@ -7532,6 +7604,15 @@ impl Diary {
             },
         );
 
+        if want_clear_key {
+            let p = self.evolve_provider;
+            let m = self.gemini_model.clone();
+            self.analysis.clear_key(p, p, &m);
+            self.calibration_status = Some(format!("已清除本机保存的 {} API 密钥", p.short_label()));
+        } else if keys_changed {
+            self.analysis
+                .save_keys(self.evolve_provider, &self.gemini_model);
+        }
         if want_refresh_proxy {
             let fresh = self.cached_system_proxy(true);
             self.calibration_status = Some(match fresh {
