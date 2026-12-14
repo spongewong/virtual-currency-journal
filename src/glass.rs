@@ -83,6 +83,195 @@ pub fn enable_window_blur(_radius: i64) -> bool {
     true
 }
 
+/// Enables or disables native Windows Acrylic behind-window blur for a specific window title
+/// (used for the compact mini-strip & its floating hover overlay while leaving the main
+/// floating Bento dashboard free of rectangular DWM blur).
+#[cfg(windows)]
+pub fn set_windows_strip_blur(window_title: &str, enable: bool) -> bool {
+    use std::ffi::{c_char, c_void};
+
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+
+    #[repr(C)]
+    struct WindowCompositionAttribData {
+        attrib: u32,
+        pv_data: *mut c_void,
+        cb_data: usize,
+    }
+
+    #[repr(C)]
+    struct DwmBlurBehind {
+        dw_flags: u32,
+        f_enable: i32,
+        h_rgn_blur: isize,
+        f_transition_on_maximized: i32,
+    }
+
+    struct SearchCtx {
+        pid: u32,
+        target: Vec<u16>,
+        found: isize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcessId() -> u32;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> isize;
+        fn GetProcAddress(h_module: isize, lp_proc_name: *const c_char) -> *const c_void;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(h_wnd: isize, lpdw_process_id: *mut u32) -> u32;
+        fn GetWindowTextW(h_wnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn IsWindowVisible(h_wnd: isize) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> isize;
+        fn DeleteObject(ho: isize) -> i32;
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: isize, lparam: isize) -> i32 {
+        let ctx = &mut *(lparam as *mut SearchCtx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != ctx.pid || IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut buf = [0u16; 128];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 && &buf[..len as usize] == ctx.target.as_slice() {
+            ctx.found = hwnd;
+            return 0;
+        }
+        1
+    }
+
+    const WCA_ACCENT_POLICY: u32 = 19;
+    const ACCENT_DISABLED: u32 = 0;
+    // Use ACCENT_ENABLE_BLURBEHIND (3) instead of ACCENT_ENABLE_ACRYLICBLURBEHIND (4):
+    // Acrylic triggers Win10/11 DWM drag/move AppHangB1 lockups on borderless GL windows,
+    // while BlurBehind provides smooth behind-window Gaussian blur with zero extra tint or drag lag.
+    const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_DONOTROUND: u32 = 1;
+    const DWMWCP_ROUND: u32 = 2;
+    const DWM_BB_ENABLE: u32 = 0x1;
+    const DWM_BB_BLURREGION: u32 = 0x2;
+
+    type SetWcaFn = unsafe extern "system" fn(isize, *mut WindowCompositionAttribData) -> i32;
+    type DwmSetAttrFn = unsafe extern "system" fn(isize, u32, *const c_void, u32) -> i32;
+    type DwmBlurBehindFn = unsafe extern "system" fn(isize, *const DwmBlurBehind) -> i32;
+
+    unsafe {
+        let mut search = SearchCtx {
+            pid: GetCurrentProcessId(),
+            target: window_title.encode_utf16().collect(),
+            found: 0,
+        };
+        EnumWindows(enum_cb, &mut search as *mut SearchCtx as isize);
+        let hwnd = search.found;
+        if hwnd == 0 {
+            return false;
+        }
+
+        let user32_name: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        let user32 = GetModuleHandleW(user32_name.as_ptr());
+        let dwmapi_name: Vec<u16> = "dwmapi.dll\0".encode_utf16().collect();
+        let mut dwmapi = GetModuleHandleW(dwmapi_name.as_ptr());
+        if dwmapi == 0 {
+            dwmapi = LoadLibraryW(dwmapi_name.as_ptr());
+        }
+
+        if dwmapi != 0 {
+            let p_set_attr = GetProcAddress(dwmapi, c"DwmSetWindowAttribute".as_ptr());
+            if !p_set_attr.is_null() {
+                let dwm_set_attr: DwmSetAttrFn = std::mem::transmute(p_set_attr);
+                let corner = if enable {
+                    DWMWCP_ROUND
+                } else {
+                    DWMWCP_DONOTROUND
+                };
+                let _ = dwm_set_attr(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    &corner as *const u32 as *const c_void,
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+
+        if user32 != 0 {
+            let p_set_wca =
+                GetProcAddress(user32, c"SetWindowCompositionAttribute".as_ptr());
+            if !p_set_wca.is_null() {
+                let set_wca: SetWcaFn = std::mem::transmute(p_set_wca);
+                let mut policy = if enable {
+                    AccentPolicy {
+                        accent_state: ACCENT_ENABLE_BLURBEHIND,
+                        accent_flags: 0,
+                        gradient_color: 0,
+                        animation_id: 0,
+                    }
+                } else {
+                    AccentPolicy {
+                        accent_state: ACCENT_DISABLED,
+                        accent_flags: 0,
+                        gradient_color: 0,
+                        animation_id: 0,
+                    }
+                };
+                let mut data = WindowCompositionAttribData {
+                    attrib: WCA_ACCENT_POLICY,
+                    pv_data: &mut policy as *mut AccentPolicy as *mut c_void,
+                    cb_data: std::mem::size_of::<AccentPolicy>(),
+                };
+                let _ = set_wca(hwnd, &mut data);
+            }
+        }
+
+        // When disabling Acrylic blur (returning to floating Bento dashboard), restore winit's
+        // 1-pixel DwmEnableBlurBehindWindow region so per-pixel alpha transparency stays intact.
+        if !enable && dwmapi != 0 {
+            let p_blur = GetProcAddress(dwmapi, c"DwmEnableBlurBehindWindow".as_ptr());
+            if !p_blur.is_null() {
+                let dwm_blur: DwmBlurBehindFn = std::mem::transmute(p_blur);
+                let rgn = CreateRectRgn(0, 0, -1, -1);
+                let bb = DwmBlurBehind {
+                    dw_flags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+                    f_enable: 1,
+                    h_rgn_blur: rgn,
+                    f_transition_on_maximized: 0,
+                };
+                let _ = dwm_blur(hwnd, &bb);
+                if rgn != 0 {
+                    DeleteObject(rgn);
+                }
+            }
+        }
+
+        true
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_windows_strip_blur(_window_title: &str, _enable: bool) -> bool {
+    true
+}
+
 #[derive(Default)]
 pub struct Glass {
     tried: bool,

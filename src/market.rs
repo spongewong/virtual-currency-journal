@@ -215,7 +215,7 @@ pub fn socks_only_proxy_detected() -> Option<String> {
     None
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn parse_macos_scutil_socks(output: &str) -> Option<String> {
     let mut socks_enable = false;
     let mut host = String::new();

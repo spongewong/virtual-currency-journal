@@ -37,6 +37,9 @@ fn lock_mut<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 const NAME: &str = "虚拟日记";
+const MINI_POPOVER_TITLE: &str = "虚拟日记浮层";
+const MINI_POPOVER_GAP: f32 = 6.0;
+const MINI_POPOVER_HEIGHT: f32 = 30.0;
 const PAGE: usize = 6;
 const ROW_HEIGHT: f32 = 32.0;
 const DIALOG_HEADER_HEIGHT: f32 = 38.0;
@@ -54,41 +57,19 @@ const DASHBOARD_SCALE_HEIGHT: f32 = 730.0;
 // Translucent frosted-glass Plum-Obsidian Bento palette (floating cards over transparent window).
 const CARD_RADIUS: f32 = 20.0;
 const BG: Color32 = Color32::TRANSPARENT;
-// macOS floating Bento cards & toolbar buttons sit directly at 80% opacity (alpha 204/255 = 80%,
-// 20% blurred desktop visible) with no outer window backdrop; inner wells/subcards use calibrated
-// low-alpha layers over `CARD` so composite opacity stays cleanly translucent around 84%.
-#[cfg(target_os = "macos")]
-const CARD: Color32 = Color32::from_rgba_premultiplied(19, 16, 31, 204);
-#[cfg(target_os = "macos")]
+// Floating Bento cards & toolbar buttons sit directly at 88% opacity (alpha 224/255 ≈ 88%,
+// 12% desktop visible) with no outer window backdrop; inner wells/subcards use calibrated
+// low-alpha layers over `CARD` so composite opacity stays cleanly translucent around 91%.
+const CARD: Color32 = Color32::from_rgba_premultiplied(21, 18, 34, 224);
 const WELL: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 56);
-#[cfg(target_os = "macos")]
 const SUBCARD: Color32 = Color32::from_rgba_premultiplied(16, 15, 28, 56);
-#[cfg(target_os = "macos")]
-const BUTTON_FILL: Color32 = Color32::from_rgba_premultiplied(23, 22, 38, 204);
-#[cfg(target_os = "macos")]
-const STRIP_DRAWER_BG: Color32 = Color32::from_rgba_premultiplied(21, 18, 33, 214);
-#[cfg(target_os = "macos")]
-const BADGE_WELL: Color32 = Color32::from_rgba_premultiplied(11, 9, 18, 214);
-#[cfg(target_os = "macos")]
-const ICON_SUBCARD: Color32 = Color32::from_rgba_premultiplied(29, 26, 45, 204);
+const BUTTON_FILL: Color32 = Color32::from_rgba_premultiplied(25, 24, 42, 224);
+const STRIP_DRAWER_BG: Color32 = Color32::from_rgba_premultiplied(23, 20, 36, 232);
+const BADGE_WELL: Color32 = Color32::from_rgba_premultiplied(12, 10, 19, 230);
+const ICON_SUBCARD: Color32 = Color32::from_rgba_premultiplied(32, 29, 49, 224);
 
-#[cfg(not(target_os = "macos"))]
-const CARD: Color32 = Color32::from_rgba_premultiplied(13, 11, 21, 138);
-#[cfg(not(target_os = "macos"))]
-const WELL: Color32 = Color32::from_rgba_premultiplied(7, 6, 12, 132);
-#[cfg(not(target_os = "macos"))]
-const SUBCARD: Color32 = Color32::from_rgba_premultiplied(22, 20, 34, 156);
-#[cfg(not(target_os = "macos"))]
-const BUTTON_FILL: Color32 = Color32::from_rgba_premultiplied(17, 16, 28, 148);
-#[cfg(not(target_os = "macos"))]
-const STRIP_DRAWER_BG: Color32 = MODAL_BG;
-#[cfg(not(target_os = "macos"))]
-const BADGE_WELL: Color32 = WELL;
-#[cfg(not(target_os = "macos"))]
-const ICON_SUBCARD: Color32 = SUBCARD;
-
-const ELEVATED: Color32 = Color32::from_rgba_premultiplied(35, 31, 53, 184);
-const MODAL_BG: Color32 = Color32::from_rgba_premultiplied(22, 20, 34, 228);
+const ELEVATED: Color32 = Color32::from_rgba_premultiplied(43, 37, 65, 224);
+const MODAL_BG: Color32 = Color32::from_rgba_premultiplied(22, 20, 34, 236);
 const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(39, 37, 46, 46);
 const PANEL_BORDER: Color32 = Color32::from_rgba_premultiplied(67, 64, 76, 76);
 const SPECULAR: Color32 = Color32::from_rgba_premultiplied(44, 43, 44, 44);
@@ -97,7 +78,7 @@ const DIM: Color32 = Color32::from_rgb(176, 172, 202);
 const MUTED: Color32 = Color32::from_rgb(126, 122, 154);
 const INK: Color32 = Color32::from_rgb(248, 247, 255);
 const BUTTON_TEXT: Color32 = Color32::from_rgb(232, 230, 246);
-const PRIMARY_FILL: Color32 = Color32::from_rgba_premultiplied(49, 38, 87, 188);
+const PRIMARY_FILL: Color32 = Color32::from_rgba_premultiplied(58, 45, 103, 224);
 const PRIMARY_BORDER: Color32 = Color32::from_rgb(138, 118, 252);
 const ACCENT_VIOLET: Color32 = Color32::from_rgb(138, 118, 252);
 const ACCENT_LAVENDER: Color32 = Color32::from_rgb(192, 174, 255);
@@ -1045,6 +1026,14 @@ struct MiniLayout {
     pager_width: f32,
 }
 
+struct MiniPopover {
+    anchor_x: f32,
+    head: String,
+    chg_seg: Option<(String, Color32)>,
+    pnl_seg: Option<(String, Color32)>,
+    time_txt: String,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum DashboardTab {
     Holdings,
@@ -1221,7 +1210,9 @@ struct Diary {
     password_needs_focus: bool,
     bad_password: bool,
     compact: bool,
-    compact_hover_expanded: bool,
+    compact_popover_rect: Option<egui::Rect>,
+    popover_blur_applied: bool,
+    windows_strip_blur_state: Option<bool>,
     topmost: bool,
     topmost_suspended: bool,
     zoomed: bool,
@@ -1462,7 +1453,9 @@ impl Diary {
             password_needs_focus: false,
             bad_password: false,
             compact: false,
-            compact_hover_expanded: false,
+            compact_popover_rect: None,
+            popover_blur_applied: false,
+            windows_strip_blur_state: None,
             topmost: true,
             topmost_suspended: false,
             zoomed: false,
@@ -1822,7 +1815,8 @@ impl Diary {
         }
         self.zoom_before_compact = self.zoomed;
         self.compact = true;
-        self.compact_hover_expanded = false;
+        self.compact_popover_rect = None;
+        self.popover_blur_applied = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
             Vec2::new(180.0, TITLE_HEIGHT) / ctx.zoom_factor(),
@@ -1888,7 +1882,8 @@ impl Diary {
         let (position, size) = Self::restored_window_rect(self.normal, monitor);
         self.normal = Some((position, size));
         self.compact = false;
-        self.compact_hover_expanded = false;
+        self.compact_popover_rect = None;
+        self.popover_blur_applied = false;
         // Order matters on macOS AppKit: set MinInnerSize & InnerSize FIRST so the window frame has
         // its full restored height before OuterPosition converts top-left coordinates to Cocoa's
         // bottom-left origin; otherwise setContentSize grows upward and pushes the top off-screen.
@@ -5115,11 +5110,6 @@ impl Diary {
             (MUTED, "进场雷达".to_owned())
         };
 
-        let fill = if best_opp.is_some() {
-            with_alpha(accent, 30)
-        } else {
-            BUTTON_FILL
-        };
         let border = if best_opp.is_some() {
             with_alpha(accent, 195)
         } else {
@@ -5133,7 +5123,7 @@ impl Diary {
         let bg = if resp.hovered() && best_opp.is_none() {
             ELEVATED
         } else {
-            fill
+            BUTTON_FILL
         };
         let stroke_c = if resp.hovered() && best_opp.is_none() {
             with_alpha(ACCENT_VIOLET, 165)
@@ -5147,6 +5137,9 @@ impl Diary {
             Stroke::new(1.0_f32, stroke_c),
             egui::StrokeKind::Inside,
         );
+        if best_opp.is_some() {
+            canvas.painter.rect_filled(rect, 9.0, with_alpha(accent, 30));
+        }
         canvas.dot_at(
             egui::pos2(rect.left() + 11.0, rect.center().y),
             if best_opp.is_some() { 3.0 } else { 2.4 },
@@ -5572,8 +5565,30 @@ impl Diary {
             if self.actual.is_empty() { MUTED } else { ACCENT_CYAN },
         );
         canvas.detail(149.0, 245.5, &self.status, MUTED);
-        // Segmented Plum-Obsidian Bento tab track.
-        canvas.recessed(132.0, 264.0, 708.0, 38.0, 12.0);
+        // Segmented Plum-Obsidian Bento tab track (80% opaque floating card over transparent window).
+        let tab_track = canvas.rect(132.0, 264.0, 708.0, 38.0);
+        canvas.painter.rect_stroke(
+            tab_track,
+            12.0,
+            Stroke::new(1.0_f32, Color32::from_black_alpha(52)),
+            egui::StrokeKind::Outside,
+        );
+        canvas.painter.rect(
+            tab_track,
+            12.0,
+            CARD,
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+        if tab_track.width() > 32.0 {
+            canvas.painter.line_segment(
+                [
+                    egui::pos2(tab_track.left() + 14.0, tab_track.top() + 1.0),
+                    egui::pos2(tab_track.right() - 14.0, tab_track.top() + 1.0),
+                ],
+                Stroke::new(1.0_f32, SPECULAR),
+            );
+        }
         for (index, tab) in DashboardTab::ALL.into_iter().enumerate() {
             let x = 136.0 + index as f32 * 234.0;
             let selected = self.dashboard_tab == tab;
@@ -5849,18 +5864,24 @@ impl Diary {
         }
     }
 
-    fn strip(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn strip(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> Option<MiniPopover> {
         let (assets, pages) = self.page_assets();
         let monitor = ctx
             .input(|input| input.viewport().monitor_size)
             .unwrap_or(Vec2::new(1280.0, 800.0));
+        let strip_origin = ctx
+            .input(|input| input.viewport().inner_rect.or(input.viewport().outer_rect))
+            .map(|r| r.min)
+            .unwrap_or(egui::Pos2::ZERO);
         let size = self.mini_layout(&assets, pages, monitor.x);
         let bounds = ui.max_rect();
+        let bar_inset = if cfg!(windows) { 0.0 } else { 1.0 };
+        let bar_radius = if cfg!(windows) { 8.0 } else { 14.0 };
         let bar_rect = egui::Rect::from_min_max(
-            bounds.min + Vec2::new(1.0, 1.0),
+            bounds.min + Vec2::splat(bar_inset),
             egui::pos2(
-                bounds.min.x + size.width.min(bounds.width()) - 1.0,
-                bounds.min.y + TITLE_HEIGHT - 1.0,
+                bounds.min.x + size.width.min(bounds.width()) - bar_inset,
+                bounds.min.y + TITLE_HEIGHT - bar_inset,
             ),
         );
         let controls_right = bar_rect.right() - 3.0;
@@ -5882,32 +5903,37 @@ impl Diary {
         );
         if drag_response.double_clicked() {
             self.restore(ctx);
-            return;
+            return None;
         }
         if drag_response.drag_started() {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
         // Unified frosted-glass top toolbar capsule matching main titlebar() height (TITLE_HEIGHT).
-        ui.painter().rect_stroke(
-            bar_rect,
-            14.0,
-            Stroke::new(1.0_f32, Color32::from_black_alpha(48)),
-            egui::StrokeKind::Outside,
-        );
+        if !cfg!(windows) {
+            ui.painter().rect_stroke(
+                bar_rect,
+                bar_radius,
+                Stroke::new(1.0_f32, Color32::from_black_alpha(48)),
+                egui::StrokeKind::Outside,
+            );
+        }
         ui.painter().rect(
             bar_rect,
-            14.0,
+            bar_radius,
             CARD,
             Stroke::new(1.0_f32, BORDER_SUBTLE),
             egui::StrokeKind::Inside,
         );
-        ui.painter().line_segment(
-            [
-                egui::pos2(bar_rect.left() + 16.0, bar_rect.top() + 1.0),
-                egui::pos2(bar_rect.right() - 16.0, bar_rect.top() + 1.0),
-            ],
-            Stroke::new(1.0_f32, SPECULAR),
-        );
+        let spec_inset = bar_radius + 2.0;
+        if bar_rect.width() > spec_inset * 2.0 + 4.0 {
+            ui.painter().line_segment(
+                [
+                    egui::pos2(bar_rect.left() + spec_inset, bar_rect.top() + 1.0),
+                    egui::pos2(bar_rect.right() - spec_inset, bar_rect.top() + 1.0),
+                ],
+                Stroke::new(1.0_f32, SPECULAR),
+            );
+        }
         let cy = bar_rect.height() * 0.5;
         let live_color = if !self.actual.is_empty() {
             if self.actual == self.preferred {
@@ -5928,14 +5954,7 @@ impl Diary {
             .map(|s| format!("更新 {}", beijing(s, "%H:%M:%S")))
             .unwrap_or_else(|| "连接中…".into());
 
-        const MINI_DRAWER_H: f32 = 30.0;
-        struct MiniDrawer {
-            head: String,
-            chg_seg: Option<(String, Color32)>,
-            pnl_seg: Option<(String, Color32)>,
-            time_txt: String,
-        }
-        let mut hovered_drawer: Option<MiniDrawer> = None;
+        let mut hovered_popover: Option<MiniPopover> = None;
 
         if assets.is_empty() {
             ui.painter().text(
@@ -6039,7 +6058,7 @@ impl Diary {
                     }
                 }
 
-                // Collect full hover info to display in the dedicated lower floating drawer (ZERO occlusion of ticker bar!).
+                // Collect hover info for the independent floating overlay (zero resize, zero occlusion).
                 if hovered_tile {
                     let head = format!(
                         "{asset}/{}  {}",
@@ -6061,7 +6080,8 @@ impl Diary {
                     } else {
                         None
                     };
-                    hovered_drawer = Some(MiniDrawer {
+                    hovered_popover = Some(MiniPopover {
+                        anchor_x: strip_origin.x + tile_rect.center().x,
                         head,
                         chg_seg,
                         pnl_seg,
@@ -6098,7 +6118,8 @@ impl Diary {
             );
             if pager_btn.clicked() {
                 self.page = (self.page + 1) % pages;
-                self.compact_hover_expanded = false;
+                self.compact_popover_rect = None;
+                self.popover_blur_applied = false;
                 self.mini_geometry(ctx, false);
             }
         }
@@ -6132,11 +6153,12 @@ impl Diary {
                     ELEVATED,
                 );
                 if !drag_response.dragged() {
-                    hovered_drawer = Some(MiniDrawer {
+                    hovered_popover = Some(MiniPopover {
+                        anchor_x: strip_origin.x + rect.center().x,
                         head: (*tip).to_owned(),
                         chg_seg: None,
                         pnl_seg: None,
-                        time_txt: status_tip.clone(),
+                        time_txt: String::new(),
                     });
                 }
             }
@@ -6151,11 +6173,11 @@ impl Diary {
                 match index {
                     0 => {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                        return;
+                        return None;
                     }
                     1 => {
                         self.restore(ctx);
-                        return;
+                        return None;
                     }
                     _ => unreachable!(),
                 }
@@ -6169,11 +6191,12 @@ impl Diary {
         if close_resp.hovered() {
             ui.painter().rect_filled(close.shrink2(Vec2::new(4.0, 3.0)), 8.0, ALERT);
             if !drag_response.dragged() {
-                hovered_drawer = Some(MiniDrawer {
+                hovered_popover = Some(MiniPopover {
+                    anchor_x: strip_origin.x + close.center().x,
                     head: "关闭应用".into(),
                     chg_seg: None,
                     pnl_seg: None,
-                    time_txt: status_tip.clone(),
+                    time_txt: String::new(),
                 });
             }
         }
@@ -6186,83 +6209,197 @@ impl Diary {
         );
         if close_resp.clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
-        }
-        if !self.compact {
-            return;
-        }
-
-        // Dynamically expand transparent window strictly BELOW `bar_rect` when hovering so ticker data is NEVER covered!
-        let want_expand = hovered_drawer.is_some();
-        if want_expand != self.compact_hover_expanded {
-            self.compact_hover_expanded = want_expand;
-            let scale = ctx.zoom_factor();
-            let target_h = if want_expand {
-                size.height + MINI_DRAWER_H
-            } else {
-                size.height
-            };
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                Vec2::new(size.width, target_h) / scale,
-            ));
-        }
-        if let Some(MiniDrawer {
-            head,
-            chg_seg,
-            pnl_seg,
-            time_txt,
-        }) = hovered_drawer
-        {
-            let drawer_top = bar_rect.bottom() + 4.0;
-            if drawer_top + 22.0 <= bounds.bottom() + 2.0 {
-                let drawer_rect = egui::Rect::from_min_size(
-                    egui::pos2(bar_rect.left(), drawer_top),
-                    Vec2::new(bar_rect.width(), MINI_DRAWER_H - 6.0),
-                );
-                ui.painter().rect(
-                    drawer_rect,
-                    9.0,
-                    STRIP_DRAWER_BG,
-                    Stroke::new(1.0_f32, with_alpha(ACCENT_VIOLET, 165)),
-                    egui::StrokeKind::Inside,
-                );
-                let dy = drawer_rect.center().y;
-                let mut dx = drawer_rect.left() + 12.0;
-                let max_x = drawer_rect.right() - 10.0;
-                let dclip = ui.painter().with_clip_rect(drawer_rect.shrink2(Vec2::new(6.0, 1.0)));
-
-                let draw_seg = |p: &egui::Painter, cx: &mut f32, txt: &str, col: Color32, bold: bool| {
-                    if *cx >= max_x {
-                        return;
-                    }
-                    let font = egui::FontId::proportional(if bold { 11.0 } else { 10.5 });
-                    let g = p.layout_no_wrap(txt.to_owned(), font, col);
-                    let w = g.size().x;
-                    p.galley(egui::pos2(*cx, dy - g.size().y * 0.5), g, col);
-                    *cx += w + 10.0;
-                };
-
-                draw_seg(&dclip, &mut dx, &head, INK, true);
-                if let Some((txt, col)) = chg_seg {
-                    draw_seg(&dclip, &mut dx, "·", MUTED, false);
-                    draw_seg(&dclip, &mut dx, &txt, col, false);
-                }
-                if let Some((txt, col)) = pnl_seg {
-                    draw_seg(&dclip, &mut dx, "·", MUTED, false);
-                    draw_seg(&dclip, &mut dx, &txt, col, false);
-                }
-                let time_g = dclip.layout_no_wrap(time_txt, egui::FontId::proportional(9.8), DIM);
-                if dx + time_g.size().x <= max_x {
-                    dclip.galley(
-                        egui::pos2(max_x - time_g.size().x, dy - time_g.size().y * 0.5),
-                        time_g,
-                        DIM,
-                    );
-                }
-            }
+            return None;
         }
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.restore(ctx);
+            return None;
+        }
+        if !self.compact {
+            return None;
+        }
+        hovered_popover
+    }
+
+    fn mini_hover_popover_rect(
+        strip_rect: egui::Rect,
+        anchor_x: f32,
+        pop_size: Vec2,
+        monitor: Vec2,
+    ) -> egui::Rect {
+        let on_primary = strip_rect.min.x >= -strip_rect.width() * 0.25
+            && strip_rect.min.x < monitor.x
+            && strip_rect.min.y >= -strip_rect.height() * 0.25
+            && strip_rect.min.y < monitor.y;
+        let below_y = strip_rect.bottom() + MINI_POPOVER_GAP;
+        let above_y = strip_rect.top() - MINI_POPOVER_GAP - pop_size.y;
+        let y = if on_primary && below_y + pop_size.y > monitor.y - 6.0 && above_y >= 0.0 {
+            above_y
+        } else {
+            below_y
+        };
+        let raw_x = anchor_x - pop_size.x * 0.5;
+        let x = if on_primary {
+            let max_x = (monitor.x - pop_size.x - 8.0).max(8.0);
+            raw_x.clamp(8.0, max_x)
+        } else {
+            raw_x
+        };
+        egui::Rect::from_min_size(egui::pos2(x.round(), y.round()), pop_size)
+    }
+
+    fn show_mini_popover(&mut self, ctx: &egui::Context, popover: Option<MiniPopover>) {
+        let Some(pop) = popover.filter(|_| self.compact) else {
+            self.compact_popover_rect = None;
+            self.popover_blur_applied = false;
+            return;
+        };
+        let Some(strip_rect) =
+            ctx.input(|input| input.viewport().inner_rect.or(input.viewport().outer_rect))
+        else {
+            return;
+        };
+        let monitor = ctx
+            .input(|input| input.viewport().monitor_size)
+            .unwrap_or(Vec2::new(1280.0, 800.0));
+        let (head_w, sep_w, chg_w, pnl_w, time_w) = ctx.fonts(|fonts| {
+            let measure = |txt: &str, size: f32| {
+                if txt.is_empty() {
+                    0.0
+                } else {
+                    fonts
+                        .layout_no_wrap(txt.to_owned(), egui::FontId::proportional(size), INK)
+                        .size()
+                        .x
+                }
+            };
+            (
+                measure(&pop.head, 11.0),
+                measure("·", 10.5),
+                pop.chg_seg
+                    .as_ref()
+                    .map(|(t, _)| measure(t, 10.5))
+                    .unwrap_or(0.0),
+                pop.pnl_seg
+                    .as_ref()
+                    .map(|(t, _)| measure(t, 10.5))
+                    .unwrap_or(0.0),
+                measure(&pop.time_txt, 9.8),
+            )
+        });
+        let mut content_w = 24.0 + head_w;
+        if pop.chg_seg.is_some() {
+            content_w += 14.0 + sep_w + chg_w;
+        }
+        if pop.pnl_seg.is_some() {
+            content_w += 14.0 + sep_w + pnl_w;
+        }
+        if !pop.time_txt.is_empty() {
+            content_w += 14.0 + time_w;
+        }
+        let max_w = (monitor.x - 16.0).max(160.0);
+        let pop_size = Vec2::new(content_w.ceil().clamp(96.0, max_w), MINI_POPOVER_HEIGHT);
+        let pop_rect = Self::mini_hover_popover_rect(strip_rect, pop.anchor_x, pop_size, monitor);
+        let moved_or_resized = self.compact_popover_rect != Some(pop_rect);
+
+        let popover_id = egui::ViewportId::from_hash_of("mini_strip_hover_popover");
+        let builder = egui::ViewportBuilder::default()
+            .with_title(MINI_POPOVER_TITLE)
+            .with_decorations(false)
+            .with_transparent(true)
+            .with_always_on_top()
+            .with_active(false)
+            .with_taskbar(false)
+            .with_mouse_passthrough(true)
+            .with_resizable(false)
+            .with_position(pop_rect.min)
+            .with_inner_size(pop_rect.size());
+
+        ctx.show_viewport_immediate(popover_id, builder, |vctx, _class| {
+            vctx.set_zoom_factor(1.0);
+            if moved_or_resized {
+                vctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pop_rect.min));
+                vctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(pop_rect.size()));
+            }
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(Color32::TRANSPARENT).inner_margin(0))
+                .show(vctx, |ui| {
+                    let card_rect = ui.max_rect().shrink(0.5);
+                    let radius = 10.0;
+                    ui.painter().rect(
+                        card_rect,
+                        radius,
+                        STRIP_DRAWER_BG,
+                        Stroke::new(1.0_f32, with_alpha(ACCENT_VIOLET, 165)),
+                        egui::StrokeKind::Inside,
+                    );
+                    let spec_inset = radius + 2.0;
+                    if card_rect.width() > spec_inset * 2.0 + 4.0 {
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(card_rect.left() + spec_inset, card_rect.top() + 1.0),
+                                egui::pos2(card_rect.right() - spec_inset, card_rect.top() + 1.0),
+                            ],
+                            Stroke::new(1.0_f32, SPECULAR),
+                        );
+                    }
+                    let dy = card_rect.center().y;
+                    let mut dx = card_rect.left() + 12.0;
+                    let max_x = card_rect.right() - 10.0;
+                    let dclip =
+                        ui.painter().with_clip_rect(card_rect.shrink2(Vec2::new(6.0, 1.0)));
+
+                    let draw_seg =
+                        |p: &egui::Painter, cx: &mut f32, txt: &str, col: Color32, size: f32, gap: f32| {
+                            if *cx >= max_x {
+                                return;
+                            }
+                            let g = p.layout_no_wrap(
+                                txt.to_owned(),
+                                egui::FontId::proportional(size),
+                                col,
+                            );
+                            let w = g.size().x;
+                            p.galley(egui::pos2(*cx, dy - g.size().y * 0.5), g, col);
+                            *cx += w + gap;
+                        };
+
+                    draw_seg(&dclip, &mut dx, &pop.head, INK, 11.0, 7.0);
+                    if let Some((txt, col)) = &pop.chg_seg {
+                        draw_seg(&dclip, &mut dx, "·", MUTED, 10.5, 7.0);
+                        draw_seg(&dclip, &mut dx, txt, *col, 10.5, 7.0);
+                    }
+                    if let Some((txt, col)) = &pop.pnl_seg {
+                        draw_seg(&dclip, &mut dx, "·", MUTED, 10.5, 7.0);
+                        draw_seg(&dclip, &mut dx, txt, *col, 10.5, 7.0);
+                    }
+                    if !pop.time_txt.is_empty() {
+                        let time_g = dclip.layout_no_wrap(
+                            pop.time_txt.clone(),
+                            egui::FontId::proportional(9.8),
+                            DIM,
+                        );
+                        if dx + time_g.size().x <= max_x + 4.0 {
+                            dclip.galley(
+                                egui::pos2(max_x - time_g.size().x, dy - time_g.size().y * 0.5),
+                                time_g,
+                                DIM,
+                            );
+                        }
+                    }
+                });
+        });
+
+        self.compact_popover_rect = Some(pop_rect);
+        if !self.popover_blur_applied {
+            #[cfg(target_os = "macos")]
+            {
+                self.popover_blur_applied = glass::enable_window_blur(42);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                self.popover_blur_applied = true;
+            }
         }
     }
 
@@ -8879,6 +9016,11 @@ impl eframe::App for Diary {
         if !self.window_blur_applied {
             self.window_blur_applied = glass::enable_window_blur(42);
         }
+        if self.windows_strip_blur_state != Some(self.compact)
+            && glass::set_windows_strip_blur(NAME, self.compact)
+        {
+            self.windows_strip_blur_state = Some(self.compact);
+        }
         if let Some(rx) = &self.system_font_rx {
             match rx.try_recv() {
                 Ok(data) => {
@@ -8924,11 +9066,12 @@ impl eframe::App for Diary {
         {
             self.toggle_chart_fullscreen(ctx);
         }
+        let mut mini_popover = None;
         egui::CentralPanel::default()
             .frame(Frame::new().fill(Color32::TRANSPARENT).inner_margin(0))
             .show(ctx, |ui| {
                 if self.compact {
-                    self.strip(ui, ctx);
+                    mini_popover = self.strip(ui, ctx);
                 } else if self.chart_fullscreen {
                     self.chart_panel(ui, ui.max_rect().shrink(10.0));
                 } else {
@@ -8941,6 +9084,7 @@ impl eframe::App for Diary {
                     self.dashboard(ui, ctx);
                 }
             });
+        self.show_mini_popover(ctx, mini_popover);
         self.poll_deep_history_fetch();
         self.poll_batch_blind_test();
         self.poll_ai_conn_test();
@@ -9163,23 +9307,24 @@ mod popup_tests {
         assert!(ta_speedup > 15.0, "expected >15x TA speedup, got {ta_speedup:.1}x");
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
-    fn macos_window_opacity_matches_80_percent_target() {
+    fn window_opacity_matches_88_percent_target() {
         // Outer window backdrop stays fully transparent (floating Bento cards).
         assert_eq!(BG, Color32::TRANSPARENT);
-        // Cards, titlebar, mini strip & floating toolbar buttons sit directly at 80% opaque (204/255).
-        assert_eq!(CARD.a(), 204);
-        assert_eq!(BUTTON_FILL.a(), 204);
+        // Cards, titlebar, mini strip & floating toolbar buttons sit directly at ~88% opaque (224/255).
+        assert_eq!(CARD.a(), 224);
+        assert_eq!(BUTTON_FILL.a(), 224);
+        assert_eq!(ELEVATED.a(), 224);
+        assert_eq!(PRIMARY_FILL.a(), 224);
 
         // Verify Porter-Duff SOURCE_OVER compositing keeps recessed wells over `CARD`
-        // cleanly translucent near 84% rather than double-compounding toward solid black.
+        // cleanly translucent near 91% rather than solid black.
         let over = |dst: f32, src: f32| 1.0 - (1.0 - dst) * (1.0 - src);
         let card_a = CARD.a() as f32 / 255.0;
         let well_a = over(card_a, WELL.a() as f32 / 255.0);
-        assert!((card_a - 0.80).abs() < 0.005, "card_a={card_a:.3}");
+        assert!((card_a - 0.88).abs() < 0.005, "card_a={card_a:.3}");
         assert!(
-            (0.82..=0.86).contains(&well_a),
+            (0.89..=0.92).contains(&well_a),
             "well composite opacity should stay crisply translucent, got {well_a:.3}"
         );
     }
@@ -9211,5 +9356,31 @@ mod popup_tests {
         );
         assert_eq!(pos3, egui::pos2(-1200.0, 120.0));
         assert_eq!(size3, Vec2::new(1120.0, 740.0));
+    }
+
+    #[test]
+    fn mini_hover_popover_never_occludes_strip_and_flips_near_bottom() {
+        let monitor = Vec2::new(1440.0, 900.0);
+        let pop_size = Vec2::new(260.0, MINI_POPOVER_HEIGHT);
+
+        // 1) Top-docked strip: popover renders strictly below strip with gap, centered on tile.
+        let top_strip = egui::Rect::from_min_size(egui::pos2(400.0, 16.0), Vec2::new(560.0, 34.0));
+        let pop_top = Diary::mini_hover_popover_rect(top_strip, 520.0, pop_size, monitor);
+        assert!(!pop_top.intersects(top_strip));
+        assert_eq!(pop_top.top(), top_strip.bottom() + MINI_POPOVER_GAP);
+        assert_eq!(pop_top.left(), 390.0);
+
+        // 2) Bottom-docked strip: popover flips strictly above strip, still never overlapping.
+        let bot_strip = egui::Rect::from_min_size(egui::pos2(400.0, 860.0), Vec2::new(560.0, 34.0));
+        let pop_bot = Diary::mini_hover_popover_rect(bot_strip, 520.0, pop_size, monitor);
+        assert!(!pop_bot.intersects(bot_strip));
+        assert_eq!(pop_bot.bottom(), bot_strip.top() - MINI_POPOVER_GAP);
+
+        // 3) Right-edge hover clamps horizontally within monitor bounds.
+        let right_strip =
+            egui::Rect::from_min_size(egui::pos2(1080.0, 20.0), Vec2::new(350.0, 34.0));
+        let pop_right = Diary::mini_hover_popover_rect(right_strip, 1410.0, pop_size, monitor);
+        assert!(!pop_right.intersects(right_strip));
+        assert!(pop_right.right() <= monitor.x - 8.0);
     }
 }
