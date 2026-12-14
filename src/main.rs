@@ -5,6 +5,7 @@ mod calibration;
 mod chart;
 mod glass;
 mod icons;
+mod intel;
 mod market;
 mod model;
 mod notify;
@@ -214,6 +215,95 @@ fn pill_action(label: impl Into<String>, selected: bool) -> egui::Button<'static
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
             .corner_radius(99.0)
     }
+}
+
+fn paint_equity_vs_hold_chart(ui: &mut egui::Ui, points: &[(i64, f64, f64)]) {
+    if points.len() < 2 {
+        return;
+    }
+    let width = ui.available_width().clamp(260.0, 640.0);
+    let height = 74.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        8.0,
+        WELL,
+        Stroke::new(1.0_f32, BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+    let plot = rect.shrink2(Vec2::new(10.0, 10.0));
+    if plot.width() <= 8.0 || plot.height() <= 8.0 {
+        return;
+    }
+    let mut min_v = 0.0_f64;
+    let mut max_v = 0.0_f64;
+    for &(_, s, bh) in points {
+        min_v = min_v.min(s).min(bh);
+        max_v = max_v.max(s).max(bh);
+    }
+    let pad = ((max_v - min_v) * 0.14).max(1.0);
+    min_v -= pad;
+    max_v += pad;
+    let span = (max_v - min_v).max(1e-6);
+    let y_of = |v: f64| plot.bottom() - ((v - min_v) / span) as f32 * plot.height();
+    let x_of = |i: usize| {
+        plot.left() + (i as f32 / (points.len() - 1) as f32) * plot.width()
+    };
+
+    // Zero baseline
+    let y0 = y_of(0.0);
+    painter.hline(
+        plot.x_range(),
+        y0,
+        Stroke::new(0.8_f32, with_alpha(MUTED, 90)),
+    );
+
+    // Buy & Hold benchmark curve (muted slate)
+    let bh_pts: Vec<egui::Pos2> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, _, bh))| egui::pos2(x_of(i), y_of(bh)))
+        .collect();
+    painter.add(egui::Shape::line(
+        bh_pts,
+        Stroke::new(1.4_f32, with_alpha(DIM, 165)),
+    ));
+
+    // Strategy cumulative return curve (luminous violet/emerald)
+    let final_s = points.last().map_or(0.0, |p| p.1);
+    let strat_col = if final_s >= 0.0 { GAIN } else { ALERT };
+    let s_pts: Vec<egui::Pos2> = points
+        .iter()
+        .enumerate()
+        .map(|(i, &(_, s, _))| egui::pos2(x_of(i), y_of(s)))
+        .collect();
+    painter.add(egui::Shape::line(
+        s_pts,
+        Stroke::new(2.0_f32, strat_col),
+    ));
+
+    painter.text(
+        egui::pos2(plot.left() + 2.0, plot.top() - 2.0),
+        egui::Align2::LEFT_TOP,
+        format!("{max_v:+.1}%"),
+        egui::FontId::proportional(8.8),
+        MUTED,
+    );
+    painter.text(
+        egui::pos2(plot.left() + 2.0, plot.bottom() + 2.0),
+        egui::Align2::LEFT_BOTTOM,
+        format!("{min_v:+.1}%"),
+        egui::FontId::proportional(8.8),
+        MUTED,
+    );
+    painter.text(
+        egui::pos2(plot.right() - 2.0, plot.top() - 2.0),
+        egui::Align2::RIGHT_TOP,
+        "━ 策略  ━ 买入持有",
+        egui::FontId::proportional(8.8),
+        DIM,
+    );
 }
 
 fn fit_zoom(window: Vec2, chart_fullscreen: bool) -> f32 {
@@ -1165,6 +1255,7 @@ struct Diary {
     pending_auto_gemini_slot: Option<usize>,
     last_auto_gemini_stamp: i64,
     derivatives: HashMap<String, market::DerivativesSnapshot>,
+    intel: HashMap<String, intel::IntelSnapshot>,
     scan_results: HashMap<String, market::ScanSnapshot>,
     structure_layers: chart::StructureLayers,
     ema_layers: chart::EmaLayers,
@@ -1408,6 +1499,7 @@ impl Diary {
             pending_auto_gemini_slot: None,
             last_auto_gemini_stamp: 0,
             derivatives: HashMap::new(),
+            intel: HashMap::new(),
             scan_results: HashMap::new(),
             structure_layers: chart::StructureLayers::default(),
             ema_layers,
@@ -1615,6 +1707,9 @@ impl Diary {
                 if is_active {
                     self.recompute_resonance();
                 }
+            }
+            Event::Intel(snapshot) => {
+                self.intel.insert(snapshot.asset.clone(), snapshot);
             }
             Event::Scan(snap) => {
                 // High-frequency background verification: settle open records & log qualified 1H/4H opportunities!
@@ -3742,6 +3837,100 @@ impl Diary {
         let overview_x = panel.right() - 14.0 - overview_w;
         let cal_w = 78.0;
         let cal_x = overview_x - 6.0 - cal_w;
+        // Compact live Crypto Microstructure + Liquidation Spike + News Minefield badge
+        let intel_avail = cal_x - hx - 8.0;
+        if intel_avail >= 74.0 {
+            let intel_ref = self.intel.get(&self.chart_asset);
+            let deriv_ref = self.derivatives.get(&self.chart_asset);
+            let liq_spike_long = intel_ref
+                .and_then(|it| it.liquidations.as_ref())
+                .is_some_and(|l| l.long_spike);
+            let liq_spike_short = intel_ref
+                .and_then(|it| it.liquidations.as_ref())
+                .is_some_and(|l| l.short_spike);
+            let minefield = intel_ref.and_then(|it| it.minefield_warning.as_deref());
+            let (badge_txt, badge_col) = if minefield.is_some() {
+                ("⚠ 消息雷区", ALERT)
+            } else if liq_spike_long {
+                ("⚡ 多爆尖峰·SC", GAIN)
+            } else if liq_spike_short {
+                ("⚡ 轧空尖峰", ACCENT_AMBER)
+            } else if let Some(d) = deriv_ref
+                .filter(|d| d.orderbook_imbalance.is_some() || d.top_ls_ratio.is_some())
+            {
+                if d.orderbook_imbalance.is_some_and(|v| v >= 0.18) {
+                    ("盘口买优·平稳", GAIN)
+                } else if d.orderbook_imbalance.is_some_and(|v| v <= -0.18) {
+                    ("盘口卖压·平稳", LOSS)
+                } else {
+                    ("情报·盘口平稳", ACCENT_CYAN)
+                }
+            } else if intel_ref.is_some() {
+                ("消息面平稳", ACCENT_CYAN)
+            } else {
+                ("情报同步中", MUTED)
+            };
+            let badge_w = intel_avail.min(96.0);
+            let badge_rect = egui::Rect::from_min_size(
+                egui::pos2(cal_x - 6.0 - badge_w, hy + 1.5),
+                Vec2::new(badge_w, 22.0),
+            );
+            let mut tip_lines = Vec::new();
+            if let Some(d) = deriv_ref {
+                if let Some(imb) = d.orderbook_imbalance {
+                    tip_lines.push(format!(
+                        "📊 前20档盘口失衡：{:+.1}%（正=买盘强，负=卖压重）",
+                        imb * 100.0
+                    ));
+                }
+                if let Some(top) = d.top_ls_ratio {
+                    tip_lines.push(format!("🐋 大户多空持仓比：{top:.2}"));
+                }
+                if let Some(g) = d.global_ls_ratio {
+                    tip_lines.push(format!("👥 全网账户多空比：{g:.2}"));
+                }
+            }
+            if let Some(it) = intel_ref {
+                if it.updated_ms > 0 {
+                    tip_lines.push(format!("🕒 情报更新时间：{}", beijing(it.updated_ms, "%H:%M:%S")));
+                }
+                if let Some(ref liq) = it.liquidations {
+                    tip_lines.push(format!(
+                        "💥 1H 合约爆仓({})：多爆 ${:.1}k / 空爆 ${:.1}k（4H：多 ${:.1}k / 空 ${:.1}k）",
+                        liq.source,
+                        liq.long_liq_usd_1h / 1_000.0,
+                        liq.short_liq_usd_1h / 1_000.0,
+                        liq.long_liq_usd_4h / 1_000.0,
+                        liq.short_liq_usd_4h / 1_000.0,
+                    ));
+                    if let Some(sc) = liq.sc_hint() {
+                        tip_lines.push(sc);
+                    }
+                }
+                if let Some(ref warn) = it.minefield_warning {
+                    tip_lines.push(format!("⚠ 消息面雷区预警：{warn}"));
+                }
+                for item in it.items.iter().take(5) {
+                    let imp = if item.high_impact { "[高影响]" } else { "" };
+                    tip_lines.push(format!(
+                        "• [{}·{}{imp}] {}",
+                        item.source,
+                        item.sentiment.label(),
+                        item.title
+                    ));
+                }
+            }
+            if tip_lines.is_empty() {
+                tip_lines.push("正在后台拉取盘口深度、大户多空比、爆仓单流与币圈快讯…".into());
+            }
+            let pill_btn = egui::Button::new(RichText::new(badge_txt).size(9.5).color(badge_col))
+                .fill(with_alpha(badge_col, 24))
+                .stroke(Stroke::new(1.0_f32, with_alpha(badge_col, 130)))
+                .corner_radius(8.0);
+            let _ = ui
+                .put(badge_rect, pill_btn)
+                .on_hover_text(tip_lines.join("\n"));
+        }
         let active_slot_lbl = ["1H", "4H", "日K", "周K", "月K"][self.resonance_period_idx.min(4)];
         let has_cal = self
             .ledger
@@ -6710,9 +6899,26 @@ impl Diary {
                             };
                         }
                         ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(
+                                &mut self.analysis.critic_enabled,
+                                "🛡 启用正反方辩论审校（Critic 强制列 3 条反方风险点，防确认偏差）",
+                            );
+                            let backup_cnt = self
+                                .analysis
+                                .failover_candidates(self.analysis.provider, &self.analysis.model)
+                                .len();
+                            if backup_cnt > 1 {
+                                ui.label(
+                                    RichText::new(format!("⚡ 故障转移池：{backup_cnt} 家就绪"))
+                                        .small()
+                                        .color(ACCENT_CYAN),
+                                );
+                            }
+                        });
                         ui.label(
                             RichText::new(
-                                "AI 解读可选。点击后发送公开 K 线和指标，可能产生 API 费用。",
+                                "AI 解读可选。点击后发送公开 K 线、盘口微结构、爆仓流与快讯摘要，可能产生 API 费用。",
                             )
                             .small()
                             .color(MUTED),
@@ -6762,35 +6968,53 @@ impl Diary {
         } else if action == PopupAction::Primary {
             let provider = self.analysis.provider;
             let model = self.analysis.model.clone();
-            let key = provider
-                .env_key()
-                .map(|(_, value)| value)
-                .unwrap_or_else(|| self.analysis.active_key().trim().into());
+            let candidates = self.analysis.failover_candidates(provider, &model);
+            let enable_critic = self.analysis.critic_enabled;
             let manual_proxy = self.ai_proxy_override.clone();
             let method = self.analysis.method;
-            let facts = self.chart.analysis_facts(method);
+            let mut facts = self.chart.analysis_facts(method);
+            if let Some(d) = self.derivatives.get(&self.chart_asset) {
+                let mut mline = format!(
+                    "永续微结构({}): 资金费率 {:+.4}%",
+                    d.source,
+                    d.funding_rate * 100.0
+                );
+                if let Some(imb) = d.orderbook_imbalance {
+                    mline.push_str(&format!(" · 前20档盘口失衡 {:+.1}%", imb * 100.0));
+                }
+                if let Some(top) = d.top_ls_ratio {
+                    mline.push_str(&format!(" · 大户多空比 {top:.2}"));
+                }
+                if let Some(g) = d.global_ls_ratio {
+                    mline.push_str(&format!(" · 全网多空比 {g:.2}"));
+                }
+                facts.push(mline);
+            }
+            if let Some(it) = self.intel.get(&self.chart_asset) {
+                facts.extend(it.fact_lines());
+            }
             let market_label = label.clone();
             let closed = self.chart.closed_candles();
             let data = closed[closed.len().saturating_sub(48)..].to_vec();
             let (send, receive) = mpsc::channel();
             let ctx = ctx.clone();
             self.analysis.request_label = format!(
-                "{} ({model}) · {} · {label}",
+                "{} ({model}){} · {} · {label}",
                 provider.label(),
+                if enable_critic { " + 🛡Critic" } else { "" },
                 method.label()
             );
             self.analysis.result = None;
             self.analysis.pending = Some(receive);
             std::thread::spawn(move || {
-                let _ = send.send(analysis::analyze(
-                    provider,
-                    &model,
-                    key.trim(),
+                let _ = send.send(analysis::analyze_with_debate_and_failover(
+                    &candidates,
                     &market_label,
                     method,
                     &facts,
                     &data,
                     &manual_proxy,
+                    enable_critic,
                 ));
                 ctx.request_repaint();
             });
@@ -7125,12 +7349,14 @@ impl Diary {
         }
         let provider = self.evolve_provider;
         let p_name = provider.short_label();
-        let Some(key) = self.gemini_api_key() else {
+        let model = self.gemini_model.clone();
+        let candidates = self.analysis.failover_candidates(provider, &model);
+        if candidates.is_empty() {
             self.calibration_status = Some(format!(
-                "请先在下方输入 {p_name} API 密钥（或设置对应环境变量）。"
+                "请先在下方输入 {p_name}（或任意备用供应商）API 密钥。"
             ));
             return;
-        };
+        }
         if self.chart_asset.is_empty() || self.chart_asset == "USDT" {
             self.calibration_status = Some("请先选择一个现货币种（如 BTC / ETH / SOL）。".into());
             return;
@@ -7144,7 +7370,6 @@ impl Diary {
         let active_prof = self.ledger.active_profile(&self.chart_asset, lbl);
         let ledger_snapshot = self.ledger.clone();
         let preferred_market = self.wyckoff_market().to_owned();
-        let model = self.gemini_model.clone();
         let manual_proxy = self.ai_proxy_override.clone();
         let (tx, rx) = mpsc::channel();
         let ctx_bg = ctx.clone();
@@ -7210,10 +7435,8 @@ impl Diary {
                     active_prof,
                     &ledger_snapshot,
                 );
-                let reply = analysis::evolve_strategy(
-                    provider,
-                    &model,
-                    &key,
+                let reply = analysis::evolve_strategy_with_failover(
+                    &candidates,
                     &dossier,
                     &manual_proxy,
                 )?;
@@ -7263,14 +7486,19 @@ impl Diary {
                             self.recompute_resonance();
                         }
                         let terminated_now = !self.ledger.survival.can_fund_gemini();
+                        let failover_tag = reply
+                            .failover_from
+                            .as_deref()
+                            .map(|from| format!("（⚡ 已从 {from} 自动故障转移至 {}）", reply.model))
+                            .unwrap_or_default();
                         self.calibration_status = Some(if terminated_now {
                             format!(
-                                "☠ Gen #{} 完成（基于 {bar_count} 根K线）：{}｜供养金已耗尽（$0.00），系统已终止 Gemini 供养！",
+                                "☠ Gen #{} 完成{failover_tag}（基于 {bar_count} 根K线）：{}｜供养金已耗尽（$0.00），系统已终止 AI 供养！",
                                 ev.generation, ev.verdict_note
                             )
                         } else if ev.applied {
                             format!(
-                                "✓ Gen #{} 盲测胜出并自动上线（基于 {bar_count} 根K线）：{}｜剩余供养金 ${:.2}",
+                                "✓ Gen #{} 盲测胜出并自动上线{failover_tag}（基于 {bar_count} 根K线）：{}｜剩余供养金 ${:.2}",
                                 ev.generation, ev.verdict_note, ev.balance_after_usd
                             )
                         } else if ev.verdict_passed {
@@ -8047,6 +8275,45 @@ impl Diary {
                         ui.label(RichText::new(format!("• {ch}")).small().color(DIM));
                     }
                     ui.add_space(6.0);
+                    // OOS Strategy Equity Curve vs Buy-and-Hold Benchmark
+                    if prop.oos_equity_curve.len() >= 2 {
+                        let alpha_col = if prop.oos_alpha_pct >= 0.0 { GAIN } else { ALERT };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("📈 样本外策略收益 vs 买入持有（Buy & Hold）基准：")
+                                    .small()
+                                    .strong()
+                                    .color(INK),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "策略(2%风险/R) {:+.2}%",
+                                    prop.oos_strategy_return_pct
+                                ))
+                                .small()
+                                .color(ACCENT_LAVENDER),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "· 买入持有 {:+.2}%",
+                                    prop.oos_buy_and_hold_pct
+                                ))
+                                .small()
+                                .color(DIM),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "· 超额 Alpha {:+.2}%",
+                                    prop.oos_alpha_pct
+                                ))
+                                .small()
+                                .strong()
+                                .color(alpha_col),
+                            );
+                        });
+                        paint_equity_vs_hold_chart(ui, &prop.oos_equity_curve);
+                    }
+                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         let apply_resp = ui.add_enabled(
                             prop.approved_by_oos,
@@ -8087,11 +8354,12 @@ impl Diary {
                 }
 
                 ui.separator();
-                // Section 3: Local Live Signal Verification Ledger
+                // Section 3: Radar Hit-Rate Dashboard + Permanent Distilled Lessons + Live Verification Ledger
+                let radar_stats = self.ledger.radar_hit_stats();
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(format!(
-                            "三、本地实盘信号验证账本（总 {total_rec} · 跟踪中 {open_rec} · 已结算 {settled_rec} · 实盘胜率 {live_wr:.1}% · 期望 {live_exp:+.2}R）"
+                            "三、雷达命中率与实盘验证账本（总 {total_rec} · 跟踪中 {open_rec} · 已结算 {settled_rec} · 胜率 {live_wr:.1}% · 期望 {live_exp:+.2}R）"
                         ))
                         .strong(),
                     );
@@ -8099,6 +8367,40 @@ impl Diary {
                         want_clear_settled = true;
                     }
                 });
+                ui.label(
+                    RichText::new(format!(
+                        "🎯 雷达历史统计：累计触发 {} 次（已结算 {} · 命中率 {:.1}% · 均R {:+.2}R · Confirmed {}/{}胜 · Prepare {}/{}胜）｜离场后4h复盘：卖飞 {} 次 · 躲过大跌/精准逃顶 {} 次 · 止损过紧 {} 次",
+                        radar_stats.total,
+                        radar_stats.settled,
+                        radar_stats.win_rate_pct,
+                        radar_stats.avg_r,
+                        radar_stats.confirmed_wins,
+                        radar_stats.confirmed_total,
+                        radar_stats.prepare_wins,
+                        radar_stats.prepare_total,
+                        radar_stats.sold_early_count,
+                        radar_stats.dodged_dump_count,
+                        radar_stats.tight_stop_count,
+                    ))
+                    .small()
+                    .color(ACCENT_CYAN),
+                );
+                if !self.ledger.distilled_lessons.is_empty() {
+                    ui.label(
+                        RichText::new(format!(
+                            "📚 永久经验沉淀（已自动注入 AI 进化记忆）：{}",
+                            self.ledger
+                                .distilled_lessons
+                                .iter()
+                                .take(3)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(" ｜ ")
+                        ))
+                        .small()
+                        .color(ACCENT_LAVENDER),
+                    );
+                }
                 ui.label(
                     RichText::new(format!(
                         "本地保存路径：{}",
@@ -8129,6 +8431,7 @@ impl Diary {
                                 "状态",
                                 "盈亏R",
                                 "MAE/MFE",
+                                "离场后1h/4h",
                             ] {
                                 ui.label(RichText::new(hdr).small().color(DIM));
                             }
@@ -8208,6 +8511,20 @@ impl Diary {
                                         .small()
                                         .color(MUTED),
                                 );
+                                let post_txt = match (rec.post_exit_1h_pct, rec.post_exit_4h_pct) {
+                                    (Some(p1), Some(p4)) => format!("{p1:+.1}%/{p4:+.1}% {}", rec.exit_verdict),
+                                    (Some(p1), None) => format!("{p1:+.1}%/待4h {}", rec.exit_verdict),
+                                    (None, Some(p4)) => format!("—/{p4:+.1}% {}", rec.exit_verdict),
+                                    (None, None) => "—".into(),
+                                };
+                                let post_col = if rec.exit_verdict.contains("卖飞") || rec.exit_verdict.contains("止损过紧") {
+                                    ACCENT_AMBER
+                                } else if rec.exit_verdict.contains("躲过大跌") || rec.exit_verdict.contains("精准逃顶") {
+                                    GAIN
+                                } else {
+                                    MUTED
+                                };
+                                ui.label(RichText::new(post_txt).small().color(post_col));
                                 ui.end_row();
                             }
                         });

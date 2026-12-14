@@ -139,6 +139,8 @@ pub struct Panel {
     pub gemini_key: String,
     pub deepseek_key: String,
     pub openai_key: String,
+    /// When enabled, runs a second adversarial Critic pass to challenge Long/Short confirmation bias.
+    pub critic_enabled: bool,
     pub pending: Option<mpsc::Receiver<Result<String, String>>>,
     pub result: Option<Result<String, String>>,
     pub request_label: String,
@@ -163,6 +165,7 @@ impl Default for Panel {
             gemini_key: String::new(),
             deepseek_key: String::new(),
             openai_key: String::new(),
+            critic_enabled: true,
             pending: None,
             result: None,
             request_label: String::new(),
@@ -200,6 +203,50 @@ impl Panel {
 
     pub fn active_key(&self) -> &str {
         self.key_for(self.provider)
+    }
+
+    /// Builds a prioritized failover pool starting with `(primary_provider, primary_model)`,
+    /// followed by any other providers that have a configured env or saved local API key.
+    pub fn failover_candidates(
+        &self,
+        primary_provider: Provider,
+        primary_model: &str,
+    ) -> Vec<AiCandidate> {
+        let mut out = Vec::new();
+        let resolve = |p: Provider| -> Option<String> {
+            p.env_key()
+                .map(|(_, v)| v.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let s = self.key_for(p).trim();
+                    (!s.is_empty()).then(|| s.to_owned())
+                })
+        };
+        if let Some(k) = resolve(primary_provider) {
+            let mdl = if is_safe_model_id(primary_model) {
+                primary_model.to_owned()
+            } else {
+                primary_provider.default_model().to_owned()
+            };
+            out.push(AiCandidate {
+                provider: primary_provider,
+                model: mdl,
+                key: k,
+            });
+        }
+        for p in Provider::ALL {
+            if p == primary_provider {
+                continue;
+            }
+            if let Some(k) = resolve(p) {
+                out.push(AiCandidate {
+                    provider: p,
+                    model: p.default_model().to_owned(),
+                    key: k,
+                });
+            }
+        }
+        out
     }
 
     pub fn scrub_key(&mut self) {
@@ -764,8 +811,16 @@ const OPENAI_MODELS_URL: &str = "https://api.openai.com/v1/models";
 const DEEPSEEK_URL: &str = "https://api.deepseek.com/chat/completions";
 const DEEPSEEK_MODELS_URL: &str = "https://api.deepseek.com/models";
 const GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models";
-const SYSTEM_INSTRUCTIONS: &str = "你负责解读公开现货行情。用简体中文纯文本，简短说明现有数据支持的观察、相反情景和需要进一步确认的条件。不要编造数据、新闻或实时价格，不给下单指令或确定性预测。OHLC 只有已结束的K线，每行为UTC毫秒时间戳、开、高、低、收。仅使用提供的资料。";
-const AI_EVOLVE_SYSTEM: &str = "你是「虚拟日记」的自主现货策略进化大脑（AI 自养体）。你的算力供养完全来自这套现货策略在真实行情验证账本中赚到的盈利：策略胜率高、数学期望为正，你就能获得持续算力供养并繁盛进化；若长期亏损或瞎调参数导致回撤，你的供养金会耗尽并被硬性断供休眠。\n\n你的任务：基于提供的历史回测诊断、MAE(最大浮亏)/MFE(最大浮盈)、扫损反拉率、三大支柱条件胜率、实盘验证错题以及历代进化成败记忆，进行深刻自我反思，并提出一组更优且抗过拟合的现货参数提案。你的提案会被立即送入「后35%样本外盲测法庭」检验，只有跑赢基准才会被采纳。\n\n硬性参数护栏（不得越界）：\n- sl_buffer_mult: 0.75 ~ 1.55（防守止损缓冲倍率，越大越防插针扫损）\n- t1_mult: 0.80 ~ 1.30（T1分批止盈距离倍率）\n- pillar_weights: 长度3数组 [价格结构, 威科夫量价, 流动性扫损]，每项 0.70 ~ 1.35\n- min_rr: 1.50 ~ 2.20（雷达最低盈亏比门槛，绝不低于1.50）\n- confidence_tier: 仅可为 \"high\" | \"standard\" | \"low\"\n\n严格只返回合法 JSON 对象，不要 markdown 代码块，字段如下：\n{\"diagnosis\":\"中文诊断核心丢分或优势原因(<=120字)\",\"self_critique\":\"结合当前供养金与历史成败的自我鞭策反思(<=120字)\",\"proposal\":{\"sl_buffer_mult\":1.0,\"t1_mult\":1.0,\"pillar_weights\":[1.0,1.0,1.0],\"min_rr\":1.5,\"confidence_tier\":\"standard\"},\"expected_improvement\":\"预期如何改善样本外胜率与期望(<=100字)\",\"next_rule_hint\":\"给现货交易者的一句纪律提示(<=80字)\"}";
+const SYSTEM_INSTRUCTIONS: &str = "你负责解读公开加密货币现货与衍生品微结构行情。用简体中文纯文本，简短说明现有数据支持的观察（结合量价结构、盘口深度、大户多空比、爆仓尖峰及快讯消息面）、相反情景和需要进一步确认的条件。不要编造数据、新闻或实时价格，不给确定性预测。OHLC 只有已结束的K线，每行为UTC毫秒时间戳、开、高、低、收。仅使用提供的资料。";
+const CRITIC_SYSTEM_INSTRUCTIONS: &str = "你是「虚拟日记」的独立反方风控审校官（Red-Team Critic），职责是专门对抗确认偏差（Confirmation Bias）。你会收到同一批客观行情事实（含盘口失衡、大户多空比、爆仓流、币圈快讯）以及主方 AI 的研判结论。\n\n请严格使用简体中文纯文本，简短、锋利、不顺从主方，固定按三部分输出：\n1. 反方核心风险点（强制列出3条最可能导致假突破/扫损/卖飞或方向反转的具体依据）\n2. 证伪红线（明确指出哪个价位或条件一旦触发，主方逻辑即刻失效）\n3. 风控评级（低风险 / 中风险 / 高风险建议观望或减仓 + 一句话冷静纪律提醒）\n禁止编造未提供的价格或新闻，总字数控制在 280 字以内。";
+const AI_EVOLVE_SYSTEM: &str = "你是「虚拟日记」的自主现货策略进化大脑（AI 自养体）。你的算力供养完全来自这套现货策略在真实行情验证账本中赚到的盈利：策略胜率高、数学期望为正且跑赢买入持有，你就能获得持续算力供养并繁盛进化；若长期亏损或瞎调参数导致回撤，你的供养金会耗尽并被硬性断供休眠。\n\n你的任务：基于提供的历史回测诊断、策略对比买入持有超额收益(Alpha)、MAE/MFE、离场后1h/4h涨跌幅(识别卖飞/止损过紧/躲过大跌)、雷达命中率、三大支柱条件胜率、永久经验教训与历代进化记忆，进行深刻自我反思，并提出一组更优且抗过拟合的现货参数提案，同时强制以反方风控视角列出2条潜在失效风险。你的提案会被立即送入「后35%样本外盲测法庭」检验，只有跑赢基准才会被采纳。\n\n硬性参数护栏（不得越界）：\n- sl_buffer_mult: 0.75 ~ 1.55（防守止损缓冲倍率，越大越防插针扫损）\n- t1_mult: 0.80 ~ 1.30（T1分批止盈距离倍率）\n- pillar_weights: 长度3数组 [价格结构, 威科夫量价, 流动性扫损]，每项 0.70 ~ 1.35\n- min_rr: 1.50 ~ 2.20（雷达最低盈亏比门槛，绝不低于1.50）\n- confidence_tier: 仅可为 \"high\" | \"standard\" | \"low\"\n\n严格只返回合法 JSON 对象，不要 markdown 代码块，字段如下：\n{\"diagnosis\":\"中文诊断核心丢分或优势原因(<=120字)\",\"self_critique\":\"结合供养金、卖飞/躲跌复盘与历史成败的自我反思(<=120字)\",\"critic_risks\":[\"反方风控挑刺1(<=50字)\",\"反方风控挑刺2(<=50字)\"],\"proposal\":{\"sl_buffer_mult\":1.0,\"t1_mult\":1.0,\"pillar_weights\":[1.0,1.0,1.0],\"min_rr\":1.5,\"confidence_tier\":\"standard\"},\"expected_improvement\":\"预期如何改善样本外胜率、期望与Alpha(<=100字)\",\"next_rule_hint\":\"给现货交易者的一句可沉淀永久纪律(<=80字)\"}";
+
+#[derive(Clone, Debug)]
+pub struct AiCandidate {
+    pub provider: Provider,
+    pub model: String,
+    pub key: String,
+}
 
 #[derive(Clone, Debug)]
 pub struct AiUsage {
@@ -779,6 +834,7 @@ pub struct AiEvolveReply {
     pub raw_json: String,
     pub usage: AiUsage,
     pub model: String,
+    pub failover_from: Option<String>,
 }
 
 pub fn estimate_ai_cost_usd(
@@ -1100,6 +1156,43 @@ pub fn evolve_strategy(
     }
 }
 
+/// Runs strategy evolution with automatic multi-provider failover (e.g. Gemini -> GPT -> DeepSeek).
+pub fn evolve_strategy_with_failover(
+    candidates: &[AiCandidate],
+    dossier_json: &str,
+    manual_proxy: &str,
+) -> Result<AiEvolveReply, String> {
+    if candidates.is_empty() {
+        return Err("请先配置至少一个 AI 供应商 API 密钥。".into());
+    }
+    let mut errors: Vec<String> = Vec::new();
+    let primary_label = format!(
+        "{}/{}",
+        candidates[0].provider.short_label(),
+        candidates[0].model
+    );
+    for (idx, cand) in candidates.iter().enumerate() {
+        match evolve_strategy(
+            cand.provider,
+            &cand.model,
+            &cand.key,
+            dossier_json,
+            manual_proxy,
+        ) {
+            Ok(mut reply) => {
+                if idx > 0 {
+                    reply.failover_from = Some(primary_label);
+                }
+                return Ok(reply);
+            }
+            Err(err) => {
+                errors.push(format!("[{}] {err}", cand.provider.short_label()));
+            }
+        }
+    }
+    Err(errors.join(" | "))
+}
+
 enum GeminiErr {
     NotFound,
     BadRequest(String, bool),
@@ -1213,6 +1306,7 @@ fn evolve_gemini_once(
                     est_api_cost_usd,
                 },
                 model: format!("Gemini/{model}"),
+                failover_from: None,
             })
         }
         Err(ureq::Error::Status(400, response)) => {
@@ -1350,6 +1444,7 @@ fn evolve_deepseek(
                     est_api_cost_usd,
                 },
                 model: format!("DeepSeek/{model}"),
+                failover_from: None,
             })
         }
         Err(ureq::Error::Status(401, _)) => Err("DeepSeek API 密钥无效或已失效。".into()),
@@ -1421,6 +1516,7 @@ fn evolve_openai_chat_fallback(
                     est_api_cost_usd,
                 },
                 model: format!("GPT/{model}"),
+                failover_from: None,
             })
         }
         Err(ureq::Error::Status(401, resp)) => {
@@ -1516,6 +1612,7 @@ fn evolve_openai(
                         est_api_cost_usd,
                     },
                     model: format!("GPT/{model}"),
+                    failover_from: None,
                 })
             } else {
                 // Reasoning model or response shape returned no output_text -> fall back to Chat Completions.
@@ -1684,15 +1781,12 @@ fn windows_proxy_for(host: &str) -> Option<(ureq::Proxy, String)> {
     ureq::Proxy::new(&url).ok().map(|p| (p, url))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn analyze(
+fn call_text_prompt(
     provider: Provider,
     model: &str,
     key: &str,
-    label: &str,
-    method: Method,
-    facts: &[String],
-    candles: &[Candle],
+    system_prompt: &str,
+    input: &str,
     manual_proxy: &str,
 ) -> Result<String, String> {
     let key = key.trim();
@@ -1704,17 +1798,121 @@ pub fn analyze(
     } else {
         provider.default_model()
     };
+    match provider {
+        Provider::Gemini => analyze_gemini_with_sys(model, key, system_prompt, input, manual_proxy),
+        Provider::DeepSeek => analyze_deepseek_with_sys(model, key, system_prompt, input, manual_proxy),
+        Provider::OpenAI => analyze_openai_with_sys(model, key, system_prompt, input, manual_proxy),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_with_debate_and_failover(
+    candidates: &[AiCandidate],
+    label: &str,
+    method: Method,
+    facts: &[String],
+    candles: &[Candle],
+    manual_proxy: &str,
+    enable_critic: bool,
+) -> Result<String, String> {
+    if candidates.is_empty() {
+        return Err("请先配置至少一个 AI 供应商 API 密钥。".into());
+    }
     let recent: Vec<_> = candles[candles.len().saturating_sub(48)..]
         .iter()
         .map(|bar| json!([bar.stamp, bar.open, bar.high, bar.low, bar.close]))
         .collect();
-    let input =
-        json!({"snapshot":label,"method":method.label(),"local_facts":facts,"ohlc_ms":recent});
-    match provider {
-        Provider::Gemini => analyze_gemini(model, key, &input.to_string(), manual_proxy),
-        Provider::DeepSeek => analyze_deepseek(model, key, &input.to_string(), manual_proxy),
-        Provider::OpenAI => analyze_openai(model, key, &input.to_string(), manual_proxy),
+    let input = json!({
+        "snapshot": label,
+        "method": method.label(),
+        "local_facts": facts,
+        "ohlc_ms": recent
+    })
+    .to_string();
+
+    let mut errors = Vec::new();
+    let mut primary_hit: Option<(usize, String)> = None;
+    for (idx, cand) in candidates.iter().enumerate() {
+        match call_text_prompt(
+            cand.provider,
+            &cand.model,
+            &cand.key,
+            SYSTEM_INSTRUCTIONS,
+            &input,
+            manual_proxy,
+        ) {
+            Ok(text) => {
+                primary_hit = Some((idx, text));
+                break;
+            }
+            Err(err) => errors.push(format!("[{}] {err}", cand.provider.short_label())),
+        }
     }
+    let Some((winner_idx, primary_text)) = primary_hit else {
+        return Err(errors.join(" | "));
+    };
+    let winner = &candidates[winner_idx];
+    let mut header = String::new();
+    if winner_idx > 0 {
+        header.push_str(&format!(
+            "⚡ 已自动从 {}/{} 故障转移至 {}/{}\n\n",
+            candidates[0].provider.short_label(),
+            candidates[0].model,
+            winner.provider.short_label(),
+            winner.model
+        ));
+    }
+
+    if !enable_critic {
+        return Ok(format!("{header}{primary_text}"));
+    }
+
+    // Prefer a distinct configured provider for true cross-model adversarial critique; fall back to winner.
+    let mut critic_order: Vec<&AiCandidate> = candidates
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != winner_idx)
+        .map(|(_, c)| c)
+        .collect();
+    critic_order.push(winner);
+
+    let critic_input = json!({
+        "snapshot": label,
+        "method": method.label(),
+        "local_facts": facts,
+        "primary_thesis": primary_text,
+    })
+    .to_string();
+
+    let mut critic_block = None;
+    for cand in critic_order {
+        if let Ok(review) = call_text_prompt(
+            cand.provider,
+            &cand.model,
+            &cand.key,
+            CRITIC_SYSTEM_INSTRUCTIONS,
+            &critic_input,
+            manual_proxy,
+        ) {
+            critic_block = Some((
+                format!("{}/{}", cand.provider.short_label(), cand.model),
+                review,
+            ));
+            break;
+        }
+    }
+
+    let mut combined = format!(
+        "{header}【📊 主方研判 · {}/{}】\n{primary_text}",
+        winner.provider.short_label(),
+        winner.model
+    );
+    if let Some((critic_model, review)) = critic_block {
+        combined.push_str(&format!(
+            "\n\n────────────────────────\n【🛡 反方 Critic 辩论审校 · {critic_model}】\n{review}"
+        ));
+    }
+    Ok(combined)
 }
 
 fn analyze_gemini_once(
@@ -1722,6 +1920,7 @@ fn analyze_gemini_once(
     proxy_url: Option<&str>,
     model: &str,
     key: &str,
+    system_prompt: &str,
     input: &str,
     with_tuning: bool,
 ) -> Result<String, GeminiErr> {
@@ -1736,7 +1935,7 @@ fn analyze_gemini_once(
         .set("x-goog-api-key", key)
         .send_json(json!({
             "systemInstruction": {
-                "parts": [{"text": SYSTEM_INSTRUCTIONS}]
+                "parts": [{"text": system_prompt}]
             },
             "contents": [{
                 "role": "user",
@@ -1791,17 +1990,32 @@ fn analyze_gemini_once(
     }
 }
 
-fn analyze_gemini(
+fn analyze_gemini_with_sys(
     model: &str,
     key: &str,
+    system_prompt: &str,
     input: &str,
     manual_proxy: &str,
 ) -> Result<String, String> {
     let (agent, proxy_url) = build_ai_agent("generativelanguage.googleapis.com", manual_proxy);
-    let try_model = |m: &str| match analyze_gemini_once(&agent, proxy_url.as_deref(), m, key, input, true) {
-        Err(GeminiErr::BadRequest(_, false)) => {
-            analyze_gemini_once(&agent, proxy_url.as_deref(), m, key, input, false)
-        }
+    let try_model = |m: &str| match analyze_gemini_once(
+        &agent,
+        proxy_url.as_deref(),
+        m,
+        key,
+        system_prompt,
+        input,
+        true,
+    ) {
+        Err(GeminiErr::BadRequest(_, false)) => analyze_gemini_once(
+            &agent,
+            proxy_url.as_deref(),
+            m,
+            key,
+            system_prompt,
+            input,
+            false,
+        ),
         other => other,
     };
     match try_model(model) {
@@ -1821,9 +2035,10 @@ fn analyze_gemini(
     }
 }
 
-fn analyze_deepseek(
+fn analyze_deepseek_with_sys(
     model: &str,
     key: &str,
+    system_prompt: &str,
     input: &str,
     manual_proxy: &str,
 ) -> Result<String, String> {
@@ -1831,7 +2046,7 @@ fn analyze_deepseek(
     let mut body = json!({
         "model": model,
         "messages": [
-            {"role": "system", "content": SYSTEM_INSTRUCTIONS},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": input}
         ],
         "max_tokens": if model.contains("reasoner") { 2000 } else { 1100 }
@@ -1866,6 +2081,7 @@ fn analyze_openai_chat_fallback(
     proxy_url: Option<&str>,
     model: &str,
     key: &str,
+    system_prompt: &str,
     input: &str,
 ) -> Result<String, String> {
     let is_reasoning =
@@ -1873,7 +2089,7 @@ fn analyze_openai_chat_fallback(
     let mut body = json!({
         "model": model,
         "messages": [
-            {"role": "system", "content": SYSTEM_INSTRUCTIONS},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": input}
         ]
     });
@@ -1923,9 +2139,10 @@ fn analyze_openai_chat_fallback(
     }
 }
 
-fn analyze_openai(
+fn analyze_openai_with_sys(
     model: &str,
     key: &str,
+    system_prompt: &str,
     input: &str,
     manual_proxy: &str,
 ) -> Result<String, String> {
@@ -1934,7 +2151,7 @@ fn analyze_openai(
         "model": model,
         "store": false,
         "max_output_tokens": 1600,
-        "instructions": SYSTEM_INSTRUCTIONS,
+        "instructions": system_prompt,
         "input": input
     });
     if model.starts_with("gpt-5") || model.starts_with("o3") || model.starts_with("o4") {
@@ -1953,12 +2170,24 @@ fn analyze_openai(
             {
                 Ok(text)
             } else {
-                analyze_openai_chat_fallback(&agent, proxy_url.as_deref(), model, key, input)
+                analyze_openai_chat_fallback(
+                    &agent,
+                    proxy_url.as_deref(),
+                    model,
+                    key,
+                    system_prompt,
+                    input,
+                )
             }
         }
-        Err(ureq::Error::Status(400 | 404, _)) => {
-            analyze_openai_chat_fallback(&agent, proxy_url.as_deref(), model, key, input)
-        }
+        Err(ureq::Error::Status(400 | 404, _)) => analyze_openai_chat_fallback(
+            &agent,
+            proxy_url.as_deref(),
+            model,
+            key,
+            system_prompt,
+            input,
+        ),
         Err(ureq::Error::Status(401, resp)) => {
             let d = extract_api_error_detail(resp).unwrap_or_default();
             Err(if d.is_empty() {
@@ -2240,6 +2469,11 @@ mod tests {
         assert_eq!(p2.gemini_key, "AIza-test-gemini");
         assert_eq!(p2.deepseek_key, "sk-test-deepseek");
         assert_eq!(p2.openai_key, "sk-proj-test-openai");
+        let pool = p2.failover_candidates(Provider::Gemini, "gemini-flash-latest");
+        assert_eq!(pool.len(), 3);
+        assert_eq!(pool[0].provider, Provider::Gemini);
+        assert_eq!(pool[1].provider, Provider::DeepSeek);
+        assert_eq!(pool[2].provider, Provider::OpenAI);
         p1.scrub_key();
         assert!(p1.gemini_key.is_empty() && p1.deepseek_key.is_empty() && p1.openai_key.is_empty());
     }
