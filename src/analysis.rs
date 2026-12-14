@@ -959,7 +959,11 @@ fn format_transport_error(provider: &str, proxy_url: Option<&str>, err: &ureq::T
         ureq::ErrorKind::ProxyConnect => "代理握手失败",
         ureq::ErrorKind::Io => {
             let msg = err.to_string().to_ascii_lowercase();
-            if msg.contains("timed out") || msg.contains("timeout") {
+            if msg.contains("timed out")
+                || msg.contains("timeout")
+                || msg.contains("10060")
+                || msg.contains("没有正确答复")
+            {
                 "请求超时（思考模型耗时较长或代理节点响应慢）"
             } else {
                 "网络传输中断"
@@ -1102,22 +1106,77 @@ enum GeminiErr {
     Other(String),
 }
 
+fn parse_gemini_sse<R: std::io::BufRead>(reader: R) -> Result<(String, Option<(u64, u64)>), String> {
+    let mut combined = String::new();
+    let mut usage: Option<(u64, u64)> = None;
+    for line in reader.lines() {
+        let line = line.map_err(|e| format!("读取 Gemini 流式响应中断：{e}"))?;
+        let trimmed = line.trim();
+        let Some(payload) = trimmed.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = payload.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(payload) else {
+            continue;
+        };
+        if let Some(parts) = value["candidates"]
+            .as_array()
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("content"))
+            .and_then(|c| c.get("parts"))
+            .and_then(Value::as_array)
+        {
+            for part in parts {
+                if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    combined.push_str(text);
+                }
+            }
+        }
+        let um = &value["usageMetadata"];
+        if let (Some(pt), Some(ot)) = (
+            um["promptTokenCount"].as_u64(),
+            um["candidatesTokenCount"].as_u64(),
+        ) {
+            usage = Some((pt, ot));
+        } else if let Some(pt) = um["promptTokenCount"].as_u64() {
+            let prev_ot = usage.map(|(_, o)| o).unwrap_or(0);
+            usage = Some((pt, prev_ot));
+        }
+    }
+    let out = combined.trim().to_owned();
+    if out.is_empty() {
+        return Err(
+            "Gemini 未返回有效内容（可能被安全过滤或思考额度耗尽）。".into(),
+        );
+    }
+    Ok((out, usage))
+}
+
 fn evolve_gemini_once(
     agent: &ureq::Agent,
     proxy_url: Option<&str>,
     model: &str,
     key: &str,
     dossier_json: &str,
-    with_temp: bool,
+    with_tuning: bool,
 ) -> Result<AiEvolveReply, GeminiErr> {
-    let url = format!("{GEMINI_BASE_URL}/{model}:generateContent");
-    // Give Gemini 2.5 / 3 thinking models plenty of token headroom (4096) so internal thoughts never truncate JSON.
+    // Use SSE streaming (`:streamGenerateContent?alt=sse`) so Google returns the HTTP status line
+    // within ~1s and streams incremental chunks instead of leaving proxies idle during thinking
+    // (which causes Windows WSAETIMEDOUT / os error 10060 on non-streaming `:generateContent`).
+    let url = format!("{GEMINI_BASE_URL}/{model}:streamGenerateContent?alt=sse");
     let mut gen_cfg = json!({
         "maxOutputTokens": 4096,
         "responseMimeType": "application/json"
     });
-    if with_temp {
+    if with_tuning {
         gen_cfg["temperature"] = json!(0.25);
+        gen_cfg["thinkingConfig"] = json!({"thinkingBudget": 1024});
     }
     let result = agent
         .post(&url)
@@ -1134,17 +1193,15 @@ fn evolve_gemini_once(
         }));
     match result {
         Ok(response) => {
-            let value = response
-                .into_json::<Value>()
-                .map_err(|_| GeminiErr::Other("Gemini 返回内容解析失败。".into()))?;
-            let text = gemini_response_text(&value)
-                .ok_or_else(|| GeminiErr::Other("Gemini 未返回结构化策略提案（可能被安全过滤或思考耗时过长）。".into()))?;
-            let um = &value["usageMetadata"];
-            let prompt_tokens = um["promptTokenCount"]
-                .as_u64()
+            let reader = std::io::BufReader::new(response.into_reader());
+            let (text, usage) = parse_gemini_sse(reader).map_err(GeminiErr::Other)?;
+            let prompt_tokens = usage
+                .map(|(p, _)| p)
+                .filter(|&p| p > 0)
                 .unwrap_or_else(|| (dossier_json.len() as u64 / 3).max(200));
-            let output_tokens = um["candidatesTokenCount"]
-                .as_u64()
+            let output_tokens = usage
+                .map(|(_, o)| o)
+                .filter(|&o| o > 0)
                 .unwrap_or_else(|| (text.len() as u64 / 3).max(120));
             let est_api_cost_usd =
                 estimate_ai_cost_usd(Provider::Gemini, model, prompt_tokens, output_tokens);
@@ -1516,8 +1573,8 @@ fn evolve_openai(
 fn build_ai_agent(host: &str, manual_proxy: &str) -> (ureq::Agent, Option<String>) {
     let builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(15))
-        .timeout_read(Duration::from_secs(90))
-        .timeout(Duration::from_secs(95))
+        .timeout_read(Duration::from_secs(120))
+        .timeout(Duration::from_secs(150))
         .redirects(0)
         .https_only(true);
     #[cfg(windows)]
@@ -1666,12 +1723,13 @@ fn analyze_gemini_once(
     model: &str,
     key: &str,
     input: &str,
-    with_temp: bool,
+    with_tuning: bool,
 ) -> Result<String, GeminiErr> {
-    let url = format!("{GEMINI_BASE_URL}/{model}:generateContent");
+    let url = format!("{GEMINI_BASE_URL}/{model}:streamGenerateContent?alt=sse");
     let mut gen_cfg = json!({"maxOutputTokens": 2048});
-    if with_temp {
+    if with_tuning {
         gen_cfg["temperature"] = json!(0.3);
+        gen_cfg["thinkingConfig"] = json!({"thinkingBudget": 512});
     }
     let result = agent
         .post(&url)
@@ -1687,11 +1745,12 @@ fn analyze_gemini_once(
             "generationConfig": gen_cfg
         }));
     match result {
-        Ok(response) => response
-            .into_json::<Value>()
-            .ok()
-            .and_then(|value| gemini_response_text(&value))
-            .ok_or_else(|| GeminiErr::Other("Gemini 未返回可显示的解读。".into())),
+        Ok(response) => {
+            let reader = std::io::BufReader::new(response.into_reader());
+            parse_gemini_sse(reader)
+                .map(|(text, _)| text)
+                .map_err(GeminiErr::Other)
+        }
         Err(ureq::Error::Status(400, response)) => {
             let bad_key = response
                 .into_json::<Value>()
@@ -1942,6 +2001,7 @@ fn analyze_openai(
     }
 }
 
+#[cfg(test)]
 fn gemini_response_text(value: &Value) -> Option<String> {
     let text = value["candidates"]
         .as_array()?
@@ -2089,6 +2149,17 @@ mod tests {
             Some("当前区间震荡，等待放量突破。")
         );
         assert!(gemini_response_text(&json!({"candidates": []})).is_none());
+        // Gemini SSE stream parser filters thought chunks, joins visible text, and keeps usageMetadata.
+        let sse_sample = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"thinking...\",\"thought\":true}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"{\\\"diagnosis\\\":\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\\\"ok\\\"}\"}]}}],\"usageMetadata\":{\"promptTokenCount\":320,\"candidatesTokenCount\":85}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (sse_txt, sse_usage) =
+            parse_gemini_sse(std::io::Cursor::new(sse_sample.as_bytes())).expect("sse parse");
+        assert_eq!(sse_txt, "{\"diagnosis\":\"ok\"}");
+        assert_eq!(sse_usage, Some((320, 85)));
         // DeepSeek Chat Completions parser extracts final JSON/content and skips reasoning_content cleanly.
         assert_eq!(
             chat_completion_text(&json!({
