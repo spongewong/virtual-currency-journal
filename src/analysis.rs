@@ -70,6 +70,7 @@ impl Provider {
         match self {
             Self::Gemini => &[
                 "gemini-flash-latest",
+                GEMINI_LITE,
                 "gemini-pro-latest",
                 "gemini-2.5-flash",
                 "gemini-2.5-pro",
@@ -945,6 +946,30 @@ fn extract_api_error_detail(response: ureq::Response) -> Option<String> {
     (!clean.is_empty()).then(|| clean.to_owned())
 }
 
+fn request_rejection(detail: &str) -> Option<&'static str> {
+    let msg = detail.to_ascii_lowercase();
+    if ["location is not supported", "not available in your country", "unsupported_country_region_territory"]
+        .iter().any(|part| msg.contains(part))
+    {
+        Some("当前网络所在地区不支持此服务，请核对服务可用范围。无法据此判定密钥失效。")
+    } else if ["api_key_invalid", "api key not valid", "invalid api key", "api key expired",
+               "incorrect api key", "invalid_api_key", "api key has expired"]
+        .iter().any(|part| msg.contains(part))
+    {
+        Some("API 密钥无效或已过期，请检查密钥。")
+    } else {
+        None
+    }
+}
+
+fn gemini_bad_request(response: ureq::Response) -> GeminiErr {
+    let detail = extract_api_error_detail(response).unwrap_or_default();
+    match request_rejection(&detail) {
+        Some(reason) => GeminiErr::BadRequest(format!("Gemini {reason}"), true),
+        None => GeminiErr::BadRequest(format!("Gemini 拒绝了请求参数。{detail}"), false),
+    }
+}
+
 fn format_transport_error(provider: &str, proxy_url: Option<&str>, err: &ureq::Transport) -> String {
     let proxy_note = match proxy_url {
         Some(p) => format!("当前代理：{p}"),
@@ -964,7 +989,7 @@ fn format_transport_error(provider: &str, proxy_url: Option<&str>, err: &ureq::T
                 || msg.contains("10060")
                 || msg.contains("没有正确答复")
             {
-                "请求超时（思考模型耗时较长或代理节点响应慢）"
+                "网络请求超时，未收到完整响应，无法判断密钥状态"
             } else {
                 "网络传输中断"
             }
@@ -1027,16 +1052,21 @@ pub fn test_connection(
                     })
                     .unwrap_or_default();
                 Ok(format!(
-                    "✓ Gemini 连接成功（密钥有效 · {proxy_desc} · 延迟 {ms}ms{extra}）"
+                    "✓ Gemini 模型列表可用（未测试生成 · {proxy_desc} · 延迟 {ms}ms{extra}）"
                 ))
             } else {
                 Ok(format!(
-                    "✓ {} 连接成功（密钥有效 · {proxy_desc} · 延迟 {ms}ms）",
+                    "✓ {} 模型列表可用（未测试生成 · {proxy_desc} · 延迟 {ms}ms）",
                     provider.short_label()
                 ))
             }
         }
-        Err(ureq::Error::Status(400 | 401, resp)) => {
+        Err(ureq::Error::Status(400, resp)) => {
+            let detail = extract_api_error_detail(resp).unwrap_or_default();
+            let reason = request_rejection(&detail).unwrap_or("HTTP 400，请核对服务配置和请求参数。");
+            Err(format!("{} {reason}（{proxy_desc}）", provider.short_label()))
+        }
+        Err(ureq::Error::Status(401, resp)) => {
             let detail = extract_api_error_detail(resp).unwrap_or_default();
             Err(if detail.is_empty() {
                 format!("{} API 密钥无效或被拒绝（{proxy_desc}）。", provider.short_label())
@@ -1100,10 +1130,48 @@ pub fn evolve_strategy(
     }
 }
 
+const GEMINI_LITE: &str = "gemini-flash-lite-latest";
+
 enum GeminiErr {
+    Temporary(String),
     NotFound,
     BadRequest(String, bool),
     Other(String),
+}
+
+fn gemini_transport(proxy: Option<&str>, t: ureq::Transport) -> GeminiErr {
+    let msg = format_transport_error("Gemini", proxy, &t);
+    let raw = t.to_string().to_ascii_lowercase();
+    if t.kind() == ureq::ErrorKind::Io
+        && ["timed out", "timeout", "10060", "没有正确答复"].iter().any(|p| raw.contains(p))
+    {
+        GeminiErr::Temporary(msg)
+    } else {
+        GeminiErr::Other(msg)
+    }
+}
+
+// Only retry before the response body starts. Never send a dossier to another provider.
+fn gemini_request<T>(
+    model: &str,
+    call: impl Fn(&str) -> Result<T, GeminiErr>,
+    discover: impl FnOnce() -> Vec<String>,
+) -> Result<(T, String), String> {
+    let choices = match call(model) {
+        Ok(v) => return Ok((v, model.to_owned())),
+        Err(GeminiErr::Temporary(_)) if model != GEMINI_LITE => vec![GEMINI_LITE.to_owned()],
+        Err(GeminiErr::NotFound) => discover().into_iter().filter(|m| m != model).take(2).collect(),
+        Err(GeminiErr::Temporary(msg) | GeminiErr::Other(msg) | GeminiErr::BadRequest(msg, _)) => return Err(msg),
+    };
+    for name in choices {
+        match call(&name) {
+            Ok(v) => return Ok((v, name)),
+            Err(GeminiErr::NotFound) => continue,
+            Err(GeminiErr::Temporary(msg) | GeminiErr::Other(msg) | GeminiErr::BadRequest(msg, _)) =>
+                return Err(format!("Gemini 备用模型 {name} 请求失败。{msg}")),
+        }
+    }
+    Err("Gemini 当前模型或备用模型不可用，请检查模型访问权限。".into())
 }
 
 fn parse_gemini_sse<R: std::io::BufRead>(reader: R) -> Result<(String, Option<(u64, u64)>), String> {
@@ -1215,24 +1283,10 @@ fn evolve_gemini_once(
                 model: format!("Gemini/{model}"),
             })
         }
-        Err(ureq::Error::Status(400, response)) => {
-            let raw_detail = extract_api_error_detail(response).unwrap_or_default();
-            let low = raw_detail.to_ascii_lowercase();
-            let bad_key = low.contains("api key") || low.contains("api_key_invalid");
-            let region_blocked = low.contains("location is not supported") || low.contains("not available in your country");
-            Err(GeminiErr::BadRequest(
-                if bad_key {
-                    format!("Gemini API 密钥无效或已失效：{raw_detail}")
-                } else if region_blocked {
-                    format!("Gemini 当前代理节点所在地区受限（请切换美/日/新等节点）：{raw_detail}")
-                } else if !raw_detail.is_empty() {
-                    format!("Gemini 拒绝了请求参数：{raw_detail}")
-                } else {
-                    "Gemini 拒绝了策略进化请求参数，请稍后重试。".into()
-                },
-                bad_key || region_blocked,
-            ))
-        }
+        Err(ureq::Error::Status(code @ (502..=504), _)) => Err(GeminiErr::Temporary(
+            format!("Gemini 服务暂时不可用（HTTP {code}），请稍后再试。"),
+        )),
+        Err(ureq::Error::Status(400, response)) => Err(gemini_bad_request(response)),
         Err(ureq::Error::Status(401, resp)) => {
             let detail = extract_api_error_detail(resp).unwrap_or_default();
             Err(GeminiErr::Other(if detail.is_empty() {
@@ -1267,7 +1321,7 @@ fn evolve_gemini_once(
             }))
         }
         Err(ureq::Error::Transport(t)) => {
-            Err(GeminiErr::Other(format_transport_error("Gemini", proxy_url, &t)))
+            Err(gemini_transport(proxy_url, t))
         }
     }
 }
@@ -1285,22 +1339,10 @@ fn evolve_gemini(
         }
         other => other,
     };
-    match try_model(model) {
-        Ok(reply) => Ok(reply),
-        Err(GeminiErr::NotFound) => {
-            // Self-heal retired/404 model IDs via live `/v1beta/models` discovery!
-            let live = fetch_live_gemini_models(&agent, key, model.contains("pro"));
-            for candidate in live.into_iter().filter(|m| m != model).take(2) {
-                match try_model(&candidate) {
-                    Ok(reply) => return Ok(reply),
-                    Err(GeminiErr::NotFound) => continue,
-                    Err(GeminiErr::BadRequest(msg, _) | GeminiErr::Other(msg)) => return Err(msg),
-                }
-            }
-            Err("当前 Gemini 模型已下线且未在账户中发现可用的 generateContent 模型，请检查 API 权限或切换 DeepSeek / GPT。".into())
-        }
-        Err(GeminiErr::BadRequest(msg, _) | GeminiErr::Other(msg)) => Err(msg),
-    }
+    gemini_request(model, try_model, || {
+        fetch_live_gemini_models(&agent, key, model.contains("pro"))
+    })
+    .map(|(reply, _)| reply)
 }
 
 fn evolve_deepseek(
@@ -1751,27 +1793,10 @@ fn analyze_gemini_once(
                 .map(|(text, _)| text)
                 .map_err(GeminiErr::Other)
         }
-        Err(ureq::Error::Status(400, response)) => {
-            let bad_key = response
-                .into_json::<Value>()
-                .ok()
-                .is_some_and(|v| {
-                    v["error"]["details"]
-                        .as_array()
-                        .is_some_and(|d| d.iter().any(|item| item["reason"] == "API_KEY_INVALID"))
-                        || v["error"]["message"]
-                            .as_str()
-                            .is_some_and(|m| m.to_ascii_lowercase().contains("api key"))
-                });
-            Err(GeminiErr::BadRequest(
-                if bad_key {
-                    "Gemini API 密钥无效或已失效。".into()
-                } else {
-                    "Gemini 拒绝了请求参数，请稍后重试。".into()
-                },
-                bad_key,
-            ))
-        }
+        Err(ureq::Error::Status(code @ (502..=504), _)) => Err(GeminiErr::Temporary(
+            format!("Gemini 服务暂时不可用（HTTP {code}），请稍后再试。"),
+        )),
+        Err(ureq::Error::Status(400, response)) => Err(gemini_bad_request(response)),
         Err(ureq::Error::Status(401, _)) => {
             Err(GeminiErr::Other("Gemini API 密钥无效或已失效。".into()))
         }
@@ -1786,7 +1811,7 @@ fn analyze_gemini_once(
             Err(GeminiErr::Other(format!("Gemini 接口返回 HTTP {code}，暂时无法完成请求。")))
         }
         Err(ureq::Error::Transport(t)) => {
-            Err(GeminiErr::Other(format_transport_error("Gemini", proxy_url, &t)))
+            Err(gemini_transport(proxy_url, t))
         }
     }
 }
@@ -1804,21 +1829,12 @@ fn analyze_gemini(
         }
         other => other,
     };
-    match try_model(model) {
-        Ok(text) => Ok(text),
-        Err(GeminiErr::NotFound) => {
-            let live = fetch_live_gemini_models(&agent, key, model.contains("pro"));
-            for candidate in live.into_iter().filter(|m| m != model).take(2) {
-                match try_model(&candidate) {
-                    Ok(text) => return Ok(text),
-                    Err(GeminiErr::NotFound) => continue,
-                    Err(GeminiErr::BadRequest(msg, _) | GeminiErr::Other(msg)) => return Err(msg),
-                }
-            }
-            Err("当前 Gemini 模型已下线且未发现可用替代模型，请切换其他模型或 DeepSeek / GPT。".into())
-        }
-        Err(GeminiErr::BadRequest(msg, _) | GeminiErr::Other(msg)) => Err(msg),
-    }
+    gemini_request(model, try_model, || {
+        fetch_live_gemini_models(&agent, key, model.contains("pro"))
+    })
+    .map(|(text, actual)| {
+        if actual == model { text } else { format!("本次使用备用模型 {actual}\n{text}") }
+    })
 }
 
 fn analyze_deepseek(
@@ -2045,6 +2061,49 @@ fn response_text(value: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_temporary_failure_uses_lite_once() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let result = gemini_request("gemini-flash-latest", |name| {
+            calls.borrow_mut().push(name.to_owned());
+            if name == GEMINI_LITE { Ok(1) } else { Err(GeminiErr::Temporary("503".into())) }
+        }, || panic!("unexpected discovery"));
+        assert_eq!(result, Ok((1, GEMINI_LITE.into())));
+        assert_eq!(*calls.borrow(), ["gemini-flash-latest", GEMINI_LITE]);
+    }
+
+    #[test]
+    fn no_replay_for_auth_quota_or_partial_output() {
+        for model in ["gemini-flash-latest", GEMINI_LITE] {
+            let count = std::cell::Cell::new(0);
+            let result = gemini_request::<()>(model, |_| {
+                count.set(count.get()+1);
+                Err(GeminiErr::Other("stop".into()))
+            }, || unreachable!());
+            assert!(result.is_err());
+            assert_eq!(count.get(), 1);
+        }
+    }
+
+    #[test]
+    fn region_denial_and_bad_key_do_not_retry_generation() {
+        for (message, expected) in [
+            ("User location is not supported for the API use.", "所在地区"),
+            ("API key not valid. Please pass a valid API key.", "密钥无效"),
+        ] {
+            let body = json!({"error": {"message": message}}).to_string();
+            let reply = ureq::Response::new(400, "Bad Request", &body).unwrap();
+            assert!(matches!(gemini_bad_request(reply),
+                GeminiErr::BadRequest(msg, true) if msg.contains(expected)));
+        }
+    }
+
+    #[test]
+    fn invalid_tuning_parameter_can_retry_without_tuning() {
+        let reply = ureq::Response::new(400, "Bad Request", "unsupported thinkingBudget").unwrap();
+        assert!(matches!(gemini_bad_request(reply), GeminiErr::BadRequest(_, false)));
+    }
 
     #[test]
     fn synthesis_reports_volume_bands_and_preserves_missing_data() {
