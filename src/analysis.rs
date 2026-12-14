@@ -1581,18 +1581,19 @@ fn windows_proxy_for(host: &str) -> Option<(ureq::Proxy, String)> {
     let bypasses_host = bypass
         .split(|c: char| c == ';' || c.is_whitespace())
         .any(|entry| {
-            let entry = entry.to_ascii_lowercase();
+            let entry = entry.trim().trim_matches('"').to_ascii_lowercase();
             let hostname = entry.strip_prefix("https://").unwrap_or(&entry);
             let hostname = hostname.strip_suffix(":443").unwrap_or(hostname);
             hostname == host
                 || hostname == "*"
                 || hostname
                     .strip_prefix('*')
-                    .is_some_and(|suffix| host.ends_with(suffix))
+                    .is_some_and(|suffix| !suffix.is_empty() && host.ends_with(suffix))
         });
     if !success || bypasses_host {
         return None;
     }
+    let server = server.trim().trim_matches('"');
     let address = server
         .split(';')
         .map(str::trim)
@@ -1602,7 +1603,16 @@ fn windows_proxy_for(host: &str) -> Option<(ureq::Proxy, String)> {
                 .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
                 .map(|(_, value)| value.trim())
         })
+        .or_else(|| {
+            server.split(';').map(str::trim).find_map(|entry| {
+                entry
+                    .split_once('=')
+                    .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("http"))
+                    .map(|(_, value)| value.trim())
+            })
+        })
         .or_else(|| (!server.contains('=')).then_some(server.trim()))?;
+    let address = address.trim().trim_matches('"');
     if address.is_empty() {
         return None;
     }
@@ -1611,6 +1621,9 @@ fn windows_proxy_for(host: &str) -> Option<(ureq::Proxy, String)> {
     } else {
         format!("http://{address}")
     };
+    if url.to_ascii_lowercase().starts_with("socks") {
+        return None;
+    }
     ureq::Proxy::new(&url).ok().map(|p| (p, url))
 }
 

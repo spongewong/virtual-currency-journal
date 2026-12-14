@@ -140,9 +140,10 @@ fn parse_macos_scutil_proxy(output: &str) -> Option<String> {
     }
 }
 
-/// Detects an HTTP/HTTPS proxy URL string from environment variables or macOS system proxy settings.
-/// Uses absolute `/usr/sbin/scutil` so macOS `.app` bundles launched from Finder (without `/usr/sbin` in PATH)
-/// always detect the system proxy reliably.
+/// Detects an HTTP/HTTPS proxy URL string from environment variables or OS system proxy settings
+/// (Windows WinHTTP/IE settings & macOS `/usr/sbin/scutil`).
+/// Uses absolute `/usr/sbin/scutil` on macOS so `.app` bundles launched from Finder (without
+/// `/usr/sbin` in PATH) always detect the system proxy reliably.
 pub fn system_proxy_url() -> Option<String> {
     let from_env = [
         "HTTPS_PROXY",
@@ -173,6 +174,14 @@ pub fn system_proxy_url() -> Option<String> {
     if from_env.is_some() {
         return from_env;
     }
+    #[cfg(windows)]
+    {
+        if let Some(url) = windows_system_proxy_url() {
+            if ureq::Proxy::new(&url).is_ok() {
+                return Some(url);
+            }
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         for bin in ["/usr/sbin/scutil", "scutil"] {
@@ -191,6 +200,82 @@ pub fn system_proxy_url() -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_proxy_server(server: &str) -> Option<String> {
+    let server = server.trim().trim_matches('"');
+    if server.is_empty() {
+        return None;
+    }
+    let address = server
+        .split(';')
+        .map(str::trim)
+        .find_map(|entry| {
+            entry
+                .split_once('=')
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+                .map(|(_, value)| value.trim())
+        })
+        .or_else(|| {
+            server.split(';').map(str::trim).find_map(|entry| {
+                entry
+                    .split_once('=')
+                    .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("http"))
+                    .map(|(_, value)| value.trim())
+            })
+        })
+        .or_else(|| (!server.contains('=')).then_some(server))?;
+    let address = address.trim().trim_matches('"');
+    if address.is_empty() {
+        return None;
+    }
+    let url = if address.contains("://") {
+        address.to_owned()
+    } else {
+        format!("http://{address}")
+    };
+    if url.to_ascii_lowercase().starts_with("socks") {
+        return None;
+    }
+    Some(url)
+}
+
+#[cfg(windows)]
+fn windows_system_proxy_url() -> Option<String> {
+    use windows_sys::Win32::{
+        Foundation::GlobalFree,
+        Networking::WinHttp::{
+            WinHttpGetIEProxyConfigForCurrentUser, WINHTTP_CURRENT_USER_IE_PROXY_CONFIG,
+        },
+    };
+
+    fn read_wide(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        unsafe {
+            let length = (0..).take_while(|&offset| *ptr.add(offset) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(ptr, length))
+        }
+    }
+
+    let mut config: WINHTTP_CURRENT_USER_IE_PROXY_CONFIG = unsafe { std::mem::zeroed() };
+    let success = unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut config) } != 0;
+    let server = read_wide(config.lpszProxy);
+    for ptr in [
+        config.lpszProxy,
+        config.lpszProxyBypass,
+        config.lpszAutoConfigUrl,
+    ] {
+        if !ptr.is_null() {
+            unsafe { GlobalFree(ptr.cast()) };
+        }
+    }
+    if !success {
+        return None;
+    }
+    parse_windows_proxy_server(&server)
 }
 
 /// On macOS, detects whether ONLY a SOCKS proxy is configured (without HTTP/HTTPS proxy)
@@ -1889,5 +1974,25 @@ mod tests {
         assert_eq!(parse_row(&gate, "Gate", now).unwrap().change, -2.0);
         assert_eq!(parse_row(&okx, "OKX", now).unwrap().change, 100.0);
         assert!(parse_row(&bin, "Binance", now + 61_000).is_none());
+    }
+
+    #[test]
+    fn parses_windows_proxy_server_variants() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:8800").as_deref(),
+            Some("http://127.0.0.1:8800")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7891").as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890;socks=127.0.0.1:1080").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("socks=127.0.0.1:1080"),
+            None
+        );
     }
 }
