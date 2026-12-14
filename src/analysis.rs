@@ -1,9 +1,6 @@
 use crate::{chart, market::Candle, patterns, wyckoff};
 use serde_json::{json, Value};
-use std::{
-    sync::{mpsc, OnceLock},
-    time::Duration,
-};
+use std::{sync::mpsc, time::Duration};
 use wyckoff::Bias;
 
 #[derive(Clone, Copy, Default, Eq, PartialEq, Hash)]
@@ -125,8 +122,8 @@ pub struct Panel {
     pub gemini_key: String,
     pub deepseek_key: String,
     pub openai_key: String,
-    pub pending: Option<mpsc::Receiver<Result<String, &'static str>>>,
-    pub result: Option<Result<String, &'static str>>,
+    pub pending: Option<mpsc::Receiver<Result<String, String>>>,
+    pub result: Option<Result<String, String>>,
     pub request_label: String,
 }
 
@@ -638,7 +635,10 @@ fn atr(candles: &[Candle]) -> Option<f64> {
 }
 
 const OPENAI_URL: &str = "https://api.openai.com/v1/responses";
+const OPENAI_CHAT_URL: &str = "https://api.openai.com/v1/chat/completions";
+const OPENAI_MODELS_URL: &str = "https://api.openai.com/v1/models";
 const DEEPSEEK_URL: &str = "https://api.deepseek.com/chat/completions";
+const DEEPSEEK_MODELS_URL: &str = "https://api.deepseek.com/models";
 const GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 const SYSTEM_INSTRUCTIONS: &str = "你负责解读公开现货行情。用简体中文纯文本，简短说明现有数据支持的观察、相反情景和需要进一步确认的条件。不要编造数据、新闻或实时价格，不给下单指令或确定性预测。OHLC 只有已结束的K线，每行为UTC毫秒时间戳、开、高、低、收。仅使用提供的资料。";
 const AI_EVOLVE_SYSTEM: &str = "你是「虚拟日记」的自主现货策略进化大脑（AI 自养体）。你的算力供养完全来自这套现货策略在真实行情验证账本中赚到的盈利：策略胜率高、数学期望为正，你就能获得持续算力供养并繁盛进化；若长期亏损或瞎调参数导致回撤，你的供养金会耗尽并被硬性断供休眠。\n\n你的任务：基于提供的历史回测诊断、MAE(最大浮亏)/MFE(最大浮盈)、扫损反拉率、三大支柱条件胜率、实盘验证错题以及历代进化成败记忆，进行深刻自我反思，并提出一组更优且抗过拟合的现货参数提案。你的提案会被立即送入「后35%样本外盲测法庭」检验，只有跑赢基准才会被采纳。\n\n硬性参数护栏（不得越界）：\n- sl_buffer_mult: 0.75 ~ 1.55（防守止损缓冲倍率，越大越防插针扫损）\n- t1_mult: 0.80 ~ 1.30（T1分批止盈距离倍率）\n- pillar_weights: 长度3数组 [价格结构, 威科夫量价, 流动性扫损]，每项 0.70 ~ 1.35\n- min_rr: 1.50 ~ 2.20（雷达最低盈亏比门槛，绝不低于1.50）\n- confidence_tier: 仅可为 \"high\" | \"standard\" | \"low\"\n\n严格只返回合法 JSON 对象，不要 markdown 代码块，字段如下：\n{\"diagnosis\":\"中文诊断核心丢分或优势原因(<=120字)\",\"self_critique\":\"结合当前供养金与历史成败的自我鞭策反思(<=120字)\",\"proposal\":{\"sl_buffer_mult\":1.0,\"t1_mult\":1.0,\"pillar_weights\":[1.0,1.0,1.0],\"min_rr\":1.5,\"confidence_tier\":\"standard\"},\"expected_improvement\":\"预期如何改善样本外胜率与期望(<=100字)\",\"next_rule_hint\":\"给现货交易者的一句纪律提示(<=80字)\"}";
@@ -774,9 +774,173 @@ fn parse_live_gemini_models(value: &Value, prefer_pro: bool) -> Vec<String> {
     list
 }
 
-fn fetch_live_gemini_models(key: &str, prefer_pro: bool) -> Vec<String> {
+pub fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let url = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    };
+    if url.to_ascii_lowercase().starts_with("socks") {
+        return None;
+    }
+    ureq::Proxy::new(&url).ok().map(|_| url)
+}
+
+/// Returns the currently active proxy URL that AI requests will use (manual override > env > OS proxy).
+pub fn detected_proxy_url(manual_proxy: &str) -> Option<String> {
+    normalize_proxy_url(manual_proxy).or_else(crate::market::system_proxy_url)
+}
+
+fn extract_api_error_detail(response: ureq::Response) -> Option<String> {
+    let text = response.into_string().ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let msg = serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .and_then(|v| {
+            v["error"]["message"]
+                .as_str()
+                .or_else(|| v["message"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| trimmed.to_owned());
+    let clean: String = msg
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(180)
+        .collect();
+    let clean = clean.trim();
+    (!clean.is_empty()).then(|| clean.to_owned())
+}
+
+fn format_transport_error(provider: &str, proxy_url: Option<&str>, err: &ureq::Transport) -> String {
+    let proxy_note = match proxy_url {
+        Some(p) => format!("当前代理：{p}"),
+        None => match crate::market::socks_only_proxy_detected() {
+            Some(socks) => format!("系统仅启用 SOCKS 代理({socks})，请开启 HTTP 代理或在面板手动填入 HTTP 端口"),
+            None => "当前未检测到系统 HTTP 代理/直连".into(),
+        },
+    };
+    let kind_hint = match err.kind() {
+        ureq::ErrorKind::Dns => "域名解析失败",
+        ureq::ErrorKind::ConnectionFailed => "无法建立网络连接",
+        ureq::ErrorKind::ProxyConnect => "代理握手失败",
+        ureq::ErrorKind::Io => {
+            let msg = err.to_string().to_ascii_lowercase();
+            if msg.contains("timed out") || msg.contains("timeout") {
+                "请求超时（思考模型耗时较长或代理节点响应慢）"
+            } else {
+                "网络传输中断"
+            }
+        }
+        _ => "网络连接异常",
+    };
+    format!("暂时无法连接 {provider}（{kind_hint} · {proxy_note}）：{err}")
+}
+
+/// Zero-token, zero-survival-burn connectivity & API key verification for Gemini / GPT / DeepSeek.
+pub fn test_connection(
+    provider: Provider,
+    model: &str,
+    key: &str,
+    manual_proxy: &str,
+) -> Result<String, String> {
+    let key = key.trim();
+    if key.is_empty() || key.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("请先输入有效的 API 密钥后再测试连接。".into());
+    }
+    let host = match provider {
+        Provider::Gemini => "generativelanguage.googleapis.com",
+        Provider::DeepSeek => "api.deepseek.com",
+        Provider::OpenAI => "api.openai.com",
+    };
+    let (agent, proxy_url) = build_ai_agent(host, manual_proxy);
+    let proxy_desc = proxy_url
+        .as_deref()
+        .map_or_else(|| "直连".to_owned(), |p| format!("代理 {p}"));
+    let started = std::time::Instant::now();
+    let result = match provider {
+        Provider::Gemini => agent
+            .get(&format!("{GEMINI_BASE_URL}?pageSize=30"))
+            .set("x-goog-api-key", key)
+            .call(),
+        Provider::DeepSeek => agent
+            .get(DEEPSEEK_MODELS_URL)
+            .set("Authorization", &format!("Bearer {key}"))
+            .call(),
+        Provider::OpenAI => agent
+            .get(OPENAI_MODELS_URL)
+            .set("Authorization", &format!("Bearer {key}"))
+            .call(),
+    };
+    let ms = started.elapsed().as_millis();
+    match result {
+        Ok(resp) => {
+            if provider == Provider::Gemini {
+                let extra = resp
+                    .into_json::<Value>()
+                    .ok()
+                    .map(|val| parse_live_gemini_models(&val, model.contains("pro")))
+                    .filter(|list| !list.is_empty())
+                    .map(|list| {
+                        if list.iter().any(|m| m == model) {
+                            format!(" · 模型 {model} 可用")
+                        } else {
+                            format!(" · 推荐自动切换至 {}", list[0])
+                        }
+                    })
+                    .unwrap_or_default();
+                Ok(format!(
+                    "✓ Gemini 连接成功（密钥有效 · {proxy_desc} · 延迟 {ms}ms{extra}）"
+                ))
+            } else {
+                Ok(format!(
+                    "✓ {} 连接成功（密钥有效 · {proxy_desc} · 延迟 {ms}ms）",
+                    provider.short_label()
+                ))
+            }
+        }
+        Err(ureq::Error::Status(400 | 401, resp)) => {
+            let detail = extract_api_error_detail(resp).unwrap_or_default();
+            Err(if detail.is_empty() {
+                format!("{} API 密钥无效或被拒绝（{proxy_desc}）。", provider.short_label())
+            } else {
+                format!("{} API 密钥无效或被拒绝（{proxy_desc}）：{detail}", provider.short_label())
+            })
+        }
+        Err(ureq::Error::Status(403, resp)) => {
+            let detail = extract_api_error_detail(resp).unwrap_or_default();
+            Err(if detail.is_empty() {
+                format!("{} 拒绝访问（{proxy_desc}），请切换非受限地区代理节点或检查密钥权限。", provider.short_label())
+            } else {
+                format!("{} 拒绝访问（{proxy_desc}）：{detail}", provider.short_label())
+            })
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let detail = extract_api_error_detail(resp).unwrap_or_default();
+            Err(if detail.is_empty() {
+                format!("{} 接口返回 HTTP {code}（{proxy_desc}）。", provider.short_label())
+            } else {
+                format!("{} 接口返回 HTTP {code}（{proxy_desc}）：{detail}", provider.short_label())
+            })
+        }
+        Err(ureq::Error::Transport(t)) => {
+            Err(format_transport_error(provider.short_label(), proxy_url.as_deref(), &t))
+        }
+    }
+}
+
+fn fetch_live_gemini_models(agent: &ureq::Agent, key: &str, prefer_pro: bool) -> Vec<String> {
     let url = format!("{GEMINI_BASE_URL}?pageSize=100");
-    let Ok(resp) = gemini_agent().get(&url).set("x-goog-api-key", key).call() else {
+    let Ok(resp) = agent.get(&url).set("x-goog-api-key", key).call() else {
         return Vec::new();
     };
     let Ok(val) = resp.into_json::<Value>() else {
@@ -790,10 +954,11 @@ pub fn evolve_strategy(
     model: &str,
     key: &str,
     dossier_json: &str,
-) -> Result<AiEvolveReply, &'static str> {
+    manual_proxy: &str,
+) -> Result<AiEvolveReply, String> {
     let key = key.trim();
     if key.is_empty() || key.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err("API 密钥格式无效。");
+        return Err("API 密钥格式无效。".into());
     }
     let model = if provider.models().contains(&model) || is_safe_model_id(model) {
         model
@@ -801,33 +966,36 @@ pub fn evolve_strategy(
         provider.default_model()
     };
     match provider {
-        Provider::Gemini => evolve_gemini(model, key, dossier_json),
-        Provider::DeepSeek => evolve_deepseek(model, key, dossier_json),
-        Provider::OpenAI => evolve_openai(model, key, dossier_json),
+        Provider::Gemini => evolve_gemini(model, key, dossier_json, manual_proxy),
+        Provider::DeepSeek => evolve_deepseek(model, key, dossier_json, manual_proxy),
+        Provider::OpenAI => evolve_openai(model, key, dossier_json, manual_proxy),
     }
 }
 
 enum GeminiErr {
     NotFound,
-    BadRequest(&'static str, bool),
-    Other(&'static str),
+    BadRequest(String, bool),
+    Other(String),
 }
 
 fn evolve_gemini_once(
+    agent: &ureq::Agent,
+    proxy_url: Option<&str>,
     model: &str,
     key: &str,
     dossier_json: &str,
     with_temp: bool,
 ) -> Result<AiEvolveReply, GeminiErr> {
     let url = format!("{GEMINI_BASE_URL}/{model}:generateContent");
+    // Give Gemini 2.5 / 3 thinking models plenty of token headroom (4096) so internal thoughts never truncate JSON.
     let mut gen_cfg = json!({
-        "maxOutputTokens": 950,
+        "maxOutputTokens": 4096,
         "responseMimeType": "application/json"
     });
     if with_temp {
         gen_cfg["temperature"] = json!(0.25);
     }
-    let result = gemini_agent()
+    let result = agent
         .post(&url)
         .set("x-goog-api-key", key)
         .send_json(json!({
@@ -844,9 +1012,9 @@ fn evolve_gemini_once(
         Ok(response) => {
             let value = response
                 .into_json::<Value>()
-                .map_err(|_| GeminiErr::Other("Gemini 返回内容解析失败。"))?;
+                .map_err(|_| GeminiErr::Other("Gemini 返回内容解析失败。".into()))?;
             let text = gemini_response_text(&value)
-                .ok_or(GeminiErr::Other("Gemini 未返回结构化策略提案。"))?;
+                .ok_or_else(|| GeminiErr::Other("Gemini 未返回结构化策略提案（可能被安全过滤或思考耗时过长）。".into()))?;
             let um = &value["usageMetadata"];
             let prompt_tokens = um["promptTokenCount"]
                 .as_u64()
@@ -867,53 +1035,80 @@ fn evolve_gemini_once(
             })
         }
         Err(ureq::Error::Status(400, response)) => {
-            let bad_key = response
-                .into_json::<Value>()
-                .ok()
-                .is_some_and(|v| {
-                    v["error"]["details"]
-                        .as_array()
-                        .is_some_and(|d| d.iter().any(|item| item["reason"] == "API_KEY_INVALID"))
-                        || v["error"]["message"]
-                            .as_str()
-                            .is_some_and(|m| m.to_ascii_lowercase().contains("api key"))
-                });
+            let raw_detail = extract_api_error_detail(response).unwrap_or_default();
+            let low = raw_detail.to_ascii_lowercase();
+            let bad_key = low.contains("api key") || low.contains("api_key_invalid");
+            let region_blocked = low.contains("location is not supported") || low.contains("not available in your country");
             Err(GeminiErr::BadRequest(
                 if bad_key {
-                    "Gemini API 密钥无效或已失效。"
+                    format!("Gemini API 密钥无效或已失效：{raw_detail}")
+                } else if region_blocked {
+                    format!("Gemini 当前代理节点所在地区受限（请切换美/日/新等节点）：{raw_detail}")
+                } else if !raw_detail.is_empty() {
+                    format!("Gemini 拒绝了请求参数：{raw_detail}")
                 } else {
-                    "Gemini 拒绝了策略进化请求参数，请稍后重试。"
+                    "Gemini 拒绝了策略进化请求参数，请稍后重试。".into()
                 },
-                bad_key,
+                bad_key || region_blocked,
             ))
         }
-        Err(ureq::Error::Status(401, _)) => Err(GeminiErr::Other("Gemini API 密钥无效或已失效。")),
-        Err(ureq::Error::Status(403, _)) => {
-            Err(GeminiErr::Other("Gemini 拒绝访问，请检查密钥权限或代理设置。"))
+        Err(ureq::Error::Status(401, resp)) => {
+            let detail = extract_api_error_detail(resp).unwrap_or_default();
+            Err(GeminiErr::Other(if detail.is_empty() {
+                "Gemini API 密钥无效或已失效。".into()
+            } else {
+                format!("Gemini API 密钥无效：{detail}")
+            }))
+        }
+        Err(ureq::Error::Status(403, resp)) => {
+            let detail = extract_api_error_detail(resp).unwrap_or_default();
+            Err(GeminiErr::Other(if detail.is_empty() {
+                "Gemini 拒绝访问，请检查密钥权限或切换美/日/新等地区代理节点。".into()
+            } else {
+                format!("Gemini 拒绝访问（请检查密钥或代理地区）：{detail}")
+            }))
         }
         Err(ureq::Error::Status(404, _)) => Err(GeminiErr::NotFound),
-        Err(ureq::Error::Status(429, _)) => {
-            Err(GeminiErr::Other("Gemini API 额度已满或请求过于频繁，请稍后重试。"))
+        Err(ureq::Error::Status(429, resp)) => {
+            let detail = extract_api_error_detail(resp).unwrap_or_default();
+            Err(GeminiErr::Other(if detail.is_empty() {
+                "Gemini API 额度已满或请求过于频繁，请稍后重试。".into()
+            } else {
+                format!("Gemini 额度已满或限频：{detail}")
+            }))
         }
-        Err(ureq::Error::Status(_, _)) => {
-            Err(GeminiErr::Other("Gemini 接口暂时无法完成策略进化请求。"))
+        Err(ureq::Error::Status(code, resp)) => {
+            let detail = extract_api_error_detail(resp).unwrap_or_default();
+            Err(GeminiErr::Other(if detail.is_empty() {
+                format!("Gemini 接口返回 HTTP {code}，暂时无法完成请求。")
+            } else {
+                format!("Gemini 接口返回 HTTP {code}：{detail}")
+            }))
         }
-        Err(_) => Err(GeminiErr::Other(
-            "暂时无法连接 Gemini，请检查网络或 HTTPS_PROXY 代理设置。",
-        )),
+        Err(ureq::Error::Transport(t)) => {
+            Err(GeminiErr::Other(format_transport_error("Gemini", proxy_url, &t)))
+        }
     }
 }
 
-fn evolve_gemini(model: &str, key: &str, dossier_json: &str) -> Result<AiEvolveReply, &'static str> {
-    let try_model = |m: &str| match evolve_gemini_once(m, key, dossier_json, true) {
-        Err(GeminiErr::BadRequest(_, false)) => evolve_gemini_once(m, key, dossier_json, false),
+fn evolve_gemini(
+    model: &str,
+    key: &str,
+    dossier_json: &str,
+    manual_proxy: &str,
+) -> Result<AiEvolveReply, String> {
+    let (agent, proxy_url) = build_ai_agent("generativelanguage.googleapis.com", manual_proxy);
+    let try_model = |m: &str| match evolve_gemini_once(&agent, proxy_url.as_deref(), m, key, dossier_json, true) {
+        Err(GeminiErr::BadRequest(_, false)) => {
+            evolve_gemini_once(&agent, proxy_url.as_deref(), m, key, dossier_json, false)
+        }
         other => other,
     };
     match try_model(model) {
         Ok(reply) => Ok(reply),
         Err(GeminiErr::NotFound) => {
             // Self-heal retired/404 model IDs via live `/v1beta/models` discovery!
-            let live = fetch_live_gemini_models(key, model.contains("pro"));
+            let live = fetch_live_gemini_models(&agent, key, model.contains("pro"));
             for candidate in live.into_iter().filter(|m| m != model).take(2) {
                 match try_model(&candidate) {
                     Ok(reply) => return Ok(reply),
@@ -921,26 +1116,32 @@ fn evolve_gemini(model: &str, key: &str, dossier_json: &str) -> Result<AiEvolveR
                     Err(GeminiErr::BadRequest(msg, _) | GeminiErr::Other(msg)) => return Err(msg),
                 }
             }
-            Err("当前 Gemini 模型已下线且未在账户中发现可用的 generateContent 模型，请检查 API 权限或切换 DeepSeek / GPT。")
+            Err("当前 Gemini 模型已下线且未在账户中发现可用的 generateContent 模型，请检查 API 权限或切换 DeepSeek / GPT。".into())
         }
         Err(GeminiErr::BadRequest(msg, _) | GeminiErr::Other(msg)) => Err(msg),
     }
 }
 
-fn evolve_deepseek(model: &str, key: &str, dossier_json: &str) -> Result<AiEvolveReply, &'static str> {
+fn evolve_deepseek(
+    model: &str,
+    key: &str,
+    dossier_json: &str,
+    manual_proxy: &str,
+) -> Result<AiEvolveReply, String> {
+    let (agent, proxy_url) = build_ai_agent("api.deepseek.com", manual_proxy);
     let mut body = json!({
         "model": model,
         "messages": [
             {"role": "system", "content": AI_EVOLVE_SYSTEM},
             {"role": "user", "content": dossier_json}
         ],
-        "max_tokens": if model.contains("reasoner") { 2000 } else { 950 },
+        "max_tokens": if model.contains("reasoner") { 4096 } else { 2048 },
         "response_format": {"type": "json_object"}
     });
     if !model.contains("reasoner") {
         body["temperature"] = json!(0.25);
     }
-    let result = deepseek_agent()
+    let result = agent
         .post(DEEPSEEK_URL)
         .set("Authorization", &format!("Bearer {key}"))
         .send_json(body);
@@ -948,9 +1149,9 @@ fn evolve_deepseek(model: &str, key: &str, dossier_json: &str) -> Result<AiEvolv
         Ok(response) => {
             let value = response
                 .into_json::<Value>()
-                .map_err(|_| "DeepSeek 返回内容解析失败。")?;
+                .map_err(|_| "DeepSeek 返回内容解析失败。".to_owned())?;
             let text = chat_completion_text(&value)
-                .ok_or("DeepSeek 未返回结构化策略提案。")?;
+                .ok_or_else(|| "DeepSeek 未返回结构化策略提案。".to_owned())?;
             let um = &value["usage"];
             let prompt_tokens = um["prompt_tokens"]
                 .as_u64()
@@ -970,44 +1171,63 @@ fn evolve_deepseek(model: &str, key: &str, dossier_json: &str) -> Result<AiEvolv
                 model: format!("DeepSeek/{model}"),
             })
         }
-        Err(ureq::Error::Status(401, _)) => Err("DeepSeek API 密钥无效或已失效。"),
-        Err(ureq::Error::Status(402, _)) => Err("DeepSeek 账户余额不足，请检查充值。"),
-        Err(ureq::Error::Status(429, _)) => Err("DeepSeek 请求过于频繁或并发受限，请稍后重试。"),
-        Err(ureq::Error::Status(_, _)) => Err("DeepSeek 接口暂时无法完成策略进化请求。"),
-        Err(_) => Err("暂时无法连接 DeepSeek，请检查网络或代理设置。"),
+        Err(ureq::Error::Status(401, _)) => Err("DeepSeek API 密钥无效或已失效。".into()),
+        Err(ureq::Error::Status(402, _)) => Err("DeepSeek 账户余额不足，请检查充值。".into()),
+        Err(ureq::Error::Status(429, _)) => Err("DeepSeek 请求过于频繁或并发受限，请稍后重试。".into()),
+        Err(ureq::Error::Status(code, resp)) => {
+            let detail = extract_api_error_detail(resp).unwrap_or_default();
+            Err(if detail.is_empty() {
+                format!("DeepSeek 接口返回 HTTP {code}，暂时无法完成策略进化请求。")
+            } else {
+                format!("DeepSeek 接口返回 HTTP {code}：{detail}")
+            })
+        }
+        Err(ureq::Error::Transport(t)) => {
+            Err(format_transport_error("DeepSeek", proxy_url.as_deref(), &t))
+        }
     }
 }
 
-fn evolve_openai(model: &str, key: &str, dossier_json: &str) -> Result<AiEvolveReply, &'static str> {
+fn evolve_openai_chat_fallback(
+    agent: &ureq::Agent,
+    proxy_url: Option<&str>,
+    model: &str,
+    key: &str,
+    dossier_json: &str,
+) -> Result<AiEvolveReply, String> {
+    let is_reasoning =
+        model.starts_with("gpt-5") || model.starts_with("o3") || model.starts_with("o4");
+    let user_msg = format!("请严格仅输出合法 JSON 对象：\n{dossier_json}");
     let mut body = json!({
         "model": model,
-        "store": false,
-        "max_output_tokens": 950,
-        "instructions": AI_EVOLVE_SYSTEM,
-        "input": dossier_json,
-        "text": {"format": {"type": "json_object"}}
+        "messages": [
+            {"role": "system", "content": AI_EVOLVE_SYSTEM},
+            {"role": "user", "content": user_msg}
+        ],
+        "response_format": {"type": "json_object"}
     });
-    if model.starts_with("gpt-5") || model.starts_with("o3") || model.starts_with("o4") {
-        body["reasoning"] = json!({"effort": "minimal"});
+    if is_reasoning {
+        body["max_completion_tokens"] = json!(2400);
     } else {
+        body["max_tokens"] = json!(2048);
         body["temperature"] = json!(0.25);
     }
-    let result = openai_agent()
-        .post(OPENAI_URL)
+    let result = agent
+        .post(OPENAI_CHAT_URL)
         .set("Authorization", &format!("Bearer {key}"))
         .send_json(body);
     match result {
         Ok(response) => {
             let value = response
                 .into_json::<Value>()
-                .map_err(|_| "GPT 返回内容解析失败。")?;
-            let text = response_text(&value)
-                .ok_or("GPT 未返回结构化策略提案。")?;
+                .map_err(|_| "GPT 返回内容解析失败。".to_owned())?;
+            let text = chat_completion_text(&value)
+                .ok_or_else(|| "GPT 未返回结构化策略提案。".to_owned())?;
             let um = &value["usage"];
-            let prompt_tokens = um["input_tokens"]
+            let prompt_tokens = um["prompt_tokens"]
                 .as_u64()
                 .unwrap_or_else(|| (dossier_json.len() as u64 / 3).max(200));
-            let output_tokens = um["output_tokens"]
+            let output_tokens = um["completion_tokens"]
                 .as_u64()
                 .unwrap_or_else(|| (text.len() as u64 / 3).max(120));
             let est_api_cost_usd =
@@ -1022,57 +1242,188 @@ fn evolve_openai(model: &str, key: &str, dossier_json: &str) -> Result<AiEvolveR
                 model: format!("GPT/{model}"),
             })
         }
-        Err(ureq::Error::Status(401, _)) => Err("OpenAI GPT API 密钥无效或已失效。"),
-        Err(ureq::Error::Status(403, _)) => Err("OpenAI 拒绝访问，请检查项目权限或地区代理。"),
-        Err(ureq::Error::Status(429, response)) => {
-            let quota = response
-                .into_json::<Value>()
-                .ok()
-                .is_some_and(|value| value["error"]["code"] == "insufficient_quota");
-            Err(if quota {
-                "OpenAI API 额度不足，请检查账单。"
+        Err(ureq::Error::Status(401, resp)) => {
+            let d = extract_api_error_detail(resp).unwrap_or_default();
+            Err(if d.is_empty() {
+                "OpenAI GPT API 密钥无效或已失效。".into()
             } else {
-                "OpenAI 请求过于频繁，请稍后重试。"
+                format!("OpenAI GPT API 密钥无效：{d}")
             })
         }
-        Err(ureq::Error::Status(_, _)) => Err("OpenAI GPT 接口暂时无法完成策略进化请求。"),
-        Err(_) => Err("暂时无法连接 OpenAI，请检查网络或代理设置。"),
+        Err(ureq::Error::Status(403, resp)) => {
+            let d = extract_api_error_detail(resp).unwrap_or_default();
+            Err(if d.is_empty() {
+                "OpenAI 拒绝访问，请检查项目权限或地区代理。".into()
+            } else {
+                format!("OpenAI 拒绝访问（请检查代理地区或权限）：{d}")
+            })
+        }
+        Err(ureq::Error::Status(429, resp)) => {
+            let d = extract_api_error_detail(resp).unwrap_or_default();
+            if d.to_ascii_lowercase().contains("insufficient_quota")
+                || d.to_ascii_lowercase().contains("quota")
+            {
+                Err(format!("OpenAI API 额度不足，请检查账单：{d}"))
+            } else if !d.is_empty() {
+                Err(format!("OpenAI 请求过于频繁：{d}"))
+            } else {
+                Err("OpenAI 请求过于频繁，请稍后重试。".into())
+            }
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let d = extract_api_error_detail(resp).unwrap_or_default();
+            Err(if d.is_empty() {
+                format!("OpenAI GPT 接口返回 HTTP {code}，暂时无法完成策略进化请求。")
+            } else {
+                format!("OpenAI GPT 接口返回 HTTP {code}：{d}")
+            })
+        }
+        Err(ureq::Error::Transport(t)) => {
+            Err(format_transport_error("OpenAI", proxy_url, &t))
+        }
     }
 }
 
-fn build_ai_agent(host: &str) -> ureq::Agent {
+fn evolve_openai(
+    model: &str,
+    key: &str,
+    dossier_json: &str,
+    manual_proxy: &str,
+) -> Result<AiEvolveReply, String> {
+    let (agent, proxy_url) = build_ai_agent("api.openai.com", manual_proxy);
+    let is_reasoning =
+        model.starts_with("gpt-5") || model.starts_with("o3") || model.starts_with("o4");
+    // OpenAI Responses API requires the word "json" inside input when text.format is json_object.
+    let user_input = format!("请严格仅输出合法 JSON 对象：\n{dossier_json}");
+    let mut body = json!({
+        "model": model,
+        "store": false,
+        "max_output_tokens": 2400,
+        "instructions": AI_EVOLVE_SYSTEM,
+        "input": user_input,
+        "text": {"format": {"type": "json_object"}}
+    });
+    if is_reasoning {
+        body["reasoning"] = json!({"effort": "low"});
+    } else {
+        body["temperature"] = json!(0.25);
+    }
+    let result = agent
+        .post(OPENAI_URL)
+        .set("Authorization", &format!("Bearer {key}"))
+        .send_json(body);
+    match result {
+        Ok(response) => {
+            let value = response
+                .into_json::<Value>()
+                .map_err(|_| "GPT 返回内容解析失败。".to_owned())?;
+            if let Some(text) = response_text(&value) {
+                let um = &value["usage"];
+                let prompt_tokens = um["input_tokens"]
+                    .as_u64()
+                    .unwrap_or_else(|| (dossier_json.len() as u64 / 3).max(200));
+                let output_tokens = um["output_tokens"]
+                    .as_u64()
+                    .unwrap_or_else(|| (text.len() as u64 / 3).max(120));
+                let est_api_cost_usd =
+                    estimate_ai_cost_usd(Provider::OpenAI, model, prompt_tokens, output_tokens);
+                Ok(AiEvolveReply {
+                    raw_json: text,
+                    usage: AiUsage {
+                        prompt_tokens,
+                        output_tokens,
+                        est_api_cost_usd,
+                    },
+                    model: format!("GPT/{model}"),
+                })
+            } else {
+                // Reasoning model or response shape returned no output_text -> fall back to Chat Completions.
+                evolve_openai_chat_fallback(&agent, proxy_url.as_deref(), model, key, dossier_json)
+            }
+        }
+        Err(ureq::Error::Status(400 | 404, _)) => {
+            // Parameter / endpoint mismatch on /v1/responses -> seamlessly fall back to /v1/chat/completions!
+            evolve_openai_chat_fallback(&agent, proxy_url.as_deref(), model, key, dossier_json)
+        }
+        Err(ureq::Error::Status(401, resp)) => {
+            let d = extract_api_error_detail(resp).unwrap_or_default();
+            Err(if d.is_empty() {
+                "OpenAI GPT API 密钥无效或已失效。".into()
+            } else {
+                format!("OpenAI GPT API 密钥无效：{d}")
+            })
+        }
+        Err(ureq::Error::Status(403, resp)) => {
+            let d = extract_api_error_detail(resp).unwrap_or_default();
+            Err(if d.is_empty() {
+                "OpenAI 拒绝访问，请检查项目权限或地区代理。".into()
+            } else {
+                format!("OpenAI 拒绝访问（请检查代理地区或权限）：{d}")
+            })
+        }
+        Err(ureq::Error::Status(429, response)) => {
+            let d = extract_api_error_detail(response).unwrap_or_default();
+            if d.to_ascii_lowercase().contains("insufficient_quota")
+                || d.to_ascii_lowercase().contains("quota")
+            {
+                Err(format!("OpenAI API 额度不足，请检查账单：{d}"))
+            } else if !d.is_empty() {
+                Err(format!("OpenAI 请求过于频繁：{d}"))
+            } else {
+                Err("OpenAI 请求过于频繁，请稍后重试。".into())
+            }
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let d = extract_api_error_detail(resp).unwrap_or_default();
+            Err(if d.is_empty() {
+                format!("OpenAI GPT 接口返回 HTTP {code}，暂时无法完成策略进化请求。")
+            } else {
+                format!("OpenAI GPT 接口返回 HTTP {code}：{d}")
+            })
+        }
+        Err(ureq::Error::Transport(t)) => {
+            Err(format_transport_error("OpenAI", proxy_url.as_deref(), &t))
+        }
+    }
+}
+
+/// Builds a fresh HTTPS agent per AI call (never frozen in OnceLock!) so turning on/switching
+/// VPN/Clash/Surge proxies takes effect immediately, with 90s read timeout for thinking models.
+fn build_ai_agent(host: &str, manual_proxy: &str) -> (ureq::Agent, Option<String>) {
     let builder = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(30))
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(90))
+        .timeout(Duration::from_secs(95))
         .redirects(0)
         .https_only(true);
-    let proxy = crate::market::system_proxy();
     #[cfg(windows)]
-    let proxy = proxy.or_else(|| windows_proxy_for(host));
+    let (proxy, proxy_url) = {
+        let mut proxy_url = detected_proxy_url(manual_proxy);
+        let mut proxy = proxy_url.as_deref().and_then(|u| ureq::Proxy::new(u).ok());
+        if proxy.is_none() {
+            if let Some((p, url)) = windows_proxy_for(host) {
+                proxy = Some(p);
+                proxy_url = Some(url);
+            }
+        }
+        (proxy, proxy_url)
+    };
     #[cfg(not(windows))]
-    let _ = host;
-    match proxy {
+    let (proxy, proxy_url) = {
+        let _ = host;
+        let proxy_url = detected_proxy_url(manual_proxy);
+        let proxy = proxy_url.as_deref().and_then(|u| ureq::Proxy::new(u).ok());
+        (proxy, proxy_url)
+    };
+    let agent = match proxy {
         Some(proxy) => builder.proxy(proxy).build(),
         None => builder.build(),
-    }
-}
-
-fn openai_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| build_ai_agent("api.openai.com"))
-}
-
-fn gemini_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| build_ai_agent("generativelanguage.googleapis.com"))
-}
-
-fn deepseek_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| build_ai_agent("api.deepseek.com"))
+    };
+    (agent, proxy_url)
 }
 
 #[cfg(windows)]
-fn windows_proxy_for(host: &str) -> Option<ureq::Proxy> {
+fn windows_proxy_for(host: &str) -> Option<(ureq::Proxy, String)> {
     use windows_sys::Win32::{
         Foundation::GlobalFree,
         Networking::WinHttp::{
@@ -1131,13 +1482,15 @@ fn windows_proxy_for(host: &str) -> Option<ureq::Proxy> {
     if address.is_empty() {
         return None;
     }
-    if address.contains("://") {
-        ureq::Proxy::new(address).ok()
+    let url = if address.contains("://") {
+        address.to_owned()
     } else {
-        ureq::Proxy::new(&format!("http://{address}")).ok()
-    }
+        format!("http://{address}")
+    };
+    ureq::Proxy::new(&url).ok().map(|p| (p, url))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn analyze(
     provider: Provider,
     model: &str,
@@ -1146,10 +1499,11 @@ pub fn analyze(
     method: Method,
     facts: &[String],
     candles: &[Candle],
-) -> Result<String, &'static str> {
+    manual_proxy: &str,
+) -> Result<String, String> {
     let key = key.trim();
     if key.is_empty() || key.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err("API 密钥格式无效。");
+        return Err("API 密钥格式无效。".into());
     }
     let model = if provider.models().contains(&model) || is_safe_model_id(model) {
         model
@@ -1163,24 +1517,26 @@ pub fn analyze(
     let input =
         json!({"snapshot":label,"method":method.label(),"local_facts":facts,"ohlc_ms":recent});
     match provider {
-        Provider::Gemini => analyze_gemini(model, key, &input.to_string()),
-        Provider::DeepSeek => analyze_deepseek(model, key, &input.to_string()),
-        Provider::OpenAI => analyze_openai(model, key, &input.to_string()),
+        Provider::Gemini => analyze_gemini(model, key, &input.to_string(), manual_proxy),
+        Provider::DeepSeek => analyze_deepseek(model, key, &input.to_string(), manual_proxy),
+        Provider::OpenAI => analyze_openai(model, key, &input.to_string(), manual_proxy),
     }
 }
 
 fn analyze_gemini_once(
+    agent: &ureq::Agent,
+    proxy_url: Option<&str>,
     model: &str,
     key: &str,
     input: &str,
     with_temp: bool,
 ) -> Result<String, GeminiErr> {
     let url = format!("{GEMINI_BASE_URL}/{model}:generateContent");
-    let mut gen_cfg = json!({"maxOutputTokens": 1100});
+    let mut gen_cfg = json!({"maxOutputTokens": 2048});
     if with_temp {
         gen_cfg["temperature"] = json!(0.3);
     }
-    let result = gemini_agent()
+    let result = agent
         .post(&url)
         .set("x-goog-api-key", key)
         .send_json(json!({
@@ -1198,7 +1554,7 @@ fn analyze_gemini_once(
             .into_json::<Value>()
             .ok()
             .and_then(|value| gemini_response_text(&value))
-            .ok_or(GeminiErr::Other("Gemini 未返回可显示的解读。")),
+            .ok_or_else(|| GeminiErr::Other("Gemini 未返回可显示的解读。".into())),
         Err(ureq::Error::Status(400, response)) => {
             let bad_key = response
                 .into_json::<Value>()
@@ -1213,37 +1569,49 @@ fn analyze_gemini_once(
                 });
             Err(GeminiErr::BadRequest(
                 if bad_key {
-                    "Gemini API 密钥无效或已失效。"
+                    "Gemini API 密钥无效或已失效。".into()
                 } else {
-                    "Gemini 拒绝了请求参数，请稍后重试。"
+                    "Gemini 拒绝了请求参数，请稍后重试。".into()
                 },
                 bad_key,
             ))
         }
-        Err(ureq::Error::Status(401, _)) => Err(GeminiErr::Other("Gemini API 密钥无效或已失效。")),
+        Err(ureq::Error::Status(401, _)) => {
+            Err(GeminiErr::Other("Gemini API 密钥无效或已失效。".into()))
+        }
         Err(ureq::Error::Status(403, _)) => {
-            Err(GeminiErr::Other("Gemini 拒绝访问，请检查密钥权限或地区代理设置。"))
+            Err(GeminiErr::Other("Gemini 拒绝访问，请检查密钥权限或地区代理设置。".into()))
         }
         Err(ureq::Error::Status(404, _)) => Err(GeminiErr::NotFound),
         Err(ureq::Error::Status(429, _)) => {
-            Err(GeminiErr::Other("Gemini API 额度已满或请求过于频繁，请稍后重试。"))
+            Err(GeminiErr::Other("Gemini API 额度已满或请求过于频繁，请稍后重试。".into()))
         }
-        Err(ureq::Error::Status(_, _)) => Err(GeminiErr::Other("Gemini 接口暂时无法完成请求。")),
-        Err(_) => Err(GeminiErr::Other(
-            "暂时无法连接 Gemini，请检查网络或 HTTPS_PROXY 代理设置。",
-        )),
+        Err(ureq::Error::Status(code, _)) => {
+            Err(GeminiErr::Other(format!("Gemini 接口返回 HTTP {code}，暂时无法完成请求。")))
+        }
+        Err(ureq::Error::Transport(t)) => {
+            Err(GeminiErr::Other(format_transport_error("Gemini", proxy_url, &t)))
+        }
     }
 }
 
-fn analyze_gemini(model: &str, key: &str, input: &str) -> Result<String, &'static str> {
-    let try_model = |m: &str| match analyze_gemini_once(m, key, input, true) {
-        Err(GeminiErr::BadRequest(_, false)) => analyze_gemini_once(m, key, input, false),
+fn analyze_gemini(
+    model: &str,
+    key: &str,
+    input: &str,
+    manual_proxy: &str,
+) -> Result<String, String> {
+    let (agent, proxy_url) = build_ai_agent("generativelanguage.googleapis.com", manual_proxy);
+    let try_model = |m: &str| match analyze_gemini_once(&agent, proxy_url.as_deref(), m, key, input, true) {
+        Err(GeminiErr::BadRequest(_, false)) => {
+            analyze_gemini_once(&agent, proxy_url.as_deref(), m, key, input, false)
+        }
         other => other,
     };
     match try_model(model) {
         Ok(text) => Ok(text),
         Err(GeminiErr::NotFound) => {
-            let live = fetch_live_gemini_models(key, model.contains("pro"));
+            let live = fetch_live_gemini_models(&agent, key, model.contains("pro"));
             for candidate in live.into_iter().filter(|m| m != model).take(2) {
                 match try_model(&candidate) {
                     Ok(text) => return Ok(text),
@@ -1251,13 +1619,19 @@ fn analyze_gemini(model: &str, key: &str, input: &str) -> Result<String, &'stati
                     Err(GeminiErr::BadRequest(msg, _) | GeminiErr::Other(msg)) => return Err(msg),
                 }
             }
-            Err("当前 Gemini 模型已下线且未发现可用替代模型，请切换其他模型或 DeepSeek / GPT。")
+            Err("当前 Gemini 模型已下线且未发现可用替代模型，请切换其他模型或 DeepSeek / GPT。".into())
         }
         Err(GeminiErr::BadRequest(msg, _) | GeminiErr::Other(msg)) => Err(msg),
     }
 }
 
-fn analyze_deepseek(model: &str, key: &str, input: &str) -> Result<String, &'static str> {
+fn analyze_deepseek(
+    model: &str,
+    key: &str,
+    input: &str,
+    manual_proxy: &str,
+) -> Result<String, String> {
+    let (agent, proxy_url) = build_ai_agent("api.deepseek.com", manual_proxy);
     let mut body = json!({
         "model": model,
         "messages": [
@@ -1269,7 +1643,7 @@ fn analyze_deepseek(model: &str, key: &str, input: &str) -> Result<String, &'sta
     if !model.contains("reasoner") {
         body["temperature"] = json!(0.3);
     }
-    let result = deepseek_agent()
+    let result = agent
         .post(DEEPSEEK_URL)
         .set("Authorization", &format!("Bearer {key}"))
         .send_json(body);
@@ -1278,51 +1652,156 @@ fn analyze_deepseek(model: &str, key: &str, input: &str) -> Result<String, &'sta
             .into_json::<Value>()
             .ok()
             .and_then(|value| chat_completion_text(&value))
-            .ok_or("DeepSeek 未返回可显示的解读。"),
-        Err(ureq::Error::Status(401, _)) => Err("DeepSeek API 密钥无效或已失效。"),
-        Err(ureq::Error::Status(402, _)) => Err("DeepSeek 账户余额不足，请检查充值。"),
-        Err(ureq::Error::Status(429, _)) => Err("DeepSeek 请求过于频繁，请稍后重试。"),
-        Err(ureq::Error::Status(_, _)) => Err("DeepSeek 接口暂时无法完成请求。"),
-        Err(_) => Err("暂时无法连接 DeepSeek。"),
+            .ok_or_else(|| "DeepSeek 未返回可显示的解读。".to_owned()),
+        Err(ureq::Error::Status(401, _)) => Err("DeepSeek API 密钥无效或已失效。".into()),
+        Err(ureq::Error::Status(402, _)) => Err("DeepSeek 账户余额不足，请检查充值。".into()),
+        Err(ureq::Error::Status(429, _)) => Err("DeepSeek 请求过于频繁，请稍后重试。".into()),
+        Err(ureq::Error::Status(code, _)) => {
+            Err(format!("DeepSeek 接口返回 HTTP {code}，暂时无法完成请求。"))
+        }
+        Err(ureq::Error::Transport(t)) => {
+            Err(format_transport_error("DeepSeek", proxy_url.as_deref(), &t))
+        }
     }
 }
 
-fn analyze_openai(model: &str, key: &str, input: &str) -> Result<String, &'static str> {
+fn analyze_openai_chat_fallback(
+    agent: &ureq::Agent,
+    proxy_url: Option<&str>,
+    model: &str,
+    key: &str,
+    input: &str,
+) -> Result<String, String> {
+    let is_reasoning =
+        model.starts_with("gpt-5") || model.starts_with("o3") || model.starts_with("o4");
     let mut body = json!({
         "model": model,
-        "store": false,
-        "max_output_tokens": 1100,
-        "instructions": SYSTEM_INSTRUCTIONS,
-        "input": input
+        "messages": [
+            {"role": "system", "content": SYSTEM_INSTRUCTIONS},
+            {"role": "user", "content": input}
+        ]
     });
-    if model.starts_with("gpt-5") || model.starts_with("o3") || model.starts_with("o4") {
-        body["reasoning"] = json!({"effort": "minimal"});
+    if is_reasoning {
+        body["max_completion_tokens"] = json!(1600);
+    } else {
+        body["max_tokens"] = json!(1400);
+        body["temperature"] = json!(0.3);
     }
-    let result = openai_agent()
-        .post(OPENAI_URL)
+    let result = agent
+        .post(OPENAI_CHAT_URL)
         .set("Authorization", &format!("Bearer {key}"))
         .send_json(body);
     match result {
         Ok(response) => response
             .into_json::<Value>()
             .ok()
-            .and_then(|value| response_text(&value))
-            .ok_or("AI 未返回可显示的解读。"),
-        Err(ureq::Error::Status(401, _)) => Err("API 密钥无效或已失效。"),
-        Err(ureq::Error::Status(403, _)) => Err("OpenAI 拒绝访问，请检查项目或地区权限。"),
-        Err(ureq::Error::Status(429, response)) => {
-            let quota = response
-                .into_json::<Value>()
-                .ok()
-                .is_some_and(|value| value["error"]["code"] == "insufficient_quota");
-            Err(if quota {
-                "OpenAI API 额度不足，请检查 API 账单。"
+            .and_then(|value| chat_completion_text(&value))
+            .ok_or_else(|| "GPT 未返回可显示的解读。".to_owned()),
+        Err(ureq::Error::Status(401, resp)) => {
+            let d = extract_api_error_detail(resp).unwrap_or_default();
+            Err(if d.is_empty() {
+                "OpenAI API 密钥无效或已失效。".into()
             } else {
-                "OpenAI 请求过于频繁，请稍后重试。"
+                format!("OpenAI API 密钥无效：{d}")
             })
         }
-        Err(ureq::Error::Status(_, _)) => Err("AI 接口暂时无法完成请求。"),
-        Err(_) => Err("暂时无法连接 OpenAI。"),
+        Err(ureq::Error::Status(403, resp)) => {
+            let d = extract_api_error_detail(resp).unwrap_or_default();
+            Err(if d.is_empty() {
+                "OpenAI 拒绝访问，请检查项目或地区权限。".into()
+            } else {
+                format!("OpenAI 拒绝访问：{d}")
+            })
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let d = extract_api_error_detail(resp).unwrap_or_default();
+            Err(if d.is_empty() {
+                format!("OpenAI 接口返回 HTTP {code}，暂时无法完成请求。")
+            } else {
+                format!("OpenAI 接口返回 HTTP {code}：{d}")
+            })
+        }
+        Err(ureq::Error::Transport(t)) => {
+            Err(format_transport_error("OpenAI", proxy_url, &t))
+        }
+    }
+}
+
+fn analyze_openai(
+    model: &str,
+    key: &str,
+    input: &str,
+    manual_proxy: &str,
+) -> Result<String, String> {
+    let (agent, proxy_url) = build_ai_agent("api.openai.com", manual_proxy);
+    let mut body = json!({
+        "model": model,
+        "store": false,
+        "max_output_tokens": 1600,
+        "instructions": SYSTEM_INSTRUCTIONS,
+        "input": input
+    });
+    if model.starts_with("gpt-5") || model.starts_with("o3") || model.starts_with("o4") {
+        body["reasoning"] = json!({"effort": "low"});
+    }
+    let result = agent
+        .post(OPENAI_URL)
+        .set("Authorization", &format!("Bearer {key}"))
+        .send_json(body);
+    match result {
+        Ok(response) => {
+            if let Some(text) = response
+                .into_json::<Value>()
+                .ok()
+                .and_then(|value| response_text(&value))
+            {
+                Ok(text)
+            } else {
+                analyze_openai_chat_fallback(&agent, proxy_url.as_deref(), model, key, input)
+            }
+        }
+        Err(ureq::Error::Status(400 | 404, _)) => {
+            analyze_openai_chat_fallback(&agent, proxy_url.as_deref(), model, key, input)
+        }
+        Err(ureq::Error::Status(401, resp)) => {
+            let d = extract_api_error_detail(resp).unwrap_or_default();
+            Err(if d.is_empty() {
+                "API 密钥无效或已失效。".into()
+            } else {
+                format!("OpenAI API 密钥无效：{d}")
+            })
+        }
+        Err(ureq::Error::Status(403, resp)) => {
+            let d = extract_api_error_detail(resp).unwrap_or_default();
+            Err(if d.is_empty() {
+                "OpenAI 拒绝访问，请检查项目或地区权限。".into()
+            } else {
+                format!("OpenAI 拒绝访问：{d}")
+            })
+        }
+        Err(ureq::Error::Status(429, response)) => {
+            let d = extract_api_error_detail(response).unwrap_or_default();
+            if d.to_ascii_lowercase().contains("insufficient_quota")
+                || d.to_ascii_lowercase().contains("quota")
+            {
+                Err(format!("OpenAI API 额度不足，请检查 API 账单：{d}"))
+            } else if !d.is_empty() {
+                Err(format!("OpenAI 请求过于频繁：{d}"))
+            } else {
+                Err("OpenAI 请求过于频繁，请稍后重试。".into())
+            }
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            let d = extract_api_error_detail(resp).unwrap_or_default();
+            Err(if d.is_empty() {
+                format!("OpenAI 接口返回 HTTP {code}，暂时无法完成请求。")
+            } else {
+                format!("OpenAI 接口返回 HTTP {code}：{d}")
+            })
+        }
+        Err(ureq::Error::Transport(t)) => {
+            Err(format_transport_error("OpenAI", proxy_url.as_deref(), &t))
+        }
     }
 }
 
@@ -1422,10 +1901,23 @@ mod tests {
     #[test]
     #[ignore = "requires network access to OpenAI"]
     fn official_endpoint_is_reachable_without_a_key() {
-        let reply = openai_agent().post(OPENAI_URL).send_json(json!({}));
+        let (agent, _) = build_ai_agent("api.openai.com", "");
+        let reply = agent.post(OPENAI_URL).send_json(json!({}));
         assert!(
             matches!(reply, Err(ureq::Error::Status(401, _))),
             "expected an authentication response from OpenAI"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires network access to Gemini"]
+    fn gemini_endpoint_is_reachable_with_minimal_finder_path() {
+        let (agent, proxy_url) = build_ai_agent("generativelanguage.googleapis.com", "");
+        let url = format!("{GEMINI_BASE_URL}?pageSize=5");
+        let reply = agent.get(&url).call();
+        assert!(
+            matches!(reply, Err(ureq::Error::Status(400 | 401 | 403, _))),
+            "expected auth response from Gemini via proxy {proxy_url:?}, got {reply:?}"
         );
     }
 
@@ -1505,5 +1997,16 @@ mod tests {
             true,
         );
         assert_eq!(discovered_pro.first().map(String::as_str), Some("gemini-3.5-pro"));
+        // Proxy normalization accepts bare host:port and http(s)://, skips empty & unsupported socks.
+        assert_eq!(
+            normalize_proxy_url("127.0.0.1:10903").as_deref(),
+            Some("http://127.0.0.1:10903")
+        );
+        assert_eq!(
+            normalize_proxy_url("http://127.0.0.1:7890").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert!(normalize_proxy_url("").is_none());
+        assert!(normalize_proxy_url("socks5://127.0.0.1:10022").is_none());
     }
 }

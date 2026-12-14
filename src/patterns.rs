@@ -21,6 +21,26 @@ pub struct WolfeSignal {
     pub invalidation: f64,
 }
 
+impl WolfeSignal {
+    /// Evaluates the exact mathematical 1→4 EPA ray at bar index `x` (linear or log-price space),
+    /// ensuring the rendered line, anchor P1/P4, border crossing, and target price always agree.
+    pub fn epa_price_at(&self, x: f64, log_scale: bool) -> Option<f64> {
+        let (i1, p1) = self.points[0];
+        let (i4, p4) = self.points[3];
+        let dx = i4 as f64 - i1 as f64;
+        if dx.abs() < 1e-9 || !(p1.is_finite() && p4.is_finite()) {
+            return None;
+        }
+        let t = (x - i1 as f64) / dx;
+        let val = if log_scale && p1 > 0.0 && p4 > 0.0 {
+            (p1.ln() + (p4.ln() - p1.ln()) * t).exp()
+        } else {
+            p1 + (p4 - p1) * t
+        };
+        (val.is_finite() && val > 0.0).then_some(val)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct BroadeningSignal {
     pub ascending: bool,
@@ -51,6 +71,10 @@ pub struct FvgZone {
     pub start_idx: usize,
     pub top: f64,
     pub bottom: f64,
+    pub orig_top: f64,
+    pub orig_bottom: f64,
+    pub formed_atr: f64,
+    pub touched_mid: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -735,38 +759,58 @@ pub fn detect_parallel_channel(candles: &[Candle], log_scale: bool) -> Option<Pa
 }
 
 /// Detect the nearest truly unmitigated 3-candle Fair Value Gaps (FVG / 未回补失衡缺口).
-/// Any portion later touched by subsequent candle highs/lows is trimmed away so the remaining
-/// zone `[bottom, top]` from `start_idx` rightward is guaranteed pure untouched empty space.
+/// Uses strictly causal formation-time ATR (`candles[..=i+1]`) so later volatility changes never
+/// retroactively repaint whether an earlier FVG qualified. Any portion later touched by subsequent
+/// candle highs/lows is trimmed away so `[bottom, top]` remains pure unmitigated imbalance space.
 pub fn detect_fvgs(candles: &[Candle]) -> Vec<FvgZone> {
     let n = candles.len();
     if n < 16 {
         return Vec::new();
     }
-    let lookback_start = n.saturating_sub(120);
-    let mut tr_sum = 0.0;
+    // Precompute causal rolling 14-bar ATR at every candle index `k` using ONLY `candles[..=k]`.
+    let mut causal_atr = vec![0.0_f64; n];
+    let mut tr_window = [0.0_f64; 14];
+    let mut tr_sum = 0.0_f64;
     let mut tr_cnt = 0usize;
-    for w in candles[n.saturating_sub(20)..].windows(2) {
-        let tr = true_range(w[0].close, &w[1]);
+    for k in 1..n {
+        let tr = true_range(candles[k - 1].close, &candles[k]);
         if tr.is_finite() && tr > 0.0 {
+            let slot = (k - 1) % 14;
+            if tr_cnt >= 14 {
+                tr_sum -= tr_window[slot];
+            } else {
+                tr_cnt += 1;
+            }
+            tr_window[slot] = tr;
             tr_sum += tr;
-            tr_cnt += 1;
         }
+        causal_atr[k] = if tr_cnt > 0 { tr_sum / tr_cnt as f64 } else { 0.0 };
     }
-    let atr = if tr_cnt > 0 { tr_sum / tr_cnt as f64 } else { 0.0 };
-    if atr <= 0.0 {
-        return Vec::new();
-    }
-    let min_gap = atr * 0.30;
+
+    let lookback_start = n.saturating_sub(120);
     let last_close = candles[n - 1].close;
     let mut found = Vec::new();
     for i in (lookback_start + 1)..(n - 1) {
+        // Confirmed only after candle `i + 1` closes; evaluate threshold using causal ATR at `i + 1`.
+        let formed_atr = causal_atr[i + 1];
+        if formed_atr <= 0.0 {
+            continue;
+        }
+        let min_gap = formed_atr * 0.30;
         let prev = &candles[i - 1];
         let mid = &candles[i];
         let next = &candles[i + 1];
         if mid.close > mid.open && next.low > prev.high + min_gap {
-            let bottom = prev.high;
-            let mut top = next.low;
+            let orig_bottom = prev.high;
+            let orig_top = next.low;
+            let mid_ce = 0.5 * (orig_bottom + orig_top);
+            let bottom = orig_bottom;
+            let mut top = orig_top;
+            let mut touched_mid = false;
             for c in &candles[i + 2..] {
+                if c.low <= mid_ce {
+                    touched_mid = true;
+                }
                 top = top.min(c.low);
                 if top <= bottom + min_gap {
                     break;
@@ -778,12 +822,23 @@ pub fn detect_fvgs(candles: &[Candle]) -> Vec<FvgZone> {
                     start_idx: i,
                     top,
                     bottom,
+                    orig_top,
+                    orig_bottom,
+                    formed_atr,
+                    touched_mid,
                 });
             }
         } else if mid.close < mid.open && next.high + min_gap < prev.low {
-            let mut bottom = next.high;
-            let top = prev.low;
+            let orig_bottom = next.high;
+            let orig_top = prev.low;
+            let mid_ce = 0.5 * (orig_bottom + orig_top);
+            let mut bottom = orig_bottom;
+            let top = orig_top;
+            let mut touched_mid = false;
             for c in &candles[i + 2..] {
+                if c.high >= mid_ce {
+                    touched_mid = true;
+                }
                 bottom = bottom.max(c.high);
                 if top <= bottom + min_gap {
                     break;
@@ -795,6 +850,10 @@ pub fn detect_fvgs(candles: &[Candle]) -> Vec<FvgZone> {
                     start_idx: i,
                     top,
                     bottom,
+                    orig_top,
+                    orig_bottom,
+                    formed_atr,
+                    touched_mid,
                 });
             }
         }
@@ -1202,28 +1261,23 @@ fn wolfe(candles: &[Candle], pivots: &[Pivot], dir: Direction) -> Option<WolfeSi
         }
         let target_raw = eval_14(eta_idx);
         let target = s * target_raw;
-        if !target.is_finite() || target <= 0.0 {
+        let cur = candles[last_idx].close;
+        // Preserve exact 1->4 anchor geometry: reject non-positive or runaway projections rather than
+        // warping the endpoint off the true P1->P4 ray.
+        if !target.is_finite() || target <= cur * 0.15 || target >= cur * 4.0 {
             continue;
         }
-        // Guard against absurdly low downward target projections (< 20% of current price).
-        let cur = candles[last_idx].close;
-        let clamped_target = if dir.0 < 0.0 {
-            target.max(cur * 0.25)
-        } else {
-            target.min(cur * 2.5)
-        };
         let trigger = (s * eval_24(last_idx)).max(1e-12);
         let invalidation = (s * inv_raw).max(1e-12);
         let raw_points = std::array::from_fn(|k| (pts[k].index, pts[k].price));
-        let epa_end_price = (s * eval_14(eta_idx)).clamp(cur * 0.25, cur * 2.5);
         return Some(WolfeSignal {
             bullish: dir.0 > 0.0,
             state,
             points: raw_points,
             line_13: (i1, pts[0].price, last_idx, s * eval_13(last_idx)),
             line_24: (i2, pts[1].price, last_idx, s * eval_24(last_idx)),
-            epa_line: (i1, pts[0].price, eta_idx, epa_end_price),
-            epa_target: clamped_target,
+            epa_line: (i1, pts[0].price, eta_idx, target),
+            epa_target: target,
             trigger,
             invalidation,
         });
@@ -1589,5 +1643,97 @@ mod tests {
         assert!(bull_prz.bullish);
         assert!((bull_prz.primary.blue_ratio - 1.272).abs() < 0.01);
         assert!((bull_prz.primary.white_ratio - 1.272).abs() < 0.01);
+    }
+
+    #[test]
+    fn wolfe_epa_ray_preserves_exact_anchor_collinearity_linear_and_log() {
+        // Exact arithmetic check from V2.19.5 technical audit:
+        // P1 = (8, 110.6), P4 = (20, 105.4) -> x=27 => 102.3667, x=42 => 95.8667.
+        let sig = WolfeSignal {
+            bullish: false,
+            state: State::Confirmed,
+            points: [
+                (8, 110.6),
+                (11, 104.0),
+                (14, 112.0),
+                (20, 105.4),
+                (25, 114.2),
+            ],
+            line_13: (8, 110.6, 25, 114.57),
+            line_24: (11, 104.0, 25, 106.18),
+            epa_line: (8, 110.6, 42, 95.866_666_666_666_67),
+            epa_target: 95.866_666_666_666_67,
+            trigger: 106.18,
+            invalidation: 115.0,
+        };
+        let at_27 = sig.epa_price_at(27.0, false).unwrap();
+        let at_42 = sig.epa_price_at(42.0, false).unwrap();
+        assert!((at_27 - 102.366_666_666_666_67).abs() < 1e-6, "got {at_27}");
+        assert!((at_42 - 95.866_666_666_666_67).abs() < 1e-6, "got {at_42}");
+        // Anchors P1 and P4 must match exactly in both linear and log mode.
+        assert!((sig.epa_price_at(8.0, true).unwrap() - 110.6).abs() < 1e-9);
+        assert!((sig.epa_price_at(20.0, true).unwrap() - 105.4).abs() < 1e-9);
+        // Log projection stays strictly positive and monotonic.
+        let log_42 = sig.epa_price_at(42.0, true).unwrap();
+        assert!(log_42 > 0.0 && log_42 < 105.4);
+    }
+
+    #[test]
+    fn fvg_uses_causal_formation_atr_so_future_volatility_never_repaints() {
+        let mut bars: Vec<Candle> = (0..22)
+            .map(|i| Candle {
+                stamp: i as i64 * 3_600_000,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.5,
+                volume: Some(100.0),
+                taker_buy_volume: None,
+            })
+            .collect();
+        // Clean bullish FVG across indices 21, 22, 23: prev.high=101.0, next.low=104.0 (gap=3.0, ATR~2.0)
+        bars.push(Candle {
+            stamp: 22 * 3_600_000,
+            open: 100.5,
+            high: 106.0,
+            low: 100.5,
+            close: 105.5,
+            volume: Some(300.0),
+            taker_buy_volume: None,
+        });
+        bars.push(Candle {
+            stamp: 23 * 3_600_000,
+            open: 105.5,
+            high: 107.0,
+            low: 104.0,
+            close: 106.5,
+            volume: Some(180.0),
+            taker_buy_volume: None,
+        });
+        let before = detect_fvgs(&bars);
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].start_idx, 22);
+        let atr_before = before[0].formed_atr;
+
+        // Append massive volatility future bars (far above gap so gap stays unmitigated, ATR skyrockets 10x!).
+        // With causal ATR, the earlier FVG at idx=22 must STILL be recognized with identical formed_atr!
+        for k in 24..44 {
+            let base = 130.0 + (k as f64 - 24.0) * 5.0;
+            bars.push(Candle {
+                stamp: k as i64 * 3_600_000,
+                open: base,
+                high: base + 40.0,
+                low: base - 15.0,
+                close: base + 10.0,
+                volume: Some(500.0),
+                taker_buy_volume: None,
+            });
+        }
+        let after = detect_fvgs(&bars);
+        let kept = after
+            .iter()
+            .find(|z| z.start_idx == 22)
+            .expect("future volatility explosion must NOT retroactively erase earlier confirmed FVG");
+        assert!((kept.formed_atr - atr_before).abs() < 1e-12);
     }
 }

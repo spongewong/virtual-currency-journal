@@ -1085,6 +1085,7 @@ type GeminiBgOutput = Result<
 
 struct GeminiEvolveJob {
     slot: usize,
+    provider: analysis::Provider,
     asset: String,
     period: String,
     period_enum: Period,
@@ -1100,11 +1101,25 @@ struct DeepHistoryJob {
     rx: mpsc::Receiver<Option<(String, Vec<market::Candle>)>>,
 }
 
+type BatchBlindEntry = (
+    usize,
+    String,
+    Period,
+    String,
+    Vec<market::Candle>,
+    calibration::CalibrationProposal,
+);
+
+struct BatchBlindJob {
+    rx: mpsc::Receiver<Vec<BatchBlindEntry>>,
+}
+
 struct Diary {
     purchase: Option<purchase::Dialog>,
     wyckoff: [Option<WyckoffSnapshot>; 5],
     chart_history_cache: HashMap<(String, &'static str), (String, Vec<market::Candle>)>,
     deep_fetch_pending: Option<DeepHistoryJob>,
+    batch_blind_pending: Option<BatchBlindJob>,
     deep_fetch_attempted: HashMap<(String, &'static str), Instant>,
     chart_plan_cache_key: Option<ChartPlanKey>,
     chart_plan_cache: Option<resonance::TradePlan>,
@@ -1113,9 +1128,16 @@ struct Diary {
     calibration_period_idx: usize,
     calibration_proposal: Option<calibration::CalibrationProposal>,
     calibration_status: Option<String>,
+    archive_import_open: bool,
+    archive_import_input: String,
+    ai_conn_test_pending: Option<mpsc::Receiver<Result<String, String>>>,
+    ai_conn_test_status: Option<Result<String, String>>,
     gemini_evolve_pending: Option<GeminiEvolveJob>,
     evolve_provider: analysis::Provider,
     gemini_model: String,
+    ai_proxy_override: String,
+    detected_sys_proxy: Option<String>,
+    detected_sys_proxy_at: Option<Instant>,
     pending_auto_gemini_slot: Option<usize>,
     last_auto_gemini_stamp: i64,
     derivatives: HashMap<String, market::DerivativesSnapshot>,
@@ -1275,6 +1297,11 @@ impl Diary {
             .unwrap_or_default();
         let chart_log_scale = config["_chart_log_scale"].as_bool().unwrap_or(true);
         let alert_notify = config["_alert_notify"].as_bool().unwrap_or(true);
+        let ai_proxy_override = config["_ai_proxy"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_owned();
         let ema_layers = config["_chart_ema_layers"]
             .as_array()
             .filter(|arr| arr.len() == 4)
@@ -1311,6 +1338,7 @@ impl Diary {
             wyckoff: [None, None, None, None, None],
             chart_history_cache: HashMap::new(),
             deep_fetch_pending: None,
+            batch_blind_pending: None,
             deep_fetch_attempted: HashMap::new(),
             chart_plan_cache_key: None,
             chart_plan_cache: None,
@@ -1319,9 +1347,16 @@ impl Diary {
             calibration_period_idx: 1,
             calibration_proposal: None,
             calibration_status: None,
+            archive_import_open: false,
+            archive_import_input: String::new(),
+            ai_conn_test_pending: None,
+            ai_conn_test_status: None,
             gemini_evolve_pending: None,
             evolve_provider: default_evolve_provider,
             gemini_model: default_evolve_provider.default_model().into(),
+            ai_proxy_override,
+            detected_sys_proxy: None,
+            detected_sys_proxy_at: None,
             pending_auto_gemini_slot: None,
             last_auto_gemini_stamp: 0,
             derivatives: HashMap::new(),
@@ -1530,8 +1565,29 @@ impl Diary {
                 }
             }
             Event::Scan(snap) => {
-                self.scan_results.insert(snap.asset.clone(), snap);
-                self.maybe_notify_opportunity();
+                // High-frequency background verification: settle open records & log qualified 1H/4H opportunities!
+                let p_lbl = calibration::period_slot_label(snap.period);
+                if !snap.recent_bars.is_empty() {
+                    let _ = self.ledger.update_with_bars(
+                        &snap.asset,
+                        p_lbl,
+                        &snap.recent_bars,
+                        snap.updated_stamp,
+                    );
+                }
+                if snap.opportunity.is_some() {
+                    let _ = self.ledger.record_scan_opportunity(&snap);
+                }
+                // Keep home radar pill preferring 4H (or whichever scan has an active opportunity).
+                let replace_radar = snap.period == Period::FourHours
+                    || self
+                        .scan_results
+                        .get(&snap.asset)
+                        .is_none_or(|old| old.opportunity.is_none() && snap.opportunity.is_some());
+                if replace_radar {
+                    self.scan_results.insert(snap.asset.clone(), snap);
+                    self.maybe_notify_opportunity();
+                }
             }
             Event::Chart {
                 revision,
@@ -1970,6 +2026,7 @@ impl Diary {
             next["_chart_log_scale"] = json!(self.chart_log_scale);
             next["_chart_ema_layers"] = json!(self.ema_layers.to_array());
             next["_alert_notify"] = json!(self.alert_notify);
+            next["_ai_proxy"] = json!(self.ai_proxy_override.trim());
             match model::save(&next) {
                 Ok(()) => self.config = next,
                 Err(error) => self.notice = Some(format!("保存图表设置失败：{error}")),
@@ -5816,6 +5873,17 @@ impl Diary {
         }
     }
 
+    fn cached_system_proxy(&mut self, force: bool) -> Option<String> {
+        let stale = self
+            .detected_sys_proxy_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+        if force || stale {
+            self.detected_sys_proxy = market::system_proxy_url();
+            self.detected_sys_proxy_at = Some(Instant::now());
+        }
+        self.detected_sys_proxy.clone()
+    }
+
     fn analysis_dialog(&mut self, ctx: &egui::Context) {
         if let Some(receiver) = &self.analysis.pending {
             match receiver.try_recv() {
@@ -5824,7 +5892,7 @@ impl Diary {
                     self.analysis.pending = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.analysis.result = Some(Err("AI 请求已中断。"));
+                    self.analysis.result = Some(Err("AI 请求已中断。".into()));
                     self.analysis.pending = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -5833,6 +5901,10 @@ impl Diary {
         if !self.analysis.open {
             return;
         }
+        let sys_proxy_cached = self.cached_system_proxy(false);
+        let mut proxy_changed = false;
+        let mut want_refresh_proxy = false;
+        let mut want_test_conn = false;
         let closed_len = self.chart.closed_candles().len();
         let ready = self.chart.analysis_ready() && closed_len > 0;
         let period = self.chart_period.label();
@@ -5888,7 +5960,7 @@ impl Diary {
                     );
                     match result {
                         Ok(text) => ui.label(text),
-                        Err(error) => ui.colored_label(ALERT, *error),
+                        Err(error) => ui.colored_label(ALERT, error),
                     };
                 }
                 ui.add_space(10.0);
@@ -5937,6 +6009,53 @@ impl Diary {
                                 ui.hyperlink_to("获取密钥", url);
                             });
                         }
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let manual_trimmed = self.ai_proxy_override.trim();
+                            let (status_txt, status_col) = if !manual_trimmed.is_empty() {
+                                match analysis::normalize_proxy_url(manual_trimmed) {
+                                    Some(url) => (format!("代理：手动 {url}"), ACCENT_CYAN),
+                                    None => ("代理格式无效（需 HTTP，如 127.0.0.1:7890）".into(), LOSS),
+                                }
+                            } else if let Some(ref p) = sys_proxy_cached {
+                                (format!("代理：自动识别 {p}"), GAIN)
+                            } else {
+                                ("代理：未检测到系统 HTTP 代理（直连）".into(), ACCENT_AMBER)
+                            };
+                            ui.label(RichText::new(status_txt).small().color(status_col));
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.ai_proxy_override)
+                                        .desired_width(160.0)
+                                        .hint_text("手动代理(留空自动)"),
+                                )
+                                .changed()
+                            {
+                                proxy_changed = true;
+                            }
+                            if ui.add(action("重检代理")).clicked() {
+                                want_refresh_proxy = true;
+                            }
+                            let test_busy = self.ai_conn_test_pending.is_some();
+                            let has_k_now = self.analysis.provider.env_key().is_some()
+                                || !self.analysis.active_key().trim().is_empty();
+                            if ui
+                                .add_enabled(
+                                    !test_busy && has_k_now,
+                                    action(if test_busy { "测试中…" } else { "测试连接" }),
+                                )
+                                .on_hover_text("零消耗检测当前 API 密钥、网络代理与模型接口是否畅通")
+                                .clicked()
+                            {
+                                want_test_conn = true;
+                            }
+                        });
+                        if let Some(ref res) = self.ai_conn_test_status {
+                            match res {
+                                Ok(msg) => ui.label(RichText::new(msg).small().color(GAIN)),
+                                Err(err) => ui.label(RichText::new(err).small().color(LOSS)),
+                            };
+                        }
                         ui.add_space(3.0);
                         ui.label(
                             RichText::new(
@@ -5961,6 +6080,21 @@ impl Diary {
                 self.analysis.pending.is_none() && ready && has_key
             },
         );
+        if want_refresh_proxy {
+            self.cached_system_proxy(true);
+        }
+        if want_test_conn {
+            let prov = self.analysis.provider;
+            let mdl = self.analysis.model.clone();
+            let k = prov
+                .env_key()
+                .map(|(_, v)| v)
+                .unwrap_or_else(|| self.analysis.active_key().trim().into());
+            self.launch_ai_conn_test(ctx, prov, mdl, k);
+        }
+        if proxy_changed {
+            self.save_chart_preferences();
+        }
         if action == PopupAction::Dismiss {
             self.analysis.open = false;
         } else if action == PopupAction::Primary {
@@ -5970,6 +6104,7 @@ impl Diary {
                 .env_key()
                 .map(|(_, value)| value)
                 .unwrap_or_else(|| self.analysis.active_key().trim().into());
+            let manual_proxy = self.ai_proxy_override.clone();
             let method = self.analysis.method;
             let facts = self.chart.analysis_facts(method);
             let market_label = label.clone();
@@ -5993,6 +6128,7 @@ impl Diary {
                     method,
                     &facts,
                     &data,
+                    &manual_proxy,
                 ));
                 ctx.request_repaint();
             });
@@ -6142,6 +6278,147 @@ impl Diary {
         });
     }
 
+    fn launch_ai_conn_test(
+        &mut self,
+        ctx: &egui::Context,
+        provider: analysis::Provider,
+        model: String,
+        key: String,
+    ) {
+        if self.ai_conn_test_pending.is_some() {
+            return;
+        }
+        let manual_proxy = self.ai_proxy_override.clone();
+        let (tx, rx) = mpsc::channel();
+        let ctx_bg = ctx.clone();
+        self.ai_conn_test_status = None;
+        self.ai_conn_test_pending = Some(rx);
+        std::thread::spawn(move || {
+            let res = analysis::test_connection(provider, &model, &key, &manual_proxy);
+            let _ = tx.send(res);
+            ctx_bg.request_repaint();
+        });
+    }
+
+    fn poll_ai_conn_test(&mut self) {
+        let Some(ref rx) = self.ai_conn_test_pending else {
+            return;
+        };
+        let done = match rx.try_recv() {
+            Ok(res) => Some(res),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err("连接测试中断。".into())),
+            Err(mpsc::TryRecvError::Empty) => None,
+        };
+        if let Some(res) = done {
+            self.ai_conn_test_pending = None;
+            if self.calibration_open {
+                self.calibration_status = Some(match &res {
+                    Ok(m) => m.clone(),
+                    Err(e) => format!("连接测试失败：{e}"),
+                });
+            }
+            self.ai_conn_test_status = Some(res);
+        }
+    }
+
+    fn launch_batch_blind_test(&mut self, ctx: &egui::Context) {
+        if self.batch_blind_pending.is_some() {
+            return;
+        }
+        let mut assets = Vec::new();
+        if !self.chart_asset.is_empty() && self.chart_asset != "USDT" {
+            assets.push(self.chart_asset.clone());
+        }
+        for a in &self.cache.assets {
+            if a != "USDT" && !assets.contains(a) && assets.len() < 3 {
+                assets.push(a.clone());
+            }
+        }
+        if assets.is_empty() {
+            self.calibration_status = Some("请先选择或添加现货币种后再运行加速盲测。".into());
+            return;
+        }
+        let preferred = self.wyckoff_market().to_owned();
+        let ledger_snap = self.ledger.clone();
+        let use_log_pref = self.chart_log_scale;
+        let (tx, rx) = mpsc::channel();
+        let ctx_bg = ctx.clone();
+        self.batch_blind_pending = Some(BatchBlindJob { rx });
+        self.calibration_status = Some(format!(
+            "⚡ 正在拉取 {} 等 {} 个币种的深度历史 K 线（最多 3000 根/周期）并并行执行多周期样本外盲测…",
+            assets[0],
+            assets.len()
+        ));
+        std::thread::spawn(move || {
+            let mut results: Vec<BatchBlindEntry> = Vec::new();
+            let slots: [(usize, Period, &str); 3] = [
+                (0, Period::Hour, "1H"),
+                (1, Period::FourHours, "4H"),
+                (2, Period::Day, "日K"),
+            ];
+            for (a_idx, asset) in assets.into_iter().enumerate() {
+                // Active asset runs 1H + 4H + 日K; extra portfolio assets run 1H + 4H to stay fast (<8s).
+                let count = if a_idx == 0 { 3 } else { 2 };
+                for &(slot, period, lbl) in &slots[..count] {
+                    if let Some((source, bars)) = market::fetch_deep_history(&preferred, &asset, period) {
+                        if bars.len() >= 56 {
+                            let use_log = slot >= 2 || use_log_pref;
+                            let prop = calibration::run_walk_forward_calibration(
+                                &asset,
+                                lbl,
+                                &bars,
+                                use_log,
+                                &ledger_snap,
+                            );
+                            results.push((slot, asset.clone(), period, source, bars, prop));
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(results);
+            ctx_bg.request_repaint();
+        });
+    }
+
+    fn poll_batch_blind_test(&mut self) {
+        let Some(ref job) = self.batch_blind_pending else {
+            return;
+        };
+        let done = match job.rx.try_recv() {
+            Ok(res) => Some(res),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Vec::new()),
+            Err(mpsc::TryRecvError::Empty) => None,
+        };
+        let Some(results) = done else {
+            return;
+        };
+        self.batch_blind_pending = None;
+        if results.is_empty() {
+            self.calibration_status =
+                Some("深度加速盲测未获取到足够历史 K 线，请检查网络连接或代理。".into());
+            return;
+        }
+        let mut total_bars = 0usize;
+        let mut total_samples = 0u32;
+        let groups = results.len();
+        for (slot, asset, period, source, bars, prop) in results {
+            total_bars += bars.len();
+            total_samples += prop.sample_in as u32 + prop.sample_oos as u32;
+            self.ledger.record_blind_test_snapshot(&prop);
+            self.store_deep_bars(slot, &asset, period, source, bars);
+            if asset == self.chart_asset && self.calibration_period_idx.min(4) == slot {
+                self.calibration_proposal = Some(prop);
+            }
+        }
+        let ready = self
+            .ledger
+            .readiness_assessment(self.calibration_proposal.as_ref());
+        self.calibration_status = Some(format!(
+            "✓ 深度加速盲测完成：覆盖 {groups} 组币种×周期（共 {total_bars} 根 K 线 · 本轮检验 {total_samples} 笔独立样本）｜总体完成度 {:.0}% [{}]",
+            ready.progress_pct, ready.grade_label
+        ));
+    }
+
     fn poll_deep_history_fetch(&mut self) {
         let Some(ref job) = self.deep_fetch_pending else {
             return;
@@ -6200,12 +6477,13 @@ impl Diary {
         let lbl = ["1H", "4H", "日K", "周K", "月K"][idx];
         let period_enum = Self::slot_to_period(idx);
         let local_bars = self.best_bars_for_slot(idx);
-        let need_deep_fetch = local_bars.len() < 200;
+        let need_deep_fetch = local_bars.len() < 800;
         let use_log = idx >= 2 || self.chart_log_scale;
         let active_prof = self.ledger.active_profile(&self.chart_asset, lbl);
         let ledger_snapshot = self.ledger.clone();
         let preferred_market = self.wyckoff_market().to_owned();
         let model = self.gemini_model.clone();
+        let manual_proxy = self.ai_proxy_override.clone();
         let (tx, rx) = mpsc::channel();
         let ctx_bg = ctx.clone();
         let asset_name = self.chart_asset.clone();
@@ -6213,6 +6491,7 @@ impl Diary {
 
         self.gemini_evolve_pending = Some(GeminiEvolveJob {
             slot: idx,
+            provider,
             asset: asset_name.clone(),
             period: period_name.clone(),
             period_enum,
@@ -6222,7 +6501,7 @@ impl Diary {
         });
         self.calibration_status = Some(if need_deep_fetch {
             format!(
-                "📡 本地 {period_name} 仅 {} 根，正在自动拉取深度历史 K 线（最多1000根）并唤醒 {p_name} ({model}) 对 {asset_name} 进行自我鞭策与盲测进化…",
+                "📡 本地 {period_name} 仅 {} 根，正在自动拉取深度历史 K 线（最多3000根）并唤醒 {p_name} ({model}) 对 {asset_name} 进行自我鞭策与盲测进化…",
                 local_bars.len()
             )
         } else {
@@ -6269,8 +6548,13 @@ impl Diary {
                     active_prof,
                     &ledger_snapshot,
                 );
-                let reply = analysis::evolve_strategy(provider, &model, &key, &dossier)
-                    .map_err(str::to_owned)?;
+                let reply = analysis::evolve_strategy(
+                    provider,
+                    &model,
+                    &key,
+                    &dossier,
+                    &manual_proxy,
+                )?;
                 Ok((bars, source, prop, reply))
             })();
             let _ = tx.send(outcome);
@@ -6282,9 +6566,12 @@ impl Diary {
         let Some(ref job) = self.gemini_evolve_pending else {
             return;
         };
+        let p_label = job.provider.short_label();
         let done = match job.rx.try_recv() {
             Ok(res) => Some(res),
-            Err(mpsc::TryRecvError::Disconnected) => Some(Err("Gemini 进化请求已中断。".into())),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err(format!("{p_label} 进化请求已中断。")))
+            }
             Err(mpsc::TryRecvError::Empty) => None,
         };
         let Some(result) = done else {
@@ -6350,12 +6637,14 @@ impl Diary {
                         }
                     }
                     Err(err) => {
-                        self.calibration_status = Some(format!("Gemini 提案校验失败：{err}"));
+                        self.calibration_status =
+                            Some(format!("{} 提案校验失败：{err}", job.provider.short_label()));
                     }
                 }
             }
             Err(err) => {
-                self.calibration_status = Some(format!("Gemini 唤醒失败：{err}"));
+                self.calibration_status =
+                    Some(format!("{} 唤醒失败：{err}", job.provider.short_label()));
             }
         }
     }
@@ -6376,6 +6665,7 @@ impl Diary {
             use_log,
             &self.ledger,
         );
+        self.ledger.record_blind_test_snapshot(&prop);
         self.calibration_proposal = Some(prop);
     }
 
@@ -6399,7 +6689,21 @@ impl Diary {
         let mut want_gemini_evolve = false;
         let mut want_revive = false;
         let mut want_deep_fetch = false;
+        let mut want_batch_blind = false;
+        let mut want_test_conn = false;
+        let mut want_rollback = false;
+        let mut want_export_archive = false;
+        let mut want_import_archive = false;
         let mut want_adopt_gen: Option<usize> = None;
+        let mut want_refresh_proxy = false;
+        let mut proxy_changed = false;
+        let sys_proxy_cached = self.cached_system_proxy(false);
+        let batch_busy = self.batch_blind_pending.is_some();
+        let conn_test_busy = self.ai_conn_test_pending.is_some();
+        let can_rollback = self.ledger.can_rollback(&asset, active_lbl);
+        let readiness = self
+            .ledger
+            .readiness_assessment(self.calibration_proposal.as_ref());
         let mut auto_cal = self.ledger.auto_calibrate;
         let mut auto_gemini = self.ledger.survival.auto_gemini_evolve;
         let avail_bars = self.best_bars_for_slot(selected_idx).len();
@@ -6430,7 +6734,98 @@ impl Diary {
             "关闭",
             "运行本地盲测",
             |ui| {
-                // Featured Top Card: Multi-AI Self-Funding Survival Console
+                // Top-Level Card: Overall Self-Test Completion & Readiness Progress Bar
+                let ready_col = if readiness.reached_excellent {
+                    GAIN
+                } else if readiness.progress_pct >= 65.0 {
+                    ACCENT_CYAN
+                } else if readiness.progress_pct >= 30.0 {
+                    ACCENT_AMBER
+                } else {
+                    LOSS
+                };
+                Frame::new()
+                    .fill(WELL)
+                    .stroke(Stroke::new(1.2_f32, with_alpha(ready_col, 175)))
+                    .corner_radius(10.0)
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "📊 技术分析总体自测完成度：{:.0}% · [{}]",
+                                    readiness.progress_pct, readiness.grade_label
+                                ))
+                                .strong()
+                                .color(ready_col),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "成熟度：{} · 独立样本 {}/{} 笔（盲测 {} · 覆盖 {} 组）· 实盘已结算 {}/{} 笔",
+                                    readiness.maturity.label(),
+                                    readiness.total_independent_samples,
+                                    readiness.target_samples,
+                                    readiness.total_oos_samples,
+                                    readiness.pairs_tested,
+                                    readiness.live_settled,
+                                    readiness.target_live,
+                                ))
+                                .small()
+                                .color(INK),
+                            );
+                            if ui
+                                .add_enabled(
+                                    !batch_busy && !asset.is_empty() && asset != "USDT",
+                                    primary_action(if batch_busy {
+                                        "⚡ 加速盲测中…"
+                                    } else {
+                                        "⚡ 深度全周期加速盲测"
+                                    }),
+                                )
+                                .on_hover_text("一键拉取最多 3000 根历史 K 线并跨 1H/4H/日K 与多币种并行盲测，快速扩充独立验证样本")
+                                .clicked()
+                            {
+                                want_batch_blind = true;
+                            }
+                            if batch_busy {
+                                ui.spinner();
+                            }
+                        });
+                        ui.add_space(3.0);
+                        ui.add(
+                            egui::ProgressBar::new((readiness.progress_pct / 100.0).clamp(0.0, 1.0))
+                                .desired_height(14.0)
+                                .fill(ready_col)
+                                .text(format!(
+                                    "{:.0}% · 样本 {}/{} · 扣费后OOS期望 {:+.2}R · PF {:.2}",
+                                    readiness.progress_pct,
+                                    readiness.total_independent_samples,
+                                    readiness.target_samples,
+                                    readiness.weighted_oos_exp_r,
+                                    readiness.weighted_oos_pf,
+                                )),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "分项进度：历史样本量 {}/40 · 样本外净期望与风控 {}/30 · 实盘前向验证 {}/20 · 多周期与AI进化 {}/10",
+                                readiness.samples_score,
+                                readiness.oos_quality_score,
+                                readiness.live_score,
+                                readiness.ai_evolve_score,
+                            ))
+                            .small()
+                            .color(DIM),
+                        );
+                        ui.label(
+                            RichText::new(&readiness.gap_hint)
+                                .small()
+                                .color(if readiness.reached_excellent { GAIN } else { ACCENT_AMBER }),
+                        );
+                    });
+                ui.add_space(6.0);
+
+                // Featured Card: Multi-AI Self-Funding Survival Console
                 let surv_color = match surv_state {
                     calibration::SurvivalState::Thriving => GAIN,
                     calibration::SurvivalState::Healthy => ACCENT_CYAN,
@@ -6585,6 +6980,60 @@ impl Diary {
                             }
                         });
                         ui.checkbox(&mut auto_gemini, "实盘结算后自动唤醒当前 AI 反思进化（每30分钟限频 · 断供自动停用）");
+                        ui.add_space(2.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let manual_trimmed = self.ai_proxy_override.trim();
+                            let (p_text, p_col) = if !manual_trimmed.is_empty() {
+                                match analysis::normalize_proxy_url(manual_trimmed) {
+                                    Some(url) => (format!("🌐 网络代理：手动 {url}"), ACCENT_CYAN),
+                                    None => (
+                                        "🌐 代理格式无效（需 HTTP，如 127.0.0.1:7890）".into(),
+                                        LOSS,
+                                    ),
+                                }
+                            } else if let Some(ref p) = sys_proxy_cached {
+                                (format!("🌐 网络代理：已自动识别 {p}"), GAIN)
+                            } else {
+                                (
+                                    "🌐 网络代理：未检测到系统 HTTP 代理（当前直连）".into(),
+                                    ACCENT_AMBER,
+                                )
+                            };
+                            ui.label(RichText::new(p_text).small().color(p_col));
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.ai_proxy_override)
+                                        .desired_width(168.0)
+                                        .hint_text("手动HTTP代理(留空自动)"),
+                                )
+                                .changed()
+                            {
+                                proxy_changed = true;
+                            }
+                            if ui
+                                .add(action("重检代理"))
+                                .on_hover_text("重新读取系统网络代理设置（开启/切换 Clash、Surge、v2ray 等代理后点此立即刷新）")
+                                .clicked()
+                            {
+                                want_refresh_proxy = true;
+                            }
+                            let cur_p = self.evolve_provider;
+                            let cur_k_ok = cur_p.env_key().is_some()
+                                || !self.analysis.key_for(cur_p).trim().is_empty();
+                            if ui
+                                .add_enabled(
+                                    !conn_test_busy && cur_k_ok,
+                                    action(if conn_test_busy { "测试中…" } else { "测试连接" }),
+                                )
+                                .on_hover_text("零消耗测试当前 Gemini / GPT / DeepSeek 密钥、代理与接口连通性（不扣供养金）")
+                                .clicked()
+                            {
+                                want_test_conn = true;
+                            }
+                            if conn_test_busy {
+                                ui.spinner();
+                            }
+                        });
 
                         // Latest Gemini Self-Critique & OOS Courtroom Verdict
                         if let Some(ev) = self.ledger.evolutions.first() {
@@ -6708,10 +7157,10 @@ impl Diary {
                         .color(depth_col),
                     );
                     if !fetching_deep
-                        && avail_bars < 900
+                        && avail_bars < 2600
                         && ui
-                            .add(action("拉取深度K线"))
-                            .on_hover_text("从交易所拉取最多 1000 根历史 K 线并缓存，供 K 线图与 AI 样本外盲测使用")
+                            .add(action("拉取深度K线(3000根)"))
+                            .on_hover_text("分页从交易所拉取最多 3000 根历史 K 线并缓存，大幅扩充样本外盲测数据量")
                             .clicked()
                     {
                         want_deep_fetch = true;
@@ -6719,7 +7168,7 @@ impl Diary {
                     ui.separator();
                     ui.checkbox(&mut auto_cal, "达标后自动温和校准")
                         .on_hover_text(
-                            "开启后，每当某币种×周期新结算满5笔且总样本≥10笔时，自动跑样本外盲测；仅在严格跑赢默认基准且在护栏范围内时才平滑更新",
+                            "严格防过拟合保护：仅在独立有效样本 ≥30 笔、盲测 ≥12 笔、扣费后样本外期望跑赢基准 >+0.05R 且 PF≥1.05 时才允许自动升级",
                         );
                 });
 
@@ -6744,6 +7193,14 @@ impl Diary {
                         if ui.add(action("恢复默认基准")).clicked() {
                             want_reset = true;
                         }
+                        if can_rollback
+                            && ui
+                                .add(action("回退上一版"))
+                                .on_hover_text("立即回退至上一次升级前的已保存参数版本")
+                                .clicked()
+                        {
+                            want_rollback = true;
+                        }
                     } else {
                         ui.label(
                             RichText::new("当前生效：默认基准参数（未修改 · 严格防过拟合保护）")
@@ -6760,16 +7217,54 @@ impl Diary {
                     }
                     if ui
                         .add(action("导出复盘摘要"))
-                        .on_hover_text("导出脱敏 Markdown 复盘摘要（不含资金与私钥），自动保存本地并复制到剪贴板，可直接发给 AI 迭代算法")
+                        .on_hover_text("导出脱敏 Markdown 复盘摘要（含记录/验证时间，不含资金与私钥），自动保存本地并复制到剪贴板")
                         .clicked()
                     {
                         want_export = true;
                     }
+                    if ui
+                        .add(action("导出策略档案"))
+                        .on_hover_text("导出含完整性校验值的版本化策略档案（不含密钥与持仓），支持跨机器复现导入")
+                        .clicked()
+                    {
+                        want_export_archive = true;
+                    }
+                    if ui
+                        .add(action("导入策略档案"))
+                        .on_hover_text("从剪贴板 JSON 或本地档案路径导入并校验策略参数")
+                        .clicked()
+                    {
+                        self.archive_import_open = !self.archive_import_open;
+                    }
                 });
+                if self.archive_import_open {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.archive_import_input)
+                                .desired_width(360.0)
+                                .hint_text("粘贴导出的策略档案 JSON 或本地 .json 文件路径"),
+                        );
+                        if ui.add(primary_action("校验并导入")).clicked() {
+                            want_import_archive = true;
+                        }
+                        if ui.add(action("取消")).clicked() {
+                            self.archive_import_open = false;
+                            self.archive_import_input.clear();
+                        }
+                    });
+                }
 
                 if let Some(ref msg) = self.calibration_status {
                     ui.add_space(4.0);
-                    ui.label(RichText::new(msg).small().color(ACCENT_AMBER));
+                    let status_col = if msg.starts_with('✓') {
+                        GAIN
+                    } else if msg.contains("失败") || msg.contains('☠') {
+                        LOSS
+                    } else {
+                        ACCENT_AMBER
+                    };
+                    ui.label(RichText::new(msg).small().color(status_col));
                 }
 
                 ui.separator();
@@ -6793,8 +7288,13 @@ impl Diary {
                     ui.label(RichText::new(&prop.summary).color(sum_color));
                     ui.label(
                         RichText::new(format!(
-                            "分析深度：{} 根有效 K 线（前 65% 训练 {} 笔 · 后 35% 盲测 {} 笔 · 本地实盘已结算 {} 笔）",
-                            prop.bars_analyzed, prop.sample_in, prop.sample_oos, prop.live_settled
+                            "分析深度：{} 根有效 K 线（前 62% 训练 {} 笔 → 28 根防泄露禁区 → 后 35% 盲测 {} 笔 · 实盘已结算 {} 笔 · 成熟度：{}）· 已扣双边成本 {:.2}%/往返",
+                            prop.bars_analyzed,
+                            prop.sample_in,
+                            prop.sample_oos,
+                            prop.live_settled,
+                            prop.maturity.label(),
+                            prop.cost_model.round_trip_rate() * 100.0,
                         ))
                         .small()
                         .color(MUTED),
@@ -6802,19 +7302,28 @@ impl Diary {
                     ui.add_space(4.0);
                     egui::Grid::new("oos compare grid")
                         .striped(true)
-                        .spacing([14.0, 4.0])
+                        .spacing([12.0, 4.0])
                         .show(ui, |ui| {
-                            for hdr in ["方案", "盲测样本", "盲测胜率", "单笔期望", "平均MAE/MFE", "扫损反拉率"] {
+                            for hdr in ["方案", "盲测结算(到期/未完)", "扣费胜率", "净期望R", "PF / 最大回撤", "MAE / MFE"] {
                                 ui.label(RichText::new(hdr).small().color(DIM));
                             }
                             ui.end_row();
                             let b = prop.baseline_oos;
                             ui.label(RichText::new("默认基准").small().color(INK));
-                            ui.label(RichText::new(format!("{}笔({}胜/{}负)", b.total, b.wins, b.losses)).small());
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}笔({}胜/{}负 · 到期{}/未完{})",
+                                    b.total, b.wins, b.losses, b.expired, b.incomplete
+                                ))
+                                .small(),
+                            );
                             ui.label(RichText::new(format!("{:.1}%", b.win_rate_pct)).small());
                             ui.label(RichText::new(format!("{:+.2}R", b.expectancy_r)).small());
+                            ui.label(
+                                RichText::new(format!("{:.2} / -{:.2}R", b.profit_factor, b.max_drawdown_r))
+                                    .small(),
+                            );
                             ui.label(RichText::new(format!("{:.2}R / {:.2}R", b.avg_mae_r, b.avg_mfe_r)).small());
-                            ui.label(RichText::new(format!("{:.0}%", b.near_miss_pct)).small());
                             ui.end_row();
 
                             let c = prop.candidate_oos;
@@ -6823,7 +7332,13 @@ impl Diary {
                                     .small()
                                     .color(if prop.approved_by_oos { GAIN } else { DIM }),
                             );
-                            ui.label(RichText::new(format!("{}笔({}胜/{}负)", c.total, c.wins, c.losses)).small());
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}笔({}胜/{}负 · 到期{}/未完{})",
+                                    c.total, c.wins, c.losses, c.expired, c.incomplete
+                                ))
+                                .small(),
+                            );
                             ui.label(
                                 RichText::new(format!("{:.1}%", c.win_rate_pct))
                                     .small()
@@ -6834,8 +7349,12 @@ impl Diary {
                                     .small()
                                     .color(if c.expectancy_r > b.expectancy_r { GAIN } else { INK }),
                             );
+                            ui.label(
+                                RichText::new(format!("{:.2} / -{:.2}R", c.profit_factor, c.max_drawdown_r))
+                                    .small()
+                                    .color(if c.profit_factor > b.profit_factor { GAIN } else { INK }),
+                            );
                             ui.label(RichText::new(format!("{:.2}R / {:.2}R", c.avg_mae_r, c.avg_mfe_r)).small());
-                            ui.label(RichText::new(format!("{:.0}%", c.near_miss_pct)).small());
                             ui.end_row();
                         });
 
@@ -6914,18 +7433,65 @@ impl Diary {
                     ui.add_space(4.0);
                     egui::Grid::new("signal ledger table")
                         .striped(true)
-                        .spacing([10.0, 3.0])
+                        .spacing([9.0, 3.0])
                         .show(ui, |ui| {
-                            for hdr in ["币种/周期", "模式", "进场参考", "T1 / 防守", "状态", "盈亏R", "MAE/MFE"] {
+                            for hdr in [
+                                "币种/周期",
+                                "记录时间",
+                                "验证/结算时间",
+                                "模式",
+                                "进场参考",
+                                "T1 / 防守",
+                                "状态",
+                                "盈亏R",
+                                "MAE/MFE",
+                            ] {
                                 ui.label(RichText::new(hdr).small().color(DIM));
                             }
                             ui.end_row();
-                            for rec in self.ledger.records.iter().take(15) {
+                            for rec in self.ledger.records.iter().take(20) {
                                 ui.label(
                                     RichText::new(format!("{} {}", rec.asset, rec.period))
                                         .small()
                                         .color(INK),
                                 );
+                                let rec_short = if rec.created_stamp > 0 {
+                                    beijing(rec.created_stamp, "%m-%d %H:%M")
+                                } else {
+                                    "—".into()
+                                };
+                                let rec_full = if rec.created_stamp > 0 {
+                                    beijing(rec.created_stamp, "%Y-%m-%d %H:%M:%S 北京时间")
+                                } else {
+                                    "未知时间".into()
+                                };
+                                ui.label(RichText::new(rec_short).small().color(DIM))
+                                    .on_hover_text(format!("信号录入时间：{rec_full}"));
+                                let (set_short, set_hover) = match rec.settled_stamp.filter(|&s| s > 0) {
+                                    Some(ts) => {
+                                        let px_note = rec
+                                            .settled_price
+                                            .map(|p| format!(" · 结算价 {}", chart::price(p)))
+                                            .unwrap_or_default();
+                                        (
+                                            beijing(ts, "%m-%d %H:%M"),
+                                            format!(
+                                                "验证结算时间：{}{px_note}",
+                                                beijing(ts, "%Y-%m-%d %H:%M:%S 北京时间")
+                                            ),
+                                        )
+                                    }
+                                    None => (
+                                        "验证中…".into(),
+                                        "实时跟踪中，待触发 T1/T2/止损或到期后自动记录结算时间".into(),
+                                    ),
+                                };
+                                ui.label(
+                                    RichText::new(set_short)
+                                        .small()
+                                        .color(if rec.outcome.is_settled() { INK } else { MUTED }),
+                                )
+                                .on_hover_text(set_hover);
                                 ui.label(RichText::new(&rec.tier).small().color(DIM));
                                 ui.label(RichText::new(chart::price(rec.entry_price)).small());
                                 ui.label(
@@ -6966,11 +7532,37 @@ impl Diary {
             },
         );
 
+        if want_refresh_proxy {
+            let fresh = self.cached_system_proxy(true);
+            self.calibration_status = Some(match fresh {
+                Some(p) => format!("✓ 已重新检测到系统代理：{p}"),
+                None => match market::socks_only_proxy_detected() {
+                    Some(socks) => format!(
+                        "⚠ 检测到系统仅开启了 SOCKS 代理({socks})，请在代理软件中开启 HTTP 代理或在上方填入 HTTP 端口"
+                    ),
+                    None => "未检测到系统 HTTP/HTTPS 代理（若已开代理，请在上方手动填入 HTTP 代理端口，如 127.0.0.1:7890）".into(),
+                },
+            });
+        }
+        if want_test_conn {
+            let prov = self.evolve_provider;
+            let mdl = self.gemini_model.clone();
+            if let Some(key) = self.gemini_api_key() {
+                self.calibration_status = Some(format!("正在零消耗测试 {} 连接与密钥有效性…", prov.short_label()));
+                self.launch_ai_conn_test(ctx, prov, mdl, key);
+            }
+        }
+        if want_batch_blind {
+            self.launch_batch_blind_test(ctx);
+        }
+        if proxy_changed {
+            self.save_chart_preferences();
+        }
         if auto_cal != self.ledger.auto_calibrate {
             self.ledger.auto_calibrate = auto_cal;
             let _ = self.ledger.save();
             self.calibration_status = Some(if auto_cal {
-                "✓ 已开启自动温和校准（仅在盲测跑赢基准且样本≥10笔时自动生效）".into()
+                "✓ 已开启严格防过拟合自动校准（需独立样本 ≥30 笔、盲测 ≥12 笔且扣费后跑赢基准才自动生效）".into()
             } else {
                 "已关闭自动温和校准（改为手动一键校准模式）".into()
             });
@@ -6995,7 +7587,7 @@ impl Diary {
         if want_deep_fetch {
             self.launch_deep_history_fetch(ctx, selected_idx);
             self.calibration_status = Some(format!(
-                "📡 正在从交易所拉取 {asset} {active_lbl} 深度历史 K 线（最多 1000 根）…"
+                "📡 正在分页拉取 {asset} {active_lbl} 深度历史 K 线（最多 3000 根）…"
             ));
         }
         if want_gemini_evolve {
@@ -7041,6 +7633,60 @@ impl Diary {
             self.recompute_resonance();
             self.run_calibration_for_slot(self.calibration_period_idx);
             self.calibration_status = Some(format!("已将 {asset} {active_lbl} 恢复为默认基准参数"));
+        }
+        if want_rollback {
+            if let Some(restored) = self.ledger.rollback_profile(&asset, active_lbl) {
+                self.recompute_resonance();
+                self.run_calibration_for_slot(self.calibration_period_idx);
+                self.calibration_status = Some(format!(
+                    "✓ 已将 {asset} {active_lbl} 回退至上一版参数（止损 {:.2}x · T1 {:.2}x · 最小RR {:.2}）",
+                    restored.sl_buffer_mult, restored.t1_mult, restored.min_rr
+                ));
+            } else {
+                self.calibration_status = Some("暂无可回退的历史参数版本。".into());
+            }
+        }
+        if want_export_archive {
+            match self.ledger.export_strategy_archive(
+                &asset,
+                active_lbl,
+                self.calibration_proposal.as_ref(),
+            ) {
+                Ok((json_text, path)) => {
+                    ctx.copy_text(json_text);
+                    self.calibration_status = Some(format!(
+                        "✓ 已导出含校验值的策略档案（已复制剪贴板并保存至 {}）",
+                        path.display()
+                    ));
+                }
+                Err(err) => {
+                    self.calibration_status = Some(format!("策略档案导出失败：{err}"));
+                }
+            }
+        }
+        if want_import_archive {
+            let input = self.archive_import_input.trim().to_owned();
+            let raw = if input.starts_with('{') {
+                Ok(input)
+            } else if !input.is_empty() {
+                std::fs::read_to_string(&input).map_err(|e| format!("读取档案文件失败：{e}"))
+            } else {
+                Err("请先粘贴导出的策略档案 JSON 或输入本地 .json 文件路径。".into())
+            };
+            match raw.and_then(|txt| self.ledger.import_strategy_archive_str(&txt)) {
+                Ok((a, p, prof)) => {
+                    self.recompute_resonance();
+                    self.archive_import_open = false;
+                    self.archive_import_input.clear();
+                    self.calibration_status = Some(format!(
+                        "✓ 档案校验通过并已导入 {a} {p}（止损 {:.2}x · T1 {:.2}x · 最小RR {:.2}）",
+                        prof.sl_buffer_mult, prof.t1_mult, prof.min_rr
+                    ));
+                }
+                Err(err) => {
+                    self.calibration_status = Some(format!("导入失败：{err}"));
+                }
+            }
         }
         if want_track_now {
             let slot_idx = self.calibration_period_idx.min(4);
@@ -7738,6 +8384,8 @@ impl eframe::App for Diary {
                 }
             });
         self.poll_deep_history_fetch();
+        self.poll_batch_blind_test();
+        self.poll_ai_conn_test();
         self.poll_gemini_evolution();
         if let Some(slot) = self.pending_auto_gemini_slot.take() {
             if self.ledger.survival.auto_gemini_evolve

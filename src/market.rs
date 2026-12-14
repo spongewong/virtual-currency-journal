@@ -37,6 +37,9 @@ pub struct ScanSnapshot {
     pub price: f64,
     pub checklist: crate::resonance::OpportunityChecklist,
     pub opportunity: Option<crate::resonance::EntryOpportunity>,
+    pub pillars_aligned: [bool; 3],
+    pub had_prz: bool,
+    pub recent_bars: Vec<Candle>,
     pub updated_stamp: i64,
 }
 
@@ -137,8 +140,10 @@ fn parse_macos_scutil_proxy(output: &str) -> Option<String> {
     }
 }
 
-/// Detects an HTTP/HTTPS proxy from environment variables or macOS system proxy settings.
-pub fn system_proxy() -> Option<ureq::Proxy> {
+/// Detects an HTTP/HTTPS proxy URL string from environment variables or macOS system proxy settings.
+/// Uses absolute `/usr/sbin/scutil` so macOS `.app` bundles launched from Finder (without `/usr/sbin` in PATH)
+/// always detect the system proxy reliably.
+pub fn system_proxy_url() -> Option<String> {
     let from_env = [
         "HTTPS_PROXY",
         "https_proxy",
@@ -154,25 +159,89 @@ pub fn system_proxy() -> Option<ureq::Proxy> {
         if trimmed.is_empty() {
             return None;
         }
-        ureq::Proxy::new(trimmed).ok()
+        let candidate = if trimmed.contains("://") {
+            trimmed.to_owned()
+        } else {
+            format!("http://{trimmed}")
+        };
+        if candidate.to_ascii_lowercase().starts_with("socks") {
+            return None;
+        }
+        ureq::Proxy::new(&candidate).ok()?;
+        Some(candidate)
     });
     if from_env.is_some() {
         return from_env;
     }
     #[cfg(target_os = "macos")]
     {
-        let output = std::process::Command::new("scutil")
-            .arg("--proxy")
-            .output()
-            .ok()?;
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            if let Some(url) = parse_macos_scutil_proxy(&text) {
-                return ureq::Proxy::new(&url).ok();
+        for bin in ["/usr/sbin/scutil", "scutil"] {
+            let Ok(output) = std::process::Command::new(bin).arg("--proxy").output() else {
+                continue;
+            };
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                if let Some(url) = parse_macos_scutil_proxy(&text) {
+                    if ureq::Proxy::new(&url).is_ok() {
+                        return Some(url);
+                    }
+                }
             }
+            break;
         }
     }
     None
+}
+
+/// On macOS, detects whether ONLY a SOCKS proxy is configured (without HTTP/HTTPS proxy)
+/// so the UI and error messages can give a crystal-clear actionable hint.
+pub fn socks_only_proxy_detected() -> Option<String> {
+    if system_proxy_url().is_some() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for bin in ["/usr/sbin/scutil", "scutil"] {
+            let Ok(output) = std::process::Command::new(bin).arg("--proxy").output() else {
+                continue;
+            };
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                return parse_macos_scutil_socks(&text);
+            }
+            break;
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_scutil_socks(output: &str) -> Option<String> {
+    let mut socks_enable = false;
+    let mut host = String::new();
+    let mut port = String::new();
+    for line in output.lines() {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        match key.trim() {
+            "SOCKSEnable" => socks_enable = val.trim() == "1",
+            "SOCKSProxy" => host = val.trim().to_owned(),
+            "SOCKSPort" => port = val.trim().to_owned(),
+            _ => {}
+        }
+    }
+    if socks_enable && !host.is_empty() && !port.is_empty() {
+        Some(format!("socks5://{host}:{port}"))
+    } else {
+        None
+    }
+}
+
+/// Detects an HTTP/HTTPS proxy from environment variables or macOS system proxy settings.
+pub fn system_proxy() -> Option<ureq::Proxy> {
+    let url = system_proxy_url()?;
+    ureq::Proxy::new(&url).ok()
 }
 
 fn agent() -> ureq::Agent {
@@ -762,28 +831,55 @@ fn fetch_candles(
     )
 }
 
-/// On-demand deep historical candle loader (up to 1000 bars across Binance/OKX/Gate failover)
-/// for K-line chart & Walk-Forward AI self-verification.
-pub fn fetch_deep_history(
+/// Multi-page deep historical candle loader (up to `target_bars`, e.g. 3000 bars across
+/// Binance / OKX / Gate failover) for expanded Walk-Forward blind testing & AI self-verification.
+pub fn fetch_deep_history_extended(
     preferred: &str,
     asset: &str,
     period: Period,
+    target_bars: usize,
 ) -> Option<(String, Vec<Candle>)> {
     if asset.is_empty() || asset == "USDT" {
         return None;
     }
+    let desired = target_bars.clamp(HISTORY_LIMIT, 3600);
+    let other_pages = desired.div_ceil(HISTORY_LIMIT).clamp(1, 4);
+    let okx_pages = desired.div_ceil(300).clamp(4, 12);
     let agent = agent();
     for market in std::iter::once(preferred)
         .chain(EXCHANGES.into_iter().filter(|m| *m != preferred))
         .filter(|m| period.interval(m).is_some())
     {
-        let raw = fetch_candles(&agent, market, asset, period, true);
+        let raw = candle_window(
+            &agent,
+            market,
+            asset,
+            period,
+            HISTORY_LIMIT,
+            okx_pages,
+            other_pages,
+        );
         let bars = period.aggregate(raw);
         if bars.len() >= 2 {
             return Some((market.into(), bars));
         }
     }
     None
+}
+
+/// On-demand deep historical candle loader (default up to 3000 bars across Binance/OKX/Gate)
+/// for K-line chart & Walk-Forward AI self-verification.
+pub fn fetch_deep_history(
+    preferred: &str,
+    asset: &str,
+    period: Period,
+) -> Option<(String, Vec<Candle>)> {
+    let target = match period {
+        Period::Hour | Period::FourHours => 3000,
+        Period::Day => 2000,
+        _ => HISTORY_LIMIT,
+    };
+    fetch_deep_history_extended(preferred, asset, period, target)
 }
 
 #[derive(Default)]
@@ -1370,7 +1466,7 @@ pub fn start(
         });
     }
 
-    // 3.5) Multi-asset portfolio/watchlist opportunity radar scanner (4H + 1D macro anchor).
+    // 3.5) Multi-asset high-frequency opportunity radar & forward-verification scanner (1H + 4H + 1D macro).
     {
         let (tx, ctx, selection, stop) = (
             tx.clone(),
@@ -1382,7 +1478,7 @@ pub fn start(
             let agent = agent();
             let mut next_scan: HashMap<String, Instant> = HashMap::new();
             // Gentle startup delay so primary quotes & active chart load immediately first.
-            thread::sleep(Duration::from_secs(4));
+            thread::sleep(Duration::from_secs(3));
             while !stop.load(Ordering::Relaxed) {
                 let (market, active_asset, targets) = {
                     let choice = lock_mut(&selection);
@@ -1395,7 +1491,7 @@ pub fn start(
                         .assets
                         .iter()
                         .filter(|a| a.as_str() != "USDT" && a.as_str() != choice.chart_asset.as_str())
-                        .take(12)
+                        .take(16)
                         .cloned()
                         .collect();
                     (req, choice.chart_asset.clone(), list)
@@ -1417,26 +1513,28 @@ pub fn start(
                         continue;
                     }
                     scanned_any = true;
+                    let mut h1_bars = Vec::new();
                     let mut h4_bars = Vec::new();
                     let mut d1_bars = Vec::new();
                     for m in std::iter::once(market.as_str())
                         .chain(EXCHANGES.into_iter().filter(|e| *e != market.as_str()))
                     {
-                        let bars = candle_window(&agent, m, &asset, Period::FourHours, 120, 1, 1);
+                        let bars = candle_window(&agent, m, &asset, Period::FourHours, 140, 1, 1);
                         if bars.len() >= 30 {
                             h4_bars = bars;
+                            h1_bars = candle_window(&agent, m, &asset, Period::Hour, 140, 1, 1);
                             d1_bars = candle_window(&agent, m, &asset, Period::Day, 120, 1, 1);
                             break;
                         }
                     }
                     next_scan.insert(
                         asset.clone(),
-                        Instant::now() + Duration::from_secs(if h4_bars.is_empty() { 45 } else { 75 }),
+                        Instant::now() + Duration::from_secs(if h4_bars.is_empty() { 30 } else { 35 }),
                     );
                     if h4_bars.len() >= 30 {
                         let now_ms = Utc::now().timestamp_millis();
                         let wy_4h = crate::wyckoff::read_live(&h4_bars, Period::FourHours.duration_ms(), now_ms);
-                        let macro_bias = if d1_bars.len() >= 24 {
+                        let macro_bias_1d = if d1_bars.len() >= 24 {
                             let wy_1d = crate::wyckoff::read_live(&d1_bars, Period::Day.duration_ms(), now_ms);
                             if wy_1d.bias != crate::wyckoff::Bias::Neutral {
                                 Some(wy_1d.bias)
@@ -1447,23 +1545,79 @@ pub fn start(
                         } else {
                             None
                         };
-                        let macro_channel = crate::resonance::macro_channel_levels(&d1_bars, true);
+                        let macro_channel_1d = crate::resonance::macro_channel_levels(&d1_bars, true);
                         let deriv = fetch_derivatives(&agent, &market, &asset);
+
+                        // Scan 1H fast verification slot (anchored by 4H macro)
+                        if h1_bars.len() >= 30 {
+                            let wy_1h = crate::wyckoff::read_live(&h1_bars, Period::Hour.duration_ms(), now_ms);
+                            let macro_4h_bias = if wy_4h.bias != crate::wyckoff::Bias::Neutral {
+                                Some(wy_4h.bias)
+                            } else {
+                                let t = crate::wyckoff::macro_trend_bias(&h4_bars);
+                                (t != crate::wyckoff::Bias::Neutral).then_some(t)
+                            };
+                            let rctx_1h = crate::resonance::AnalysisContext {
+                                macro_bias: macro_4h_bias,
+                                macro_channel: crate::resonance::macro_channel_levels(&h4_bars, false),
+                                macro_period: "4H",
+                                derivatives: deriv.as_ref(),
+                                use_log: false,
+                                calibration: None,
+                            };
+                            if let Some(rep) = crate::resonance::analyze_with_context(&h1_bars, &wy_1h, &rctx_1h, "1H") {
+                                let dir_bias = rep.opportunity.as_ref().map_or(crate::wyckoff::Bias::Up, |o| {
+                                    if o.bullish { crate::wyckoff::Bias::Up } else { crate::wyckoff::Bias::Down }
+                                });
+                                let tail_start = h1_bars.len().saturating_sub(48);
+                                let snap_1h = ScanSnapshot {
+                                    asset: asset.clone(),
+                                    period: Period::Hour,
+                                    price: h1_bars.last().map_or(0.0, |b| b.close),
+                                    checklist: rep.checklist,
+                                    opportunity: rep.opportunity,
+                                    pillars_aligned: [
+                                        rep.dimensions[0].bias == dir_bias,
+                                        rep.dimensions[1].bias == dir_bias,
+                                        rep.dimensions[2].bias == dir_bias,
+                                    ],
+                                    had_prz: rep.prz_in_zone,
+                                    recent_bars: h1_bars[tail_start..].to_vec(),
+                                    updated_stamp: now_ms,
+                                };
+                                if !emit(&tx, &ctx, Event::Scan(snap_1h)) {
+                                    return;
+                                }
+                            }
+                        }
+
+                        // Scan 4H primary swing slot (anchored by 1D macro)
                         let rctx = crate::resonance::AnalysisContext {
-                            macro_bias,
-                            macro_channel,
+                            macro_bias: macro_bias_1d,
+                            macro_channel: macro_channel_1d,
                             macro_period: "日K",
                             derivatives: deriv.as_ref(),
                             use_log: true,
                             calibration: None,
                         };
                         if let Some(rep) = crate::resonance::analyze_with_context(&h4_bars, &wy_4h, &rctx, "4H") {
+                            let dir_bias = rep.opportunity.as_ref().map_or(crate::wyckoff::Bias::Up, |o| {
+                                if o.bullish { crate::wyckoff::Bias::Up } else { crate::wyckoff::Bias::Down }
+                            });
+                            let tail_start = h4_bars.len().saturating_sub(48);
                             let snap = ScanSnapshot {
                                 asset: asset.clone(),
                                 period: Period::FourHours,
                                 price: h4_bars.last().map_or(0.0, |b| b.close),
                                 checklist: rep.checklist,
                                 opportunity: rep.opportunity,
+                                pillars_aligned: [
+                                    rep.dimensions[0].bias == dir_bias,
+                                    rep.dimensions[1].bias == dir_bias,
+                                    rep.dimensions[2].bias == dir_bias,
+                                ],
+                                had_prz: rep.prz_in_zone,
+                                recent_bars: h4_bars[tail_start..].to_vec(),
                                 updated_stamp: now_ms,
                             };
                             if !emit(&tx, &ctx, Event::Scan(snap)) {
@@ -1471,12 +1625,12 @@ pub fn start(
                             }
                         }
                     }
-                    // Polite pause between coins to keep CPU & API load near zero.
-                    for _ in 0..10 {
+                    // Polite pause between coins to keep CPU & API load light.
+                    for _ in 0..6 {
                         if stop.load(Ordering::Relaxed) {
                             return;
                         }
-                        thread::sleep(Duration::from_millis(250));
+                        thread::sleep(Duration::from_millis(200));
                     }
                 }
                 if !scanned_any {

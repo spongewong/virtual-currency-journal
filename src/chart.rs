@@ -175,6 +175,11 @@ pub struct Chart {
     cached_overlay: patterns::StructureOverlay,
     overlay_log_scale: bool,
     cached_wyckoff_box: Option<(usize, usize, f64, f64)>,
+    // Strict cutoff-isolated historical replay cache (populated when `pan_offset > 0`).
+    replay_key: Option<(usize, i64, bool)>,
+    replay_levels: (Option<f64>, Option<f64>),
+    replay_overlay: patterns::StructureOverlay,
+    replay_wyckoff_box: Option<(usize, usize, f64, f64)>,
     source: String,
     bars: usize,
     pan_offset: usize,
@@ -196,6 +201,10 @@ impl Default for Chart {
             cached_overlay: patterns::StructureOverlay::default(),
             overlay_log_scale: false,
             cached_wyckoff_box: None,
+            replay_key: None,
+            replay_levels: (None, None),
+            replay_overlay: patterns::StructureOverlay::default(),
+            replay_wyckoff_box: None,
             source: String::new(),
             bars: DEFAULT_BARS,
             pan_offset: 0,
@@ -205,6 +214,12 @@ impl Default for Chart {
         }
     }
 }
+
+pub type ReplaySnapshot = (
+    (Option<f64>, Option<f64>),
+    patterns::StructureOverlay,
+    Option<(usize, usize, f64, f64)>,
+);
 
 impl Chart {
     pub fn source(&self) -> &str {
@@ -220,14 +235,62 @@ impl Chart {
     }
 
     pub fn layer_status(&self) -> (bool, bool, bool, bool, bool, bool) {
+        let (overlay, wbox) = if self.pan_offset > 0 && self.replay_key.is_some() {
+            (&self.replay_overlay, self.replay_wyckoff_box)
+        } else {
+            (&self.cached_overlay, self.cached_wyckoff_box)
+        };
         (
-            self.cached_wyckoff_box.is_some(),
-            self.cached_overlay.channel.is_some(),
-            !self.cached_overlay.fvgs.is_empty(),
-            self.cached_overlay.dual_fib_prz.is_some(),
-            self.cached_overlay.broadening.is_some(),
-            self.cached_overlay.wolfe.is_some(),
+            wbox.is_some(),
+            overlay.channel.is_some(),
+            !overlay.fvgs.is_empty(),
+            overlay.dual_fib_prz.is_some(),
+            overlay.broadening.is_some(),
+            overlay.wolfe.is_some(),
         )
+    }
+
+    /// Computes strict cutoff-isolated support/resistance, patterns, and Wyckoff box using ONLY
+    /// `candles[..cutoff]` so historical replay never peeks at future candles.
+    pub fn replay_snapshot(
+        candles: &[Candle],
+        cutoff: usize,
+        log_scale: bool,
+    ) -> ReplaySnapshot {
+        let cut = cutoff.min(candles.len());
+        let slice = &candles[..cut];
+        if slice.is_empty() {
+            return ((None, None), patterns::StructureOverlay::default(), None);
+        }
+        let lv = levels(slice);
+        let overlay = if slice.len() >= 20 {
+            patterns::detect_overlay_scaled(slice, log_scale)
+        } else {
+            patterns::StructureOverlay::default()
+        };
+        let wbox = wyckoff::range_window(slice);
+        (lv, overlay, wbox)
+    }
+
+    fn refresh_replay_cache(&mut self) {
+        if self.pan_offset == 0 {
+            self.replay_key = None;
+            return;
+        }
+        let end = self.candles.len().saturating_sub(self.pan_offset);
+        let stamp = end
+            .checked_sub(1)
+            .and_then(|i| self.candles.get(i))
+            .map_or(0, |b| b.stamp);
+        let key = (end, stamp, self.overlay_log_scale);
+        if self.replay_key == Some(key) {
+            return;
+        }
+        let (lv, ov, wb) = Self::replay_snapshot(&self.candles, end, self.overlay_log_scale);
+        self.replay_levels = lv;
+        self.replay_overlay = ov;
+        self.replay_wyckoff_box = wb;
+        self.replay_key = Some(key);
     }
 
     pub fn ensure_overlay_scale(&mut self, log_scale: bool) {
@@ -239,6 +302,8 @@ impl Chart {
         if closed.len() >= 20 {
             self.cached_overlay = patterns::detect_overlay_scaled(closed, log_scale);
         }
+        self.replay_key = None;
+        self.refresh_replay_cache();
     }
 
     pub fn clear(&mut self) {
@@ -251,6 +316,10 @@ impl Chart {
         self.cached_reports.clear();
         self.cached_overlay = patterns::StructureOverlay::default();
         self.cached_wyckoff_box = None;
+        self.replay_key = None;
+        self.replay_levels = (None, None);
+        self.replay_overlay = patterns::StructureOverlay::default();
+        self.replay_wyckoff_box = None;
         self.source.clear();
         self.pan_offset = 0;
         self.pan_accum_px = 0.0;
@@ -300,6 +369,7 @@ impl Chart {
             self.cached_overlay = patterns::detect_overlay_scaled(closed, self.overlay_log_scale);
             self.cached_wyckoff_box = wyckoff::range_window(closed);
         }
+        self.refresh_replay_cache();
     }
 
     pub fn closed_candles(&self) -> &[Candle] {
@@ -355,6 +425,7 @@ impl Chart {
         self.bars = DEFAULT_BARS;
         self.pan_offset = 0;
         self.pan_accum_px = 0.0;
+        self.replay_key = None;
     }
 
     pub fn zoom(&mut self, inward: bool) {
@@ -365,6 +436,7 @@ impl Chart {
         };
         let max_pan = self.candles.len().saturating_sub(self.bars);
         self.pan_offset = self.pan_offset.min(max_pan);
+        self.refresh_replay_cache();
     }
 
     /// Pan horizontally through historical candles (drag right = look earlier into history).
@@ -380,6 +452,7 @@ impl Chart {
             let max_pan = self.candles.len().saturating_sub(self.bars) as isize;
             let next = (self.pan_offset as isize + step).clamp(0, max_pan);
             self.pan_offset = next as usize;
+            self.refresh_replay_cache();
         }
     }
 
@@ -399,7 +472,22 @@ impl Chart {
         let time_format = period.time_format();
         let font = FontId::proportional(10.0);
         let pixels = canvas.painter.ctx().pixels_per_point();
-        let (support, resistance) = self.live_levels;
+        let is_replay = self.pan_offset > 0 && self.replay_key.is_some();
+        let (support, resistance) = if is_replay {
+            self.replay_levels
+        } else {
+            self.live_levels
+        };
+        let active_overlay = if is_replay {
+            &self.replay_overlay
+        } else {
+            &self.cached_overlay
+        };
+        let active_wyckoff_box = if is_replay {
+            self.replay_wyckoff_box
+        } else {
+            self.cached_wyckoff_box
+        };
 
         let end = self.candles.len().saturating_sub(self.pan_offset);
         let first = end.saturating_sub(self.bars);
@@ -452,28 +540,28 @@ impl Chart {
             for (enabled, has_data, label, color, step) in [
                 (
                     layers.wyckoff_box,
-                    self.cached_wyckoff_box.is_some(),
+                    active_wyckoff_box.is_some(),
                     "箱体",
                     crate::ACCENT_LAVENDER,
                     32.0,
                 ),
                 (
                     layers.channel,
-                    self.cached_overlay.channel.is_some(),
+                    active_overlay.channel.is_some(),
                     "通道中轴",
                     CHANNEL_GOLD,
                     50.0,
                 ),
                 (
                     layers.fvg,
-                    !self.cached_overlay.fvgs.is_empty(),
+                    !active_overlay.fvgs.is_empty(),
                     "FVG",
                     GAIN,
                     30.0,
                 ),
                 (
                     layers.dual_fib_prz,
-                    self.cached_overlay.dual_fib_prz.is_some(),
+                    active_overlay.dual_fib_prz.is_some(),
                     "PRZ红框",
                     PRZ_RED,
                     48.0,
@@ -487,21 +575,21 @@ impl Chart {
                 ),
                 (
                     layers.broadening,
-                    self.cached_overlay.broadening.is_some(),
+                    active_overlay.broadening.is_some(),
                     "扩散楔形",
                     crate::ACCENT_CYAN,
                     50.0,
                 ),
                 (
                     layers.wolfe_wave,
-                    self.cached_overlay.wolfe.is_some(),
+                    active_overlay.wolfe.is_some(),
                     "沃尔夫1-5",
                     WOLFE_WHITE,
                     56.0,
                 ),
                 (
                     layers.epa_target,
-                    self.cached_overlay.wolfe.is_some(),
+                    active_overlay.wolfe.is_some(),
                     "1-4 EPA",
                     EPA_PINK,
                     48.0,
@@ -510,6 +598,17 @@ impl Chart {
                 if enabled && has_data && lx + step < plot.right() {
                     canvas.text(lx, 60.0, label, 9.8, color);
                     lx += step;
+                }
+            }
+            if is_replay && lx + 115.0 < plot.right() {
+                if let Some(last_vis) = visible.last() {
+                    canvas.text(
+                        lx + 4.0,
+                        60.0,
+                        format!("⏪ 历史回放(截止 {})", beijing(last_vis.stamp, "%m-%d %H:%M")),
+                        9.5,
+                        crate::ACCENT_AMBER,
+                    );
                 }
             }
         }
@@ -576,7 +675,7 @@ impl Chart {
             high = high.max(level);
         }
         if layers.dual_fib_prz {
-            if let Some(ref prz) = self.cached_overlay.dual_fib_prz {
+            if let Some(ref prz) = active_overlay.dual_fib_prz {
                 let vis_span = (high - low).max(high * 0.02);
                 if prz.primary.low >= low - vis_span * 0.35 && prz.primary.high <= high + vis_span * 0.35 {
                     low = low.min(prz.primary.low);
@@ -730,9 +829,9 @@ impl Chart {
         // flush at the displacement candle (Candle 2) and extending to the live candle.
         let x_global = |g: usize| plot.left() + (g as f32 - first as f32 + 0.5) * width;
         if layers.fvg {
-            let live_bar = self.candles.last();
+            let live_bar = (!is_replay).then(|| self.candles.last()).flatten();
             let right_edge = (x_global(end.saturating_sub(1)) + width * 0.5).min(plot.right());
-            for zone in &self.cached_overlay.fvgs {
+            for zone in &active_overlay.fvgs {
                 if zone.start_idx >= end {
                     continue;
                 }
@@ -782,10 +881,19 @@ impl Chart {
                 ));
                 let box_h = (y_bot - y_top).abs();
                 if box_h >= 10.0 {
-                    let label = if box_h >= 18.0 {
-                        format!("FVG {}–{} · CE {}", price(bottom), price(top), price(ce_price))
+                    let partial = zone.top < zone.orig_top - zone.formed_atr * 0.05
+                        || zone.bottom > zone.orig_bottom + zone.formed_atr * 0.05;
+                    let tag = if zone.touched_mid {
+                        "FVG(触50%)"
+                    } else if partial {
+                        "FVG(部分回补)"
                     } else {
-                        format!("FVG {}–{}", price(bottom), price(top))
+                        "FVG"
+                    };
+                    let label = if box_h >= 18.0 {
+                        format!("{tag} {}–{} · CE {}", price(bottom), price(top), price(ce_price))
+                    } else {
+                        format!("{tag} {}–{}", price(bottom), price(top))
                     };
                     painter.text(
                         pos2(x1 - 5.0, y_mid),
@@ -873,47 +981,50 @@ impl Chart {
 
         // Optional structural overlays (each layer can be toggled independently or combined).
         if layers.any() {
-            // 1) Wyckoff Box (Creek / Ice)
+            // 1) Wyckoff Box (Creek / Ice) — inclusive `[b0..=b1]` candle coverage, never spilling onto unclosed bar
             if layers.wyckoff_box {
-                if let Some((b0, b1, ice, creek)) = self.cached_wyckoff_box {
+                if let Some((b0, b1, ice, creek)) = active_wyckoff_box {
                     if b1 >= first && b0 < end {
-                        let x0 = x_global(b0).max(plot.left());
-                        let x1 = x_global(b1).min(plot.right());
-                        let y_top = y(creek);
-                        let y_bot = y(ice);
-                        let box_rect = Rect::from_min_max(pos2(x0, y_top), pos2(x1, y_bot));
-                        painter.rect_filled(
-                            box_rect,
-                            3.0,
-                            Color32::from_rgba_unmultiplied(138, 118, 252, 16),
-                        );
-                        let stroke = Stroke::new(
-                            (1.0 / pixels).max(0.9),
-                            Color32::from_rgba_unmultiplied(192, 174, 255, 130),
-                        );
-                        painter.line_segment([pos2(x0, y_top), pos2(x1, y_top)], stroke);
-                        painter.line_segment([pos2(x0, y_bot), pos2(x1, y_bot)], stroke);
-                        painter.text(
-                            pos2(x0 + 4.0, y_top - 2.0),
-                            Align2::LEFT_BOTTOM,
-                            format!("Creek {}", price(creek)),
-                            FontId::proportional(9.0),
-                            crate::ACCENT_LAVENDER,
-                        );
-                        painter.text(
-                            pos2(x0 + 4.0, y_bot + 2.0),
-                            Align2::LEFT_TOP,
-                            format!("Ice {}", price(ice)),
-                            FontId::proportional(9.0),
-                            crate::ACCENT_LAVENDER,
-                        );
+                        let half_cov = width * 0.5;
+                        let x0 = (x_global(b0) - half_cov).max(plot.left());
+                        let x1 = (x_global(b1) + half_cov).min(plot.right());
+                        if x1 > x0 + 1.0 {
+                            let y_top = y(creek);
+                            let y_bot = y(ice);
+                            let box_rect = Rect::from_min_max(pos2(x0, y_top), pos2(x1, y_bot));
+                            painter.rect_filled(
+                                box_rect,
+                                3.0,
+                                Color32::from_rgba_unmultiplied(138, 118, 252, 16),
+                            );
+                            let stroke = Stroke::new(
+                                (1.0 / pixels).max(0.9),
+                                Color32::from_rgba_unmultiplied(192, 174, 255, 130),
+                            );
+                            painter.line_segment([pos2(x0, y_top), pos2(x1, y_top)], stroke);
+                            painter.line_segment([pos2(x0, y_bot), pos2(x1, y_bot)], stroke);
+                            painter.text(
+                                pos2(x0 + 4.0, y_top - 2.0),
+                                Align2::LEFT_BOTTOM,
+                                format!("Creek {}", price(creek)),
+                                FontId::proportional(9.0),
+                                crate::ACCENT_LAVENDER,
+                            );
+                            painter.text(
+                                pos2(x0 + 4.0, y_bot + 2.0),
+                                Align2::LEFT_TOP,
+                                format!("Ice {}", price(ice)),
+                                FontId::proportional(9.0),
+                                crate::ACCENT_LAVENDER,
+                            );
+                        }
                     }
                 }
             }
 
             // 1.8) Parallel Trend Channel (solid upper/lower rails + 50% dashed midline)
             if layers.channel {
-                if let Some(ref ch) = self.cached_overlay.channel {
+                if let Some(ref ch) = active_overlay.channel {
                     if ch.end_idx >= first && ch.start_idx < end {
                         let p_u0 = pos2(x_global(ch.start_idx), y(ch.upper_start));
                         let p_u1 = pos2(x_global(ch.end_idx), y(ch.upper_end));
@@ -961,7 +1072,7 @@ impl Chart {
 
             // 1.9) Dual-Fibonacci Confluence PRZ Red Box (Blue X->A external ext × White A->B->C trend ext)
             if layers.dual_fib_prz {
-                if let Some(ref prz) = self.cached_overlay.dual_fib_prz {
+                if let Some(ref prz) = active_overlay.dual_fib_prz {
                     let right_edge = (x_global(end.saturating_sub(1)) + width * 0.5).min(plot.right());
                     let px = pos2(x_global(prz.point_x.0), y(prz.point_x.1));
                     let pa = pos2(x_global(prz.point_a.0), y(prz.point_a.1));
@@ -1235,7 +1346,7 @@ impl Chart {
 
             // 2) Broadening Wedge upper & lower diverging rails
             if layers.broadening {
-                if let Some(ref wedge) = self.cached_overlay.broadening {
+                if let Some(ref wedge) = active_overlay.broadening {
                     let rail_color = Color32::from_rgba_unmultiplied(98, 200, 245, 210);
                     let stroke = Stroke::new((1.5 / pixels).max(1.2), rail_color);
                     let (ux0, uy0, ux1, uy1) = wedge.upper_line;
@@ -1269,7 +1380,7 @@ impl Chart {
 
             // 3) Wolfe Wave 1-2-3-4-5 (white dots + 3px translucent white dashed 1->2->3->4->5 connectors + 1-3/2-4 rails)
             // 4) 1-4 EPA target ray (pink dots + 3px translucent pink dashed line from P1 through P4 to EPA)
-            if let Some(ref w) = self.cached_overlay.wolfe {
+            if let Some(ref w) = active_overlay.wolfe {
                 let (a0, ay0, a1, ay1) = w.line_13;
                 let (b0, by0, b1, by1) = w.line_24;
                 let (e0, ey0, e1, ey1) = w.epa_line;
@@ -1333,38 +1444,76 @@ impl Chart {
                             3.0_f32,
                             Color32::from_rgba_unmultiplied(244, 114, 182, 220),
                         );
+                        let max_vis_idx = end.saturating_sub(1) as f64;
+                        let (draw_idx, draw_price, is_clipped) =
+                            epa_projection_at_cutoff(w, max_vis_idx, log_active);
                         let p1 = pos2(x_global(e0), y(ey0));
                         let p4 = pos2(x_global(w.points[3].0), y(w.points[3].1));
-                        let raw_end = pos2(x_global(e1), y(ey1));
-                        // Clamp visual endpoint inside plot right edge along the exact 1->4 ray so the
-                        // pink target dot and EPA label are always clearly visible on screen.
-                        let p_end = if raw_end.x > plot.right() - 10.0 && (raw_end.x - p1.x).abs() > 1.0 {
-                            let t = ((plot.right() - 10.0) - p1.x) / (raw_end.x - p1.x);
-                            pos2(plot.right() - 10.0, p1.y + (raw_end.y - p1.y) * t)
-                        } else {
-                            raw_end
-                        };
-                        painter.extend(egui::Shape::dashed_line(&[p1, p_end], epa_stroke, 8.0, 5.0));
+                        let x_at = |idx_f: f64| plot.left() + (idx_f as f32 - first as f32 + 0.5) * width;
+                        let p_end = pos2(x_at(draw_idx).min(plot.right() - 8.0), y(draw_price));
 
-                        // Pink dots with translucent halo at P1, P4, and visible EPA ray end
+                        // Draw exact 1->4 ray (linear segment in linear mode; sampled exact curve in log mode)
+                        if log_active && draw_idx > e0 as f64 + 1.0 {
+                            let steps = 16usize;
+                            let mut pts = Vec::with_capacity(steps + 1);
+                            for s in 0..=steps {
+                                let xi = e0 as f64 + (draw_idx - e0 as f64) * (s as f64 / steps as f64);
+                                if let Some(val) = w.epa_price_at(xi, true) {
+                                    pts.push(pos2(x_at(xi).min(plot.right() - 8.0), y(val)));
+                                }
+                            }
+                            if pts.len() >= 2 {
+                                painter.extend(egui::Shape::dashed_line(&pts, epa_stroke, 8.0, 5.0));
+                            }
+                        } else {
+                            painter.extend(egui::Shape::dashed_line(&[p1, p_end], epa_stroke, 8.0, 5.0));
+                        }
+
+                        // Pink anchor dots at P1 and P4; only draw target dot at p_end when true EPA is on-screen!
                         let p_fill = Color32::from_rgba_unmultiplied(244, 114, 182, 245);
                         let p_halo = Color32::from_rgba_unmultiplied(244, 114, 182, 85);
-                        for anchor in [p1, p4, p_end] {
+                        let mut anchors = vec![p1, p4];
+                        if !is_clipped {
+                            anchors.push(p_end);
+                        }
+                        for anchor in anchors {
                             if anchor.x >= plot.left() - 8.0 && anchor.x <= plot.right() + 8.0 {
                                 painter.circle_filled(anchor, 7.2, p_halo);
                                 painter.circle_filled(anchor, 4.2, p_fill);
                                 painter.circle_stroke(anchor, 4.2, Stroke::new(1.1_f32, INK));
                             }
                         }
+                        if is_clipped && p_end.x >= plot.left() && p_end.x <= plot.right() {
+                            // Directional off-screen marker (never pretend right border is the final EPA target!)
+                            let tip = p_end;
+                            let tri = vec![
+                                tip + vec2(4.0, 0.0),
+                                tip + vec2(-5.0, -4.5),
+                                tip + vec2(-5.0, 4.5),
+                            ];
+                            painter.add(egui::Shape::convex_polygon(tri, p_fill, Stroke::NONE));
+                        }
 
-                        let epa_x = p_end.x.clamp(plot.left() + 68.0, plot.right() - 6.0);
+                        let epa_x = p_end.x.clamp(plot.left() + 80.0, plot.right() - 6.0);
                         let epa_y = (p_end.y - 12.0)
                             .clamp(candle_rect.top() + 12.0, candle_rect.bottom() - 12.0);
+                        let epa_label = if is_clipped {
+                            let rem_bars = (e1 as f64 - draw_idx).round().max(1.0) as usize;
+                            let true_target = w.epa_price_at(e1 as f64, log_active).unwrap_or(ey1);
+                            format!(
+                                "▶ 边界 {} (目标 EPA {} · +{}根)",
+                                price(draw_price),
+                                price(true_target),
+                                rem_bars
+                            )
+                        } else {
+                            format!("EPA {}", price(draw_price))
+                        };
                         painter.text(
                             pos2(epa_x, epa_y),
                             Align2::RIGHT_CENTER,
-                            format!("EPA {}", price(w.epa_target)),
-                            FontId::proportional(10.0),
+                            epa_label,
+                            FontId::proportional(9.8),
                             EPA_PINK,
                         );
                     }
@@ -1675,6 +1824,24 @@ fn update_ema_tail(values: &mut Vec<Option<f64>>, candles: &[Candle], period: us
     }
 }
 
+/// Computes the exact EPA ray coordinate at `max_visible_idx` (clipped to right edge if `eta_idx > max_visible_idx`).
+/// Guarantees that any clipped border coordinate uses the EXACT border crossing price instead of mislabeling
+/// the off-screen final `epa_target` at the right border.
+pub fn epa_projection_at_cutoff(
+    w: &patterns::WolfeSignal,
+    max_visible_idx: f64,
+    log_scale: bool,
+) -> (f64, f64, bool) {
+    let (_, _, e1, ey1) = w.epa_line;
+    let target_x = e1 as f64;
+    let clipped = target_x > max_visible_idx;
+    let draw_x = if clipped { max_visible_idx } else { target_x };
+    let draw_price = w
+        .epa_price_at(draw_x, log_scale)
+        .unwrap_or(if clipped { w.points[3].1 } else { ey1 });
+    (draw_x, draw_price, clipped)
+}
+
 fn levels(candles: &[Candle]) -> (Option<f64>, Option<f64>) {
     let Some(last) = candles.last() else {
         return (None, None);
@@ -1744,5 +1911,77 @@ mod tests {
     fn levels_use_confirmed_extrema_on_either_side_of_price() {
         let candles = [10.0, 11.0, 7.0, 10.0, 11.0, 15.0, 11.0, 10.0, 12.0].map(bar);
         assert_eq!(levels(&candles), (Some(7.0), Some(15.0)));
+    }
+
+    #[test]
+    fn epa_projection_reports_exact_border_crossing_when_clipped() {
+        let sig = patterns::WolfeSignal {
+            bullish: false,
+            state: patterns::State::Confirmed,
+            points: [
+                (8, 110.6),
+                (11, 104.0),
+                (14, 112.0),
+                (20, 105.4),
+                (25, 114.2),
+            ],
+            line_13: (8, 110.6, 25, 114.57),
+            line_24: (11, 104.0, 25, 106.18),
+            epa_line: (8, 110.6, 42, 95.866_666_666_666_67),
+            epa_target: 95.866_666_666_666_67,
+            trigger: 106.18,
+            invalidation: 115.0,
+        };
+        // Clipped at visible right edge x=27 -> must report exact crossing 102.37, NOT 95.87!
+        let (x_c, p_c, clipped) = epa_projection_at_cutoff(&sig, 27.0, false);
+        assert!(clipped);
+        assert!((x_c - 27.0).abs() < 1e-9);
+        assert!((p_c - 102.366_666_666_666_67).abs() < 1e-6, "got {p_c}");
+
+        // Unclipped when visible right edge >= 42 -> must report exact EPA 95.87!
+        let (x_f, p_f, clipped_f) = epa_projection_at_cutoff(&sig, 48.0, false);
+        assert!(!clipped_f);
+        assert!((x_f - 42.0).abs() < 1e-9);
+        assert!((p_f - 95.866_666_666_666_67).abs() < 1e-6, "got {p_f}");
+    }
+
+    #[test]
+    fn historical_replay_snapshot_is_strictly_invariant_to_future_candles() {
+        let mut hist: Vec<Candle> = (0..65)
+            .map(|i| {
+                let p = 100.0 + ((i as f64) * 0.35).sin() * 8.0 + (i as f64) * 0.15;
+                Candle {
+                    stamp: i as i64 * 3_600_000,
+                    open: p - 0.5,
+                    high: p + 1.8,
+                    low: p - 1.8,
+                    close: p + 0.4,
+                    volume: Some(120.0 + (i % 7) as f64 * 15.0),
+                    taker_buy_volume: None,
+                }
+            })
+            .collect();
+        let cutoff = 60;
+        let (lv1, ov1, wb1) = Chart::replay_snapshot(&hist, cutoff, false);
+
+        // Append wild future crash + spike after cutoff: replay at `cutoff` MUST remain bit-for-bit identical!
+        for k in 65..110 {
+            let crash = if k % 2 == 0 { 40.0 } else { 240.0 };
+            hist.push(Candle {
+                stamp: k as i64 * 3_600_000,
+                open: crash,
+                high: crash + 35.0,
+                low: crash - 25.0,
+                close: crash + 10.0,
+                volume: Some(9_999.0),
+                taker_buy_volume: None,
+            });
+        }
+        let (lv2, ov2, wb2) = Chart::replay_snapshot(&hist, cutoff, false);
+        assert_eq!(lv1, lv2);
+        assert_eq!(wb1, wb2);
+        assert_eq!(ov1.fvgs.len(), ov2.fvgs.len());
+        assert_eq!(ov1.wolfe.is_some(), ov2.wolfe.is_some());
+        assert_eq!(ov1.channel.is_some(), ov2.channel.is_some());
     }
 }

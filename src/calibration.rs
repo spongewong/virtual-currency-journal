@@ -11,9 +11,92 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_RECORDS: usize = 400;
+const MAX_RECORDS: usize = 1200;
 const MAX_EVOLUTIONS: usize = 60;
-const AUTO_MIN_SAMPLES: u16 = 10;
+const MAX_WF_BARS: usize = 3000;
+const HORIZON_BARS: usize = 28;
+const EMBARGO_BARS: usize = HORIZON_BARS;
+const AUTO_MIN_INDEPENDENT_SAMPLES: u16 = 30;
+const AUTO_MIN_OOS_SAMPLES: u16 = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExecutionCostModel {
+    pub fee_rate_per_side: f64,
+    pub slippage_rate_per_side: f64,
+}
+
+impl Default for ExecutionCostModel {
+    fn default() -> Self {
+        Self {
+            fee_rate_per_side: 0.0006,
+            slippage_rate_per_side: 0.0004,
+        }
+    }
+}
+
+impl ExecutionCostModel {
+    pub fn round_trip_rate(self) -> f64 {
+        2.0 * (self.fee_rate_per_side.max(0.0) + self.slippage_rate_per_side.max(0.0))
+    }
+
+    fn to_json(self) -> Value {
+        json!({
+            "fee_rate_per_side": self.fee_rate_per_side,
+            "slippage_rate_per_side": self.slippage_rate_per_side,
+            "round_trip_rate": self.round_trip_rate(),
+        })
+    }
+
+    fn from_json(v: &Value) -> Self {
+        let def = Self::default();
+        Self {
+            fee_rate_per_side: v["fee_rate_per_side"]
+                .as_f64()
+                .filter(|x| x.is_finite() && *x >= 0.0 && *x <= 0.02)
+                .unwrap_or(def.fee_rate_per_side),
+            slippage_rate_per_side: v["slippage_rate_per_side"]
+                .as_f64()
+                .filter(|x| x.is_finite() && *x >= 0.0 && *x <= 0.02)
+                .unwrap_or(def.slippage_rate_per_side),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleMaturity {
+    /// < 30 笔独立有效交易：仅记录，禁止自动升级
+    RecordOnly,
+    /// 30 ~ 99 笔：实验策略
+    Experimental,
+    /// 100 ~ 299 笔：候选策略
+    Candidate,
+    /// 300 ~ 499 笔：扩展验证
+    Extended,
+    /// >= 500 笔：正式优秀评估级
+    ProductionReady,
+}
+
+impl SampleMaturity {
+    pub fn from_samples(count: u32) -> Self {
+        match count {
+            0..=29 => Self::RecordOnly,
+            30..=99 => Self::Experimental,
+            100..=299 => Self::Candidate,
+            300..=499 => Self::Extended,
+            _ => Self::ProductionReady,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RecordOnly => "仅记录(禁自动升级)",
+            Self::Experimental => "实验策略",
+            Self::Candidate => "候选策略",
+            Self::Extended => "扩展验证",
+            Self::ProductionReady => "正式评估级",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SurvivalState {
@@ -586,8 +669,16 @@ pub struct EvalMetrics {
     pub total: u16,
     pub wins: u16,
     pub losses: u16,
+    pub breakeven: u16,
+    pub expired: u16,
+    pub incomplete: u16,
+    pub dual_hit_ambiguous: u16,
     pub win_rate_pct: f64,
     pub expectancy_r: f64,
+    pub profit_factor: f64,
+    pub max_drawdown_r: f64,
+    pub max_consec_losses: u16,
+    pub total_cost_r: f64,
     pub avg_mae_r: f64,
     pub avg_mfe_r: f64,
     pub near_miss_pct: f64,
@@ -599,8 +690,16 @@ impl EvalMetrics {
             "total": self.total,
             "wins": self.wins,
             "losses": self.losses,
+            "breakeven": self.breakeven,
+            "expired": self.expired,
+            "incomplete": self.incomplete,
+            "dual_hit_ambiguous": self.dual_hit_ambiguous,
             "win_rate_pct": self.win_rate_pct,
             "expectancy_r": self.expectancy_r,
+            "profit_factor": self.profit_factor,
+            "max_drawdown_r": self.max_drawdown_r,
+            "max_consec_losses": self.max_consec_losses,
+            "total_cost_r": self.total_cost_r,
             "avg_mae_r": self.avg_mae_r,
             "avg_mfe_r": self.avg_mfe_r,
             "near_miss_pct": self.near_miss_pct,
@@ -612,8 +711,16 @@ impl EvalMetrics {
             total: v["total"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16,
             wins: v["wins"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16,
             losses: v["losses"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16,
+            breakeven: v["breakeven"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16,
+            expired: v["expired"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16,
+            incomplete: v["incomplete"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16,
+            dual_hit_ambiguous: v["dual_hit_ambiguous"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16,
             win_rate_pct: v["win_rate_pct"].as_f64().unwrap_or(0.0),
             expectancy_r: v["expectancy_r"].as_f64().unwrap_or(0.0),
+            profit_factor: v["profit_factor"].as_f64().unwrap_or(0.0),
+            max_drawdown_r: v["max_drawdown_r"].as_f64().unwrap_or(0.0),
+            max_consec_losses: v["max_consec_losses"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16,
+            total_cost_r: v["total_cost_r"].as_f64().unwrap_or(0.0),
             avg_mae_r: v["avg_mae_r"].as_f64().unwrap_or(0.0),
             avg_mfe_r: v["avg_mfe_r"].as_f64().unwrap_or(0.0),
             near_miss_pct: v["near_miss_pct"].as_f64().unwrap_or(0.0),
@@ -630,6 +737,71 @@ pub struct FactorStat {
     pub weight: f64,
 }
 
+/// Persisted summary of the latest Walk-Forward blind test per `(asset, period)`
+/// so overall self-test progress & sample counts accumulate honestly across sessions and periods.
+#[derive(Clone, Debug)]
+pub struct BlindTestSnapshot {
+    pub asset: String,
+    pub period: String,
+    pub bars_analyzed: u16,
+    pub sample_in: u16,
+    pub sample_oos: u16,
+    pub baseline_oos: EvalMetrics,
+    pub candidate_oos: EvalMetrics,
+    pub updated_stamp: i64,
+}
+
+impl BlindTestSnapshot {
+    fn to_json(&self) -> Value {
+        json!({
+            "asset": self.asset,
+            "period": self.period,
+            "bars_analyzed": self.bars_analyzed,
+            "sample_in": self.sample_in,
+            "sample_oos": self.sample_oos,
+            "baseline_oos": self.baseline_oos.to_json(),
+            "candidate_oos": self.candidate_oos.to_json(),
+            "updated_stamp": self.updated_stamp,
+        })
+    }
+
+    fn from_json(v: &Value) -> Option<Self> {
+        Some(Self {
+            asset: v["asset"].as_str()?.to_owned(),
+            period: v["period"].as_str()?.to_owned(),
+            bars_analyzed: v["bars_analyzed"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16,
+            sample_in: v["sample_in"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16,
+            sample_oos: v["sample_oos"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16,
+            baseline_oos: EvalMetrics::from_json(&v["baseline_oos"]),
+            candidate_oos: EvalMetrics::from_json(&v["candidate_oos"]),
+            updated_stamp: v["updated_stamp"].as_i64().unwrap_or(0),
+        })
+    }
+}
+
+/// Overall self-test completion & readiness report driving the top-level progress bar
+/// so the user can tell at a glance whether technical analysis has reached production-excellent grade.
+#[derive(Clone, Debug)]
+pub struct ReadinessReport {
+    pub progress_pct: f32,
+    pub grade_label: &'static str,
+    pub maturity: SampleMaturity,
+    pub reached_excellent: bool,
+    pub total_independent_samples: u32,
+    pub target_samples: u32,
+    pub total_oos_samples: u32,
+    pub live_settled: u32,
+    pub target_live: u32,
+    pub pairs_tested: u16,
+    pub weighted_oos_exp_r: f64,
+    pub weighted_oos_pf: f64,
+    pub samples_score: u8,
+    pub oos_quality_score: u8,
+    pub live_score: u8,
+    pub ai_evolve_score: u8,
+    pub gap_hint: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct CalibrationProposal {
     pub asset: String,
@@ -638,10 +810,13 @@ pub struct CalibrationProposal {
     pub sample_in: u16,
     pub sample_oos: u16,
     pub live_settled: u16,
+    pub cost_model: ExecutionCostModel,
     pub baseline_oos: EvalMetrics,
     pub candidate_oos: EvalMetrics,
     pub candidate: CalibrationProfile,
     pub approved_by_oos: bool,
+    pub auto_upgrade_eligible: bool,
+    pub maturity: SampleMaturity,
     pub summary: String,
     pub changes: Vec<String>,
     pub factor_report: [FactorStat; 3],
@@ -654,6 +829,8 @@ pub struct StrategyLedger {
     pub records: Vec<SignalRecord>,
     pub evolutions: Vec<EvolutionRecord>,
     pub profiles: HashMap<String, CalibrationProfile>,
+    pub profile_history: HashMap<String, Vec<CalibrationProfile>>,
+    pub blind_test_snapshots: HashMap<String, BlindTestSnapshot>,
     pub last_auto_settled: HashMap<String, u16>,
 }
 
@@ -696,6 +873,26 @@ impl StrategyLedger {
                 profiles.insert(k.clone(), CalibrationProfile::from_json(pv));
             }
         }
+        let mut profile_history = HashMap::new();
+        if let Some(obj) = v["profile_history"].as_object() {
+            for (k, arr) in obj {
+                if let Some(items) = arr.as_array() {
+                    let list: Vec<CalibrationProfile> =
+                        items.iter().map(CalibrationProfile::from_json).collect();
+                    if !list.is_empty() {
+                        profile_history.insert(k.clone(), list);
+                    }
+                }
+            }
+        }
+        let mut blind_test_snapshots = HashMap::new();
+        if let Some(obj) = v["blind_test_snapshots"].as_object() {
+            for (k, sv) in obj {
+                if let Some(snap) = BlindTestSnapshot::from_json(sv) {
+                    blind_test_snapshots.insert(k.clone(), snap);
+                }
+            }
+        }
         let mut last_auto_settled = HashMap::new();
         if let Some(obj) = v["last_auto_settled"].as_object() {
             for (k, nv) in obj {
@@ -710,6 +907,8 @@ impl StrategyLedger {
             records,
             evolutions,
             profiles,
+            profile_history,
+            blind_test_snapshots,
             last_auto_settled,
         }
     }
@@ -725,15 +924,28 @@ impl StrategyLedger {
         for (k, p) in &self.profiles {
             prof_map.insert(k.clone(), p.to_json());
         }
+        let mut hist_map = serde_json::Map::new();
+        for (k, list) in &self.profile_history {
+            hist_map.insert(
+                k.clone(),
+                Value::Array(list.iter().map(|p| p.to_json()).collect()),
+            );
+        }
+        let mut snap_map = serde_json::Map::new();
+        for (k, snap) in &self.blind_test_snapshots {
+            snap_map.insert(k.clone(), snap.to_json());
+        }
         let mut auto_map = serde_json::Map::new();
         for (k, &n) in &self.last_auto_settled {
             auto_map.insert(k.clone(), json!(n));
         }
         let payload = json!({
-            "version": 2,
+            "version": 3,
             "auto_calibrate": self.auto_calibrate,
             "survival": self.survival.to_json(),
             "profiles": prof_map,
+            "profile_history": hist_map,
+            "blind_test_snapshots": snap_map,
             "last_auto_settled": auto_map,
             "records": self.records.iter().map(SignalRecord::to_json).collect::<Vec<_>>(),
             "evolutions": self.evolutions.iter().map(EvolutionRecord::to_json).collect::<Vec<_>>(),
@@ -760,12 +972,389 @@ impl StrategyLedger {
     }
 
     pub fn apply_profile(&mut self, asset: &str, period: &str, mut profile: CalibrationProfile) {
+        let key = Self::profile_key(asset, period);
+        if let Some(prev) = self.profiles.get(&key).copied() {
+            let stack = self.profile_history.entry(key.clone()).or_default();
+            stack.push(prev);
+            if stack.len() > 10 {
+                let drop_n = stack.len() - 10;
+                stack.drain(0..drop_n);
+            }
+        }
         profile = profile.sanitize();
         profile.active = true;
         profile.updated_stamp = chrono::Utc::now().timestamp_millis();
-        self.profiles
-            .insert(Self::profile_key(asset, period), profile);
+        self.profiles.insert(key, profile);
         self.persist();
+    }
+
+    /// Rolls back `(asset, period)` to the previous saved calibration version (if any).
+    pub fn rollback_profile(&mut self, asset: &str, period: &str) -> Option<CalibrationProfile> {
+        let key = Self::profile_key(asset, period);
+        let prev = self.profile_history.get_mut(&key)?.pop()?;
+        let restored = prev.sanitize();
+        self.profiles.insert(key, restored);
+        self.persist();
+        Some(restored)
+    }
+
+    pub fn can_rollback(&self, asset: &str, period: &str) -> bool {
+        self.profile_history
+            .get(&Self::profile_key(asset, period))
+            .is_some_and(|v| !v.is_empty())
+    }
+
+    pub fn record_blind_test_snapshot(&mut self, prop: &CalibrationProposal) {
+        if prop.bars_analyzed < 56 {
+            return;
+        }
+        let key = Self::profile_key(&prop.asset, &prop.period);
+        self.blind_test_snapshots.insert(
+            key,
+            BlindTestSnapshot {
+                asset: prop.asset.clone(),
+                period: prop.period.clone(),
+                bars_analyzed: prop.bars_analyzed,
+                sample_in: prop.sample_in,
+                sample_oos: prop.sample_oos,
+                baseline_oos: prop.baseline_oos,
+                candidate_oos: prop.candidate_oos,
+                updated_stamp: chrono::Utc::now().timestamp_millis(),
+            },
+        );
+        self.persist();
+    }
+
+    /// Logs a qualified opportunity discovered by the background multi-asset 1H/4H scanner
+    /// directly into the live verification ledger (with deduplication & cooldown).
+    pub fn record_scan_opportunity(
+        &mut self,
+        snap: &crate::market::ScanSnapshot,
+    ) -> bool {
+        let Some(opp) = snap.opportunity.as_ref() else {
+            return false;
+        };
+        if !(snap.price > 0.0 && opp.invalidation > 0.0 && opp.target_1 > 0.0) {
+            return false;
+        }
+        let period = period_slot_label(snap.period);
+        let cooldown_ms = period_cooldown_ms(period);
+        let dup = self.records.iter().any(|r| {
+            r.asset == snap.asset
+                && r.period == period
+                && r.bullish == opp.bullish
+                && (!r.outcome.is_settled()
+                    || snap.updated_stamp.saturating_sub(r.created_stamp) < cooldown_ms)
+        });
+        if dup {
+            return false;
+        }
+        let horizon = resonance::StrategyHorizon::from_label(period)
+            .label()
+            .to_owned();
+        self.push_record(SignalRecord {
+            id: format!("{}:{period}:{}", snap.asset, snap.updated_stamp),
+            asset: snap.asset.clone(),
+            period: period.to_owned(),
+            horizon,
+            bullish: opp.bullish,
+            tier: match opp.tier {
+                resonance::OpportunityTier::Confirmed => "扫描·Confirmed".into(),
+                resonance::OpportunityTier::Prepare => "扫描·Prepare".into(),
+            },
+            created_stamp: snap.updated_stamp,
+            entry_price: snap.price,
+            ambush_entry: snap.price,
+            stop_loss: opp.invalidation,
+            target_1: opp.target_1,
+            target_2: opp.target_2,
+            pillars_aligned: snap.pillars_aligned,
+            had_prz: snap.had_prz,
+            funding_healthy: snap.checklist.funding_healthy,
+            rr_planned: opp.rr_ratio,
+            outcome: Outcome::Open,
+            settled_stamp: None,
+            settled_price: None,
+            realized_r: 0.0,
+            mae_r: 0.0,
+            mfe_r: 0.0,
+            hit_t1: false,
+            max_high_seen: snap.price,
+            min_low_seen: snap.price,
+        });
+        true
+    }
+
+    /// Computes an honest multi-dimensional self-test completion & readiness report (0–100%)
+    /// aligned with strict sample-maturity thresholds (<30 / 30–99 / 100–299 / 300–499 / >=500).
+    pub fn readiness_assessment(&self, active_prop: Option<&CalibrationProposal>) -> ReadinessReport {
+        const TARGET_SAMPLES: u32 = 500;
+        const TARGET_LIVE: u32 = 30;
+
+        let mut merged: HashMap<String, (u32, u32, f64, f64)> = HashMap::new();
+        for (k, s) in &self.blind_test_snapshots {
+            let eff = if s.candidate_oos.total > 0 && s.candidate_oos.expectancy_r > s.baseline_oos.expectancy_r {
+                s.candidate_oos
+            } else {
+                s.baseline_oos
+            };
+            merged.insert(
+                k.clone(),
+                (
+                    (s.sample_in as u32) + (s.sample_oos as u32),
+                    s.sample_oos as u32,
+                    eff.expectancy_r,
+                    eff.profit_factor,
+                ),
+            );
+        }
+        if let Some(p) = active_prop {
+            if p.bars_analyzed >= 56 {
+                let eff = if p.approved_by_oos { p.candidate_oos } else { p.baseline_oos };
+                merged.insert(
+                    Self::profile_key(&p.asset, &p.period),
+                    (
+                        (p.sample_in as u32) + (p.sample_oos as u32),
+                        p.sample_oos as u32,
+                        eff.expectancy_r,
+                        eff.profit_factor,
+                    ),
+                );
+            }
+        }
+
+        let (_, _, live_settled_usize, live_wr, live_exp) = self.overall_live_summary();
+        let live_settled = live_settled_usize as u32;
+        let pairs_tested = merged.len().min(u16::MAX as usize) as u16;
+
+        let mut hist_total: u32 = 0;
+        let mut oos_total: u32 = 0;
+        let mut w_exp_sum = 0.0_f64;
+        let mut w_pf_sum = 0.0_f64;
+        for &(tot, oos, exp_r, pf) in merged.values() {
+            hist_total = hist_total.saturating_add(tot);
+            oos_total = oos_total.saturating_add(oos);
+            let w = (oos.max(1)) as f64;
+            w_exp_sum += exp_r * w;
+            w_pf_sum += pf.min(4.0) * w;
+        }
+        let total_independent_samples = hist_total.saturating_add(live_settled);
+        let weight_denom = merged.values().map(|v| v.1.max(1) as f64).sum::<f64>();
+        let weighted_oos_exp_r = if weight_denom > 0.0 {
+            w_exp_sum / weight_denom
+        } else {
+            0.0
+        };
+        let weighted_oos_pf = if weight_denom > 0.0 {
+            w_pf_sum / weight_denom
+        } else {
+            0.0
+        };
+
+        // Dimension 1 (40 pts): Independent validated sample volume toward 500-trade production grade.
+        let samples_score =
+            ((total_independent_samples as f64 / TARGET_SAMPLES as f64).clamp(0.0, 1.0) * 40.0)
+                .round() as u8;
+
+        // Dimension 2 (30 pts): Net-of-cost OOS expectancy & profit factor (only credited once OOS >= 12).
+        let oos_quality_score = if oos_total < 6 {
+            0
+        } else {
+            let exp_part = ((weighted_oos_exp_r / 0.25).clamp(0.0, 1.0) * 18.0).round() as u8;
+            let pf_part = (((weighted_oos_pf - 1.0) / 0.50).clamp(0.0, 1.0) * 12.0).round() as u8;
+            let scale = (oos_total as f64 / 30.0).clamp(0.25, 1.0);
+            (((exp_part + pf_part) as f64) * scale).round() as u8
+        };
+
+        // Dimension 3 (20 pts): Forward live verified ledger count & positive live quality.
+        let live_cnt_part =
+            ((live_settled as f64 / TARGET_LIVE as f64).clamp(0.0, 1.0) * 14.0).round() as u8;
+        let live_qual_part = if live_settled >= 5 && live_exp > 0.0 && live_wr >= 45.0 {
+            ((live_exp / 0.25).clamp(0.2, 1.0) * 6.0).round() as u8
+        } else {
+            0
+        };
+        let live_score = (live_cnt_part + live_qual_part).min(20);
+
+        // Dimension 4 (10 pts): Multi-period breadth + verified AI evolutions.
+        let breadth_pts = ((pairs_tested as f64 / 6.0).clamp(0.0, 1.0) * 5.0).round() as u8;
+        let ai_pts = if self.survival.accepted_evolutions > 0 {
+            5
+        } else if self.survival.generation > 0 {
+            2
+        } else {
+            0
+        };
+        let ai_evolve_score = (breadth_pts + ai_pts).min(10);
+
+        let raw_total =
+            (samples_score as u16 + oos_quality_score as u16 + live_score as u16 + ai_evolve_score as u16)
+                .min(100);
+        let maturity = SampleMaturity::from_samples(total_independent_samples);
+
+        // Never claim "优秀可实战" unless sample maturity >= Extended/Production AND OOS net expectancy > +0.08R!
+        let reached_excellent = raw_total >= 85
+            && total_independent_samples >= 300
+            && oos_total >= 60
+            && weighted_oos_exp_r >= 0.08
+            && weighted_oos_pf >= 1.15;
+
+        let capped_pct = if !reached_excellent && raw_total >= 85 {
+            84.0
+        } else {
+            raw_total as f32
+        };
+
+        let grade_label = if reached_excellent {
+            "★ 优秀可实战"
+        } else if capped_pct >= 65.0 {
+            "扩展验证中"
+        } else if capped_pct >= 40.0 {
+            "候选策略阶段"
+        } else if capped_pct >= 18.0 {
+            "实验验证阶段"
+        } else {
+            "初始积累阶段"
+        };
+
+        let mut gaps = Vec::new();
+        if total_independent_samples < TARGET_SAMPLES {
+            gaps.push(format!(
+                "还差 {} 笔独立盲测样本({}/{})",
+                TARGET_SAMPLES - total_independent_samples,
+                total_independent_samples,
+                TARGET_SAMPLES
+            ));
+        }
+        if live_settled < TARGET_LIVE {
+            gaps.push(format!("实盘已结算 {live_settled}/{TARGET_LIVE} 笔"));
+        }
+        if oos_total < 12 || weighted_oos_exp_r <= 0.05 {
+            gaps.push(format!(
+                "扣费后样本外期望需稳定 > +0.08R(当前 {:+.2}R · PF {:.2})",
+                weighted_oos_exp_r, weighted_oos_pf
+            ));
+        }
+        let gap_hint = if reached_excellent {
+            format!(
+                "✓ 各项硬指标达标：已累计 {total_independent_samples} 笔独立样本（覆盖 {pairs_tested} 组币种×周期），扣费后样本外期望 {weighted_oos_exp_r:+.2}R · PF {weighted_oos_pf:.2}，技术分析已达优秀实战水准！"
+            )
+        } else if gaps.is_empty() {
+            "建议运行「深度加速盲测」扩展多币种×周期样本并保持实盘持续验证。".into()
+        } else {
+            format!(
+                "距离「优秀可实战」：{}。点击下方「⚡ 深度全周期加速盲测」可快速扩充至 3000 根 K 线盲测样本。",
+                gaps.join(" · ")
+            )
+        };
+
+        ReadinessReport {
+            progress_pct: capped_pct,
+            grade_label,
+            maturity,
+            reached_excellent,
+            total_independent_samples,
+            target_samples: TARGET_SAMPLES,
+            total_oos_samples: oos_total,
+            live_settled,
+            target_live: TARGET_LIVE,
+            pairs_tested,
+            weighted_oos_exp_r,
+            weighted_oos_pf,
+            samples_score,
+            oos_quality_score,
+            live_score,
+            ai_evolve_score,
+            gap_hint,
+        }
+    }
+
+    /// Exports a portable, sanitized, checksum-protected strategy archive (ZERO keys, ZERO real balances)
+    /// that can be imported on another machine with full reproducibility & rollback support.
+    pub fn export_strategy_archive(
+        &self,
+        asset: &str,
+        period: &str,
+        prop: Option<&CalibrationProposal>,
+    ) -> Result<(String, PathBuf), String> {
+        let key = Self::profile_key(asset, period);
+        let profile = self
+            .profiles
+            .get(&key)
+            .copied()
+            .or_else(|| prop.map(|p| p.candidate))
+            .unwrap_or_default()
+            .sanitize();
+        let previous = self
+            .profile_history
+            .get(&key)
+            .and_then(|s| s.last().copied());
+        let body = json!({
+            "archive_version": 1,
+            "created_stamp": chrono::Utc::now().timestamp_millis(),
+            "asset": asset,
+            "period": period,
+            "bars_analyzed": prop.map_or(0, |p| p.bars_analyzed),
+            "cost_model": prop.map_or_else(ExecutionCostModel::default, |p| p.cost_model).to_json(),
+            "profile": profile.to_json(),
+            "previous_profile": previous.map(CalibrationProfile::to_json),
+            "baseline_oos": prop.map(|p| p.baseline_oos.to_json()),
+            "candidate_oos": prop.map(|p| p.candidate_oos.to_json()),
+        });
+        let canonical = serde_json::to_string(&body).map_err(|e| e.to_string())?;
+        let checksum = fnv1a64_hex(canonical.as_bytes());
+        let envelope = json!({
+            "format": "virtual-diary-strategy-archive",
+            "checksum_fnv1a64": checksum,
+            "payload": body,
+        });
+        let text = serde_json::to_string_pretty(&envelope).map_err(|e| e.to_string())?;
+        let dir = Self::file_path()
+            .parent()
+            .map_or_else(std::env::temp_dir, Path::to_path_buf)
+            .join("archives");
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let out_path = dir.join(format!("strategy_{asset}_{period}_{stamp}.json"));
+        fs::write(&out_path, &text).map_err(|e| e.to_string())?;
+        Ok((text, out_path))
+    }
+
+    /// Validates checksum & schema of a portable strategy archive and imports it into this ledger,
+    /// preserving the previous profile in rollback history. Rejects tampered or corrupted archives.
+    pub fn import_strategy_archive_str(&mut self, raw: &str) -> Result<(String, String, CalibrationProfile), String> {
+        let env: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+            .map_err(|e| format!("档案 JSON 解析失败：{e}"))?;
+        if env["format"].as_str() != Some("virtual-diary-strategy-archive") {
+            return Err("不是有效的虚拟日记策略档案格式。".into());
+        }
+        let expected = env["checksum_fnv1a64"]
+            .as_str()
+            .ok_or("档案缺少完整性校验值，已拒绝导入。")?;
+        let payload = &env["payload"];
+        if !payload.is_object() {
+            return Err("档案缺少 payload 数据段，已拒绝导入。".into());
+        }
+        let canonical = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+        let actual = fnv1a64_hex(canonical.as_bytes());
+        if !expected.eq_ignore_ascii_case(&actual) {
+            return Err("档案完整性校验不匹配（文件已损坏或被篡改），已拒绝导入。".into());
+        }
+        let asset = payload["asset"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("档案缺少有效币种标识。")?
+            .to_owned();
+        let period = payload["period"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("档案缺少有效周期标识。")?
+            .to_owned();
+        let _cost = ExecutionCostModel::from_json(&payload["cost_model"]);
+        let mut prof = CalibrationProfile::from_json(&payload["profile"]).sanitize();
+        prof.active = true;
+        self.apply_profile(&asset, &period, prof);
+        Ok((asset, period, prof))
     }
 
     pub fn reset_profile(&mut self, asset: &str, period: &str) {
@@ -1110,8 +1699,9 @@ impl StrategyLedger {
     }
 
     /// Automatic guarded calibration hook: triggers ONLY if `auto_calibrate` is enabled,
-    /// at least 5 new settled trades accumulated since the last auto check, total evidence >= 10,
-    /// AND the candidate strictly beats baseline on Out-of-Sample blind data!
+    /// at least 5 new settled trades accumulated since the last auto check,
+    /// AND the candidate passes the strict P0-5 auto-upgrade gate (≥30 independent samples,
+    /// ≥12 OOS trades, net-of-cost expectancy > +0.05R above baseline, PF ≥ 1.05, controlled DD)!
     pub fn maybe_auto_calibrate(
         &mut self,
         asset: &str,
@@ -1129,8 +1719,8 @@ impl StrategyLedger {
             return None;
         }
         let proposal = run_walk_forward_calibration(asset, period, bars, use_log, self);
-        let total_evidence = proposal.sample_in + proposal.sample_oos + proposal.live_settled;
-        if proposal.approved_by_oos && total_evidence >= AUTO_MIN_SAMPLES {
+        self.record_blind_test_snapshot(&proposal);
+        if proposal.auto_upgrade_eligible {
             self.apply_profile(asset, period, proposal.candidate);
             self.last_auto_settled.insert(key, live_settled);
             self.persist();
@@ -1258,13 +1848,24 @@ impl StrategyLedger {
 
         if !self.records.is_empty() {
             md.push_str("## 最近实盘信号追踪明细（最多 30 条）\n\n");
-            md.push_str("| 币种 | 周期 | 级别 | 方向 | 进场参考 | 止损 | T1 | 状态 | 盈亏R | MAE / MFE |\n");
-            md.push_str("|---|---|---|---|---|---|---|---|---|---|\n");
+            md.push_str("| 币种 | 周期 | 记录时间 | 验证/结算时间 | 级别 | 方向 | 进场参考 | 止损 | T1 | 状态 | 盈亏R | MAE / MFE |\n");
+            md.push_str("|---|---|---|---|---|---|---|---|---|---|---|---|\n");
             for r in self.records.iter().take(30) {
+                let rec_t = if r.created_stamp > 0 {
+                    crate::beijing(r.created_stamp, "%Y-%m-%d %H:%M")
+                } else {
+                    "—".into()
+                };
+                let set_t = r
+                    .settled_stamp
+                    .filter(|&s| s > 0)
+                    .map_or_else(|| "验证中".into(), |s| crate::beijing(s, "%Y-%m-%d %H:%M"));
                 md.push_str(&format!(
-                    "| {} | {} | {} | {} | {} | {} | {} | {} | {:+.2}R | {:.2}R / {:.2}R |\n",
+                    "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {:+.2}R | {:.2}R / {:.2}R |\n",
                     r.asset,
                     r.period,
+                    rec_t,
+                    set_t,
                     r.horizon,
                     if r.bullish { "多" } else { "空/防守" },
                     chart::price(r.entry_price),
@@ -1292,32 +1893,231 @@ impl StrategyLedger {
     }
 }
 
-#[derive(Clone, Copy)]
+fn fnv1a64_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TradeExitKind {
+    TakeProfit,
+    StopLoss,
+    StopLossDualHit,
+    Expired,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct SimTrade {
+    exit_kind: TradeExitKind,
     won: bool,
+    breakeven: bool,
     realized_r: f64,
+    cost_r: f64,
     mae_r: f64,
     mfe_r: f64,
     near_miss: bool,
     pillars: [bool; 3],
 }
 
-fn simulate_slice(
+#[derive(Clone, Debug, Default)]
+struct SimSliceResult {
+    trades: Vec<SimTrade>,
+    incomplete: u16,
+}
+
+/// Deterministic single-trade settlement over `future_bars` (starting at the entry bar whose `open`
+/// is the executable entry price), accounting for bilateral fees & slippage, open gap-through stop,
+/// conservative same-bar dual-trigger (counted as ambiguous), full expiry settlement at horizon close,
+/// and explicit incomplete status when data runs out before `horizon_bars`.
+#[allow(clippy::too_many_arguments)]
+fn settle_trade_path(
+    bullish: bool,
+    signal_close: f64,
+    stop_loss: f64,
+    target_1: f64,
+    future_bars: &[Candle],
+    horizon_bars: usize,
+    cost: ExecutionCostModel,
+    pillars: [bool; 3],
+) -> Option<(SimTrade, usize)> {
+    let entry_bar = future_bars.first()?;
+    let entry = entry_bar.open;
+    let dir = if bullish { 1.0 } else { -1.0 };
+    if !(entry.is_finite() && entry > 0.0) {
+        return None;
+    }
+    let planned_risk = (dir * (signal_close - stop_loss)).abs();
+    if planned_risk <= 1e-9 {
+        return None;
+    }
+    // Check if the entry bar itself already gapped past invalidation on open!
+    let gapped_past_sl = if bullish {
+        entry <= stop_loss
+    } else {
+        entry >= stop_loss
+    };
+    if gapped_past_sl {
+        let cost_r = (entry * cost.round_trip_rate()) / planned_risk;
+        let gap_r = (dir * (entry - signal_close)) / planned_risk - cost_r;
+        return Some((
+            SimTrade {
+                exit_kind: TradeExitKind::StopLoss,
+                won: false,
+                breakeven: false,
+                realized_r: gap_r.min(-1.0 - cost_r),
+                cost_r,
+                mae_r: (dir * (signal_close - entry) / planned_risk).max(1.0),
+                mfe_r: 0.0,
+                near_miss: false,
+                pillars,
+            },
+            0,
+        ));
+    }
+
+    let risk = dir * (entry - stop_loss);
+    let reward = dir * (target_1 - entry);
+    if risk <= 1e-9 || reward <= 1e-9 {
+        return None;
+    }
+    let cost_r = (entry * cost.round_trip_rate()) / risk;
+    let obs_len = future_bars.len().min(horizon_bars);
+    let mut mae_r = 0.0_f64;
+    let mut mfe_r = 0.0_f64;
+
+    for (offset, bar) in future_bars[..obs_len].iter().enumerate() {
+        let (adv, fav) = if bullish {
+            ((entry - bar.low).max(0.0) / risk, (bar.high - entry).max(0.0) / risk)
+        } else {
+            ((bar.high - entry).max(0.0) / risk, (entry - bar.low).max(0.0) / risk)
+        };
+        mae_r = mae_r.max(adv.min(12.0));
+        mfe_r = mfe_r.max(fav.min(18.0));
+
+        let sl_hit = if bullish {
+            bar.low <= stop_loss
+        } else {
+            bar.high >= stop_loss
+        };
+        let tp_hit = if bullish {
+            bar.high >= target_1
+        } else {
+            bar.low <= target_1
+        };
+
+        if sl_hit {
+            let dual = tp_hit;
+            // Account for gap-through open beyond SL on subsequent bars!
+            let fill_px = if offset > 0 {
+                if bullish {
+                    bar.open.min(stop_loss)
+                } else {
+                    bar.open.max(stop_loss)
+                }
+            } else {
+                stop_loss
+            };
+            let realized_r = dir * (fill_px - entry) / risk - cost_r;
+            let post_end = (offset + 9).min(future_bars.len());
+            let near_miss = future_bars[offset..post_end].iter().any(|b| {
+                if bullish {
+                    b.high >= target_1
+                } else {
+                    b.low <= target_1
+                }
+            });
+            return Some((
+                SimTrade {
+                    exit_kind: if dual {
+                        TradeExitKind::StopLossDualHit
+                    } else {
+                        TradeExitKind::StopLoss
+                    },
+                    won: false,
+                    breakeven: false,
+                    realized_r,
+                    cost_r,
+                    mae_r,
+                    mfe_r,
+                    near_miss,
+                    pillars,
+                },
+                offset,
+            ));
+        }
+
+        if tp_hit {
+            let fill_px = if offset > 0 {
+                if bullish {
+                    bar.open.max(target_1)
+                } else {
+                    bar.open.min(target_1)
+                }
+            } else {
+                target_1
+            };
+            let realized_r = dir * (fill_px - entry) / risk - cost_r;
+            return Some((
+                SimTrade {
+                    exit_kind: TradeExitKind::TakeProfit,
+                    won: realized_r > 1e-9,
+                    breakeven: realized_r.abs() <= 1e-9,
+                    realized_r,
+                    cost_r,
+                    mae_r,
+                    mfe_r,
+                    near_miss: false,
+                    pillars,
+                },
+                offset,
+            ));
+        }
+    }
+
+    // Horizon exhausted without hitting SL or TP:
+    // ONLY settle as Expired when the full `horizon_bars` window was observed; otherwise Incomplete!
+    if future_bars.len() < horizon_bars {
+        return None;
+    }
+    let last_bar = &future_bars[horizon_bars - 1];
+    let realized_r = dir * (last_bar.close - entry) / risk - cost_r;
+    Some((
+        SimTrade {
+            exit_kind: TradeExitKind::Expired,
+            won: realized_r > 1e-9,
+            breakeven: realized_r.abs() <= 1e-9,
+            realized_r,
+            cost_r,
+            mae_r,
+            mfe_r,
+            near_miss: false,
+            pillars,
+        },
+        horizon_bars - 1,
+    ))
+}
+
+fn simulate_slice_detailed(
     raw: &[Candle],
     start_idx: usize,
     end_idx: usize,
     use_log: bool,
     period: &str,
     profile: Option<CalibrationProfile>,
-) -> Vec<SimTrade> {
+    cost: ExecutionCostModel,
+) -> SimSliceResult {
     let n = raw.len();
     if n < 44 || start_idx >= end_idx || end_idx > n {
-        return Vec::new();
+        return SimSliceResult::default();
     }
-    let mut trades = Vec::new();
+    let mut out = SimSliceResult::default();
     let mut t = start_idx.max(36);
-    let stop_at = end_idx.min(n.saturating_sub(4));
-    let scan_step = if stop_at.saturating_sub(t) > 220 { 3 } else { 2 };
+    let stop_at = end_idx.saturating_sub(1);
+    let scan_step = if stop_at.saturating_sub(t) > 1600 { 2 } else { 1 };
     while t < stop_at {
         let prefix = &raw[..=t];
         let wy = wyckoff::read(prefix);
@@ -1330,102 +2130,113 @@ fn simulate_slice(
         };
         if let Some(rep) = resonance::analyze_with_context(prefix, &wy, &ctx, period) {
             if let Some(opp) = rep.opportunity {
-                let entry = raw[t].close;
-                let risk = if opp.bullish {
-                    entry - opp.invalidation
+                let dir_bias = if opp.bullish {
+                    wyckoff::Bias::Up
                 } else {
-                    opp.invalidation - entry
+                    wyckoff::Bias::Down
                 };
-                let reward = if opp.bullish {
-                    opp.target_1 - entry
-                } else {
-                    entry - opp.target_1
-                };
-                if risk > 1e-9 && reward > 1e-9 {
-                    let horizon_end = (t + 25).min(end_idx);
-                    let mut mae_r = 0.0_f64;
-                    let mut mfe_r = 0.0_f64;
-                    let mut won = false;
-                    let mut lost = false;
-                    let mut near_miss = false;
-                    for (offset, bar) in raw[t + 1..horizon_end].iter().enumerate() {
-                        let (adv, fav) = if opp.bullish {
-                            ((entry - bar.low).max(0.0) / risk, (bar.high - entry).max(0.0) / risk)
-                        } else {
-                            ((bar.high - entry).max(0.0) / risk, (entry - bar.low).max(0.0) / risk)
-                        };
-                        mae_r = mae_r.max(adv.min(8.0));
-                        mfe_r = mfe_r.max(fav.min(12.0));
-                        let sl_hit = if opp.bullish {
-                            bar.low <= opp.invalidation
-                        } else {
-                            bar.high >= opp.invalidation
-                        };
-                        let tp_hit = if opp.bullish {
-                            bar.high >= opp.target_1
-                        } else {
-                            bar.low <= opp.target_1
-                        };
-                        if sl_hit {
-                            lost = true;
-                            // Check if within the next 8 bars price reversed and reached T1 anyway (stop-hunt trap!).
-                            let post_end = (t + 1 + offset + 9).min(end_idx);
-                            near_miss = raw[t + 1 + offset..post_end].iter().any(|b| {
-                                if opp.bullish {
-                                    b.high >= opp.target_1
-                                } else {
-                                    b.low <= opp.target_1
+                let pillars = [
+                    rep.dimensions[0].bias == dir_bias,
+                    rep.dimensions[1].bias == dir_bias,
+                    rep.dimensions[2].bias == dir_bias,
+                ];
+                let future = &raw[t + 1..end_idx];
+                if !future.is_empty() {
+                    let sig_close = raw[t].close;
+                    let valid_plan = if opp.bullish {
+                        sig_close > opp.invalidation && opp.target_1 > sig_close
+                    } else {
+                        opp.invalidation > sig_close && sig_close > opp.target_1
+                    };
+                    if valid_plan {
+                        match settle_trade_path(
+                            opp.bullish,
+                            sig_close,
+                            opp.invalidation,
+                            opp.target_1,
+                            future,
+                            HORIZON_BARS,
+                            cost,
+                            pillars,
+                        ) {
+                            Some((trade, exit_offset)) => {
+                                out.trades.push(trade);
+                                // Advance strictly past exit bar so positions never overlap.
+                                t = (t + 1 + exit_offset + 1).max(t + 2);
+                                continue;
+                            }
+                            None => {
+                                if future.len() < HORIZON_BARS {
+                                    out.incomplete = out.incomplete.saturating_add(1);
+                                    break;
                                 }
-                            });
-                            break;
+                            }
                         }
-                        if tp_hit {
-                            won = true;
-                            break;
-                        }
-                    }
-                    if won || lost {
-                        let dir_bias = if opp.bullish {
-                            wyckoff::Bias::Up
-                        } else {
-                            wyckoff::Bias::Down
-                        };
-                        let realized_r = if won {
-                            (reward / risk).clamp(0.5, 5.0)
-                        } else {
-                            -1.0
-                        };
-                        trades.push(SimTrade {
-                            won,
-                            realized_r,
-                            mae_r,
-                            mfe_r,
-                            near_miss,
-                            pillars: [
-                                rep.dimensions[0].bias == dir_bias,
-                                rep.dimensions[1].bias == dir_bias,
-                                rep.dimensions[2].bias == dir_bias,
-                            ],
-                        });
-                        t += 6;
-                        continue;
                     }
                 }
             }
         }
         t += scan_step;
     }
-    trades
+    out
 }
 
-fn summarize_trades(trades: &[SimTrade]) -> EvalMetrics {
+fn summarize_trades(trades: &[SimTrade], incomplete: u16) -> EvalMetrics {
     let total = trades.len();
     if total == 0 {
-        return EvalMetrics::default();
+        return EvalMetrics {
+            incomplete,
+            ..Default::default()
+        };
     }
     let wins = trades.iter().filter(|t| t.won).count();
-    let losses = total - wins;
+    let breakeven = trades.iter().filter(|t| t.breakeven).count();
+    let losses = total.saturating_sub(wins + breakeven);
+    let expired = trades
+        .iter()
+        .filter(|t| t.exit_kind == TradeExitKind::Expired)
+        .count();
+    let dual_hit_ambiguous = trades
+        .iter()
+        .filter(|t| t.exit_kind == TradeExitKind::StopLossDualHit)
+        .count();
     let exp_r = trades.iter().map(|t| t.realized_r).sum::<f64>() / total as f64;
+    let total_cost_r = trades.iter().map(|t| t.cost_r).sum::<f64>();
+    let gross_profit: f64 = trades
+        .iter()
+        .filter(|t| t.realized_r > 0.0)
+        .map(|t| t.realized_r)
+        .sum();
+    let gross_loss: f64 = trades
+        .iter()
+        .filter(|t| t.realized_r < 0.0)
+        .map(|t| -t.realized_r)
+        .sum();
+    let profit_factor = if gross_loss > 1e-9 {
+        (gross_profit / gross_loss).min(99.0)
+    } else if gross_profit > 0.0 {
+        99.0
+    } else {
+        0.0
+    };
+    let mut equity = 0.0_f64;
+    let mut peak = 0.0_f64;
+    let mut max_dd = 0.0_f64;
+    let mut cur_loss_streak = 0u16;
+    let mut max_loss_streak = 0u16;
+    for t in trades {
+        equity += t.realized_r;
+        if equity > peak {
+            peak = equity;
+        }
+        max_dd = max_dd.max(peak - equity);
+        if t.realized_r < 0.0 {
+            cur_loss_streak = cur_loss_streak.saturating_add(1);
+            max_loss_streak = max_loss_streak.max(cur_loss_streak);
+        } else if t.realized_r > 0.0 {
+            cur_loss_streak = 0;
+        }
+    }
     let avg_mae = trades.iter().map(|t| t.mae_r).sum::<f64>() / total as f64;
     let avg_mfe = trades.iter().map(|t| t.mfe_r).sum::<f64>() / total as f64;
     let near_misses = trades.iter().filter(|t| !t.won && t.near_miss).count();
@@ -1438,19 +2249,57 @@ fn summarize_trades(trades: &[SimTrade]) -> EvalMetrics {
         total: total.min(u16::MAX as usize) as u16,
         wins: wins.min(u16::MAX as usize) as u16,
         losses: losses.min(u16::MAX as usize) as u16,
+        breakeven: breakeven.min(u16::MAX as usize) as u16,
+        expired: expired.min(u16::MAX as usize) as u16,
+        incomplete,
+        dual_hit_ambiguous: dual_hit_ambiguous.min(u16::MAX as usize) as u16,
         win_rate_pct: 100.0 * wins as f64 / total as f64,
         expectancy_r: exp_r,
+        profit_factor,
+        max_drawdown_r: max_dd,
+        max_consec_losses: max_loss_streak,
+        total_cost_r,
         avg_mae_r: avg_mae,
         avg_mfe_r: avg_mfe,
         near_miss_pct,
     }
 }
 
-/// Strict chronological Walk-Forward Out-of-Sample calibration:
-///   - First 65% of history (+ live settled ledger records) diagnose MAE/MFE & factor win rates.
-///   - Last 35% of history acts as a blind Out-of-Sample test!
-///   - A candidate is ONLY approved when it beats baseline on the blind Out-of-Sample test
-///     while obeying all hard risk guardrails.
+/// Strict P0-5 automatic upgrade gate: forbids auto-upgrading on small samples or fragile edge.
+pub fn passes_auto_upgrade_gate(
+    total_independent_samples: u16,
+    baseline_oos: EvalMetrics,
+    candidate_oos: EvalMetrics,
+) -> bool {
+    total_independent_samples >= AUTO_MIN_INDEPENDENT_SAMPLES
+        && candidate_oos.total >= AUTO_MIN_OOS_SAMPLES
+        && candidate_oos.expectancy_r > 0.0
+        && candidate_oos.expectancy_r > baseline_oos.expectancy_r + 0.05
+        && candidate_oos.win_rate_pct >= baseline_oos.win_rate_pct - 2.0
+        && candidate_oos.profit_factor >= 1.05
+        && candidate_oos.max_drawdown_r <= baseline_oos.max_drawdown_r + 1.5
+}
+
+/// Computes embargo-isolated Walk-Forward split boundaries `(start, train_end, oos_start)` so ZERO
+/// training trade observation windows can cross into the Out-of-Sample blind test window.
+fn wf_split_bounds(n: usize) -> (usize, usize, usize) {
+    let start = n.saturating_sub(MAX_WF_BARS).max(36);
+    let span = n.saturating_sub(start);
+    let train_end = (start + (span * 62 / 100))
+        .min(n.saturating_sub(14))
+        .max(start + 12);
+    let oos_start = if train_end + EMBARGO_BARS + 20 < n {
+        train_end + EMBARGO_BARS
+    } else {
+        train_end
+    };
+    (start, train_end, oos_start)
+}
+
+/// Strict chronological Walk-Forward Out-of-Sample calibration (up to 3,000 bars, embargo-isolated):
+///   - First ~62% of history (+ live settled ledger records) diagnose MAE/MFE & factor win rates.
+///   - Embargo gap (`EMBARGO_BARS`) isolates train exits from OOS entries (zero split leakage).
+///   - Final ~35% of history acts as a net-of-cost blind Out-of-Sample courtroom!
 pub fn run_walk_forward_calibration(
     asset: &str,
     period: &str,
@@ -1459,6 +2308,7 @@ pub fn run_walk_forward_calibration(
     ledger: &StrategyLedger,
 ) -> CalibrationProposal {
     let n = raw.len();
+    let cost = ExecutionCostModel::default();
     let live_recs: Vec<&SignalRecord> = ledger
         .records
         .iter()
@@ -1483,34 +2333,43 @@ pub fn run_walk_forward_calibration(
             sample_in: 0,
             sample_oos: 0,
             live_settled,
+            cost_model: cost,
             baseline_oos: EvalMetrics::default(),
             candidate_oos: EvalMetrics::default(),
             candidate: CalibrationProfile::default(),
             approved_by_oos: false,
+            auto_upgrade_eligible: false,
+            maturity: SampleMaturity::RecordOnly,
             summary: format!("当前 K 线数量不足（{n} 根，需 ≥ 56 根才能拆分训练/盲测集），保持默认基准参数"),
-            changes: vec!["数据量尚不足，先继续积累行情与实盘验证账本".into()],
+            changes: vec!["数据量尚不足，先点击「拉取深度历史(3000根)」扩充盲测样本".into()],
             factor_report,
         };
     }
 
-    let start = n.saturating_sub(520).max(36);
-    let span = n.saturating_sub(start);
-    let split = (start + (span * 65 / 100)).min(n.saturating_sub(12)).max(start + 12);
-    let bars_analyzed = n.min(520).min(u16::MAX as usize) as u16;
+    let (start, train_end, oos_start) = wf_split_bounds(n);
+    let bars_analyzed = n.min(MAX_WF_BARS).min(u16::MAX as usize) as u16;
 
-    // 1) In-Sample diagnostics (first 65% + live settled ledger records)
-    let mut in_trades = simulate_slice(raw, start, split, use_log, period, None);
+    // 1) In-Sample diagnostics (strictly inside `[start..train_end]` + live settled ledger records)
+    let in_sim = simulate_slice_detailed(raw, start, train_end, use_log, period, None, cost);
+    let mut in_trades = in_sim.trades;
     for r in &live_recs {
         in_trades.push(SimTrade {
-            won: r.outcome.is_win(),
+            exit_kind: match r.outcome {
+                Outcome::WinT1 | Outcome::WinT2 => TradeExitKind::TakeProfit,
+                Outcome::LossSl => TradeExitKind::StopLoss,
+                Outcome::Expired | Outcome::Open => TradeExitKind::Expired,
+            },
+            won: r.realized_r > 1e-9,
+            breakeven: r.realized_r.abs() <= 1e-9,
             realized_r: r.realized_r,
+            cost_r: 0.0,
             mae_r: r.mae_r,
             mfe_r: r.mfe_r,
             near_miss: false,
             pillars: r.pillars_aligned,
         });
     }
-    let in_metrics = summarize_trades(&in_trades);
+    let in_metrics = summarize_trades(&in_trades, in_sim.incomplete);
 
     // 2) Compute Bayesian-shrunk factor weights from In-Sample diagnostics
     let base_wr = (in_metrics.wins as f64 + 3.0) / (in_metrics.total as f64 + 6.0);
@@ -1521,7 +2380,6 @@ pub fn run_walk_forward_calibration(
         let wins = in_trades.iter().filter(|t| t.pillars[i] && t.won).count();
         let smoothed_wr = (wins as f64 + 3.0) / (cnt as f64 + 6.0);
         let ratio = (smoothed_wr / base_wr.max(0.25)).clamp(0.75, 1.30);
-        // Gentle shrinkage: keep 50% anchored to 1.0 prior
         let weight = (0.5 + 0.5 * ratio).clamp(0.75, 1.30);
         learned_weights[i] = weight;
         factor_report[i] = FactorStat {
@@ -1533,9 +2391,9 @@ pub fn run_walk_forward_calibration(
         };
     }
 
-    // 3) Evaluate baseline strictly on Out-of-Sample (last 35% blind test)
-    let base_oos_trades = simulate_slice(raw, split, n, use_log, period, None);
-    let baseline_oos = summarize_trades(&base_oos_trades);
+    // 3) Evaluate baseline strictly on Embargo-isolated Out-of-Sample `[oos_start..n]`
+    let base_oos_sim = simulate_slice_detailed(raw, oos_start, n, use_log, period, None, cost);
+    let baseline_oos = summarize_trades(&base_oos_sim.trades, base_oos_sim.incomplete);
 
     // 4) Build small targeted set of diagnostic-driven candidates (NO brute-force overfitting!)
     let mut sl_choices = vec![1.0_f64];
@@ -1581,12 +2439,14 @@ pub fn run_walk_forward_calibration(
                         ..Default::default()
                     }
                     .sanitize();
-                    let oos_trades = simulate_slice(raw, split, n, use_log, period, Some(cand));
-                    let oos_m = summarize_trades(&oos_trades);
-                    let improves = oos_m.total >= 2
+                    let oos_sim =
+                        simulate_slice_detailed(raw, oos_start, n, use_log, period, Some(cand), cost);
+                    let oos_m = summarize_trades(&oos_sim.trades, oos_sim.incomplete);
+                    let improves = oos_m.total >= 6
                         && oos_m.expectancy_r > baseline_oos.expectancy_r + 0.05
                         && oos_m.expectancy_r > 0.0
-                        && oos_m.win_rate_pct >= baseline_oos.win_rate_pct - 2.0;
+                        && oos_m.win_rate_pct >= baseline_oos.win_rate_pct - 2.0
+                        && oos_m.profit_factor >= 1.05;
                     if improves && oos_m.expectancy_r > best_score {
                         best_score = oos_m.expectancy_r;
                         best_cand = cand;
@@ -1598,11 +2458,18 @@ pub fn run_walk_forward_calibration(
         }
     }
 
-    let total_samples = in_metrics.total + baseline_oos.total;
+    let total_samples = in_metrics.total.saturating_add(baseline_oos.total);
+    let maturity = SampleMaturity::from_samples(total_samples as u32);
     let effective_oos = if found_better { best_oos } else { baseline_oos };
-    let tier = if total_samples >= 6 && effective_oos.expectancy_r >= 0.35 && effective_oos.win_rate_pct >= 58.0 {
+    let tier = if total_samples >= AUTO_MIN_INDEPENDENT_SAMPLES
+        && effective_oos.expectancy_r >= 0.30
+        && effective_oos.win_rate_pct >= 55.0
+        && effective_oos.profit_factor >= 1.30
+    {
         ConfidenceTier::High
-    } else if total_samples >= 6 && (effective_oos.expectancy_r < 0.0 || effective_oos.win_rate_pct < 42.0) {
+    } else if total_samples >= 12
+        && (effective_oos.expectancy_r < 0.0 || effective_oos.win_rate_pct < 42.0)
+    {
         ConfidenceTier::LowCaution
     } else {
         ConfidenceTier::Standard
@@ -1613,9 +2480,10 @@ pub fn run_walk_forward_calibration(
     best_cand.oos_expectancy_r = effective_oos.expectancy_r;
     best_cand.oos_win_rate_pct = effective_oos.win_rate_pct;
 
-    // Also allow applying a "LowCaution" downgrade guard even when no parameter tweak beat baseline!
+    let auto_upgrade_eligible =
+        found_better && passes_auto_upgrade_gate(total_samples, baseline_oos, best_oos);
     let downgrade_useful = !found_better && tier == ConfidenceTier::LowCaution;
-    let approved_by_oos = (found_better && total_samples >= 6) || downgrade_useful;
+    let approved_by_oos = (found_better && best_oos.total >= 6 && total_samples >= 12) || downgrade_useful;
 
     let mut changes = Vec::new();
     if found_better {
@@ -1645,35 +2513,57 @@ pub fn run_walk_forward_calibration(
                 best_cand.pillar_weights[2]
             ));
         }
+        if !auto_upgrade_eligible {
+            changes.push(format!(
+                "样本成熟度 [{}]（总 {total_samples} 笔 · 盲测 {} 笔，需 ≥30 总样本且 ≥12 盲测样本才允许自动升级）",
+                maturity.label(),
+                best_oos.total
+            ));
+        }
     } else if downgrade_useful {
-        changes.push("该币种此周期近期盲测胜率偏低，应用「降级观察」保护：自动压低试仓杂波预警、提示切大周期或减仓".into());
+        changes.push("该币种此周期扣费后盲测表现偏弱，应用「降级观察」保护：自动压低试仓杂波预警、提示切大周期或减仓".into());
     } else {
-        changes.push("默认基准参数在最新 35% 盲测集上已表现更优（或信号样本不足），建议维持默认基准".into());
+        changes.push(format!(
+            "默认基准参数在隔离盲测集上已更稳健（或样本尚不足 {} 笔 · 当前成熟度：{}），建议维持默认基准",
+            AUTO_MIN_INDEPENDENT_SAMPLES,
+            maturity.label()
+        ));
     }
 
-    let summary = if found_better && total_samples >= 6 {
+    let summary = if auto_upgrade_eligible {
         format!(
-            "✓ 通过盲测验证：样本外胜率 {:.1}% → {:.1}%，单笔期望 {:+.2}R → {:+.2}R（置信评级：{}）",
+            "✓ 通过严格样本外盲测 [{}]：扣费后胜率 {:.1}% → {:.1}%，净期望 {:+.2}R → {:+.2}R · PF {:.2}",
+            maturity.label(),
             baseline_oos.win_rate_pct,
             best_oos.win_rate_pct,
             baseline_oos.expectancy_r,
             best_oos.expectancy_r,
-            tier.label(),
+            best_oos.profit_factor,
+        )
+    } else if found_better && approved_by_oos {
+        format!(
+            "△ 实验级候选跑赢（扣费后 {:+.2}R → {:+.2}R），但样本量 {total_samples} 笔 < 30 笔自动升级门槛，仅可手动复核试用",
+            baseline_oos.expectancy_r, best_oos.expectancy_r,
         )
     } else if downgrade_useful {
         format!(
-            "⚠ 盲测偏弱（胜率 {:.1}% · 期望 {:+.2}R）：建议启用「降级观察」过滤护栏",
-            baseline_oos.win_rate_pct, baseline_oos.expectancy_r,
+            "⚠ 扣费后盲测偏弱（胜率 {:.1}% · 净期望 {:+.2}R · PF {:.2}）：建议启用「降级观察」保护",
+            baseline_oos.win_rate_pct, baseline_oos.expectancy_r, baseline_oos.profit_factor,
         )
-    } else if total_samples < 6 {
+    } else if total_samples < AUTO_MIN_INDEPENDENT_SAMPLES {
         format!(
-            "样本尚少（训练 {} 笔 + 盲测 {} 笔 < 6 笔门槛）：先继续积累数据，防止过拟合",
-            in_metrics.total, baseline_oos.total
+            "样本成熟度 [{}]（训练 {} 笔 + 盲测 {} 笔 < 30 笔门槛）：已禁止自动升级，点击「深度加速盲测」扩充至 3000 根历史数据",
+            maturity.label(),
+            in_metrics.total,
+            baseline_oos.total
         )
     } else {
         format!(
-            "默认基准已很稳健（盲测胜率 {:.1}% · 期望 {:+.2}R），暂无跑赢基准的候选参数",
-            baseline_oos.win_rate_pct, baseline_oos.expectancy_r,
+            "默认基准已稳健 [{}]（扣费后盲测胜率 {:.1}% · 净期望 {:+.2}R · PF {:.2}），暂无跑赢基准的候选",
+            maturity.label(),
+            baseline_oos.win_rate_pct,
+            baseline_oos.expectancy_r,
+            baseline_oos.profit_factor,
         )
     };
 
@@ -1684,10 +2574,13 @@ pub fn run_walk_forward_calibration(
         sample_in: in_metrics.total,
         sample_oos: baseline_oos.total,
         live_settled,
+        cost_model: cost,
         baseline_oos,
         candidate_oos: effective_oos,
         candidate: best_cand,
         approved_by_oos,
+        auto_upgrade_eligible,
+        maturity,
         summary,
         changes,
         factor_report,
@@ -1696,12 +2589,12 @@ pub fn run_walk_forward_calibration(
 
 fn period_cooldown_ms(period: &str) -> i64 {
     match period {
-        "1H" | "1小时" => 4 * 3_600_000,
-        "4H" | "4小时" => 12 * 3_600_000,
-        "日K" | "1日" | "4日" => 3 * 86_400_000,
-        "周K" | "1周" => 14 * 86_400_000,
-        "月K" | "1月" | "4月" | "1年" => 30 * 86_400_000,
-        _ => 4 * 3_600_000,
+        "1H" | "1小时" => 2 * 3_600_000,
+        "4H" | "4小时" => 6 * 3_600_000,
+        "日K" | "1日" | "4日" => 2 * 86_400_000,
+        "周K" | "1周" => 10 * 86_400_000,
+        "月K" | "1月" | "4月" | "1年" => 25 * 86_400_000,
+        _ => 2 * 3_600_000,
     }
 }
 
@@ -1912,36 +2805,52 @@ pub fn parse_and_judge_gemini_reply(
     }
     .sanitize();
 
-    // Out-of-Sample Walk-Forward Courtroom (strict last 35% blind test over up to 520 bars!)
+    // Embargo-isolated Out-of-Sample Walk-Forward Courtroom (up to 3000 bars, net-of-cost!)
     let n = raw_bars.len();
-    let (baseline_oos, gemini_oos, verdict_passed, verdict_note) = if n >= 56 {
-        let start = n.saturating_sub(520).max(36);
-        let span = n.saturating_sub(start);
-        let split = (start + (span * 65 / 100)).min(n.saturating_sub(12)).max(start + 12);
-        let base_trades = simulate_slice(raw_bars, split, n, use_log, period, None);
-        let gem_trades = simulate_slice(raw_bars, split, n, use_log, period, Some(proposed));
-        let b_m = summarize_trades(&base_trades);
-        let g_m = summarize_trades(&gem_trades);
-        proposed.sample_count = b_m.total.max(g_m.total);
+    let cost = ExecutionCostModel::default();
+    let (baseline_oos, gemini_oos, verdict_passed, can_auto_apply, verdict_note) = if n >= 56 {
+        let (start, train_end, oos_start) = wf_split_bounds(n);
+        let in_sim = simulate_slice_detailed(raw_bars, start, train_end, use_log, period, None, cost);
+        let base_sim = simulate_slice_detailed(raw_bars, oos_start, n, use_log, period, None, cost);
+        let gem_sim =
+            simulate_slice_detailed(raw_bars, oos_start, n, use_log, period, Some(proposed), cost);
+        let b_m = summarize_trades(&base_sim.trades, base_sim.incomplete);
+        let g_m = summarize_trades(&gem_sim.trades, gem_sim.incomplete);
+        let total_independent = (in_sim.trades.len() + g_m.total as usize).min(u16::MAX as usize) as u16;
+        proposed.sample_count = total_independent;
         proposed.oos_win_rate_pct = g_m.win_rate_pct;
         proposed.oos_expectancy_r = g_m.expectancy_r;
 
-        let beats_oos = g_m.total >= 2
-            && g_m.expectancy_r > b_m.expectancy_r + 0.04
+        let auto_ok = passes_auto_upgrade_gate(total_independent, b_m, g_m);
+        let beats_oos = g_m.total >= 6
+            && g_m.expectancy_r > b_m.expectancy_r + 0.05
             && g_m.expectancy_r > 0.0
-            && g_m.win_rate_pct >= b_m.win_rate_pct - 2.0;
+            && g_m.win_rate_pct >= b_m.win_rate_pct - 2.0
+            && g_m.profit_factor >= 1.05;
         let defensive_downgrade = !beats_oos
-            && b_m.total >= 3
+            && b_m.total >= 6
             && (b_m.expectancy_r < 0.0 || b_m.win_rate_pct < 42.0)
             && proposed.confidence_tier == ConfidenceTier::LowCaution;
-        if beats_oos {
+        if auto_ok {
             (
                 b_m,
                 g_m,
                 true,
+                true,
                 format!(
-                    "✓ 样本外盲测胜出：胜率 {:.1}%→{:.1}%，期望 {:+.2}R→{:+.2}R",
-                    b_m.win_rate_pct, g_m.win_rate_pct, b_m.expectancy_r, g_m.expectancy_r
+                    "✓ 严格盲测胜出({total_independent}笔)：扣费后胜率 {:.1}%→{:.1}%，净期望 {:+.2}R→{:+.2}R · PF {:.2}",
+                    b_m.win_rate_pct, g_m.win_rate_pct, b_m.expectancy_r, g_m.expectancy_r, g_m.profit_factor
+                ),
+            )
+        } else if beats_oos {
+            (
+                b_m,
+                g_m,
+                true,
+                false,
+                format!(
+                    "△ 盲测跑赢({:+.2}R→{:+.2}R)，但独立样本 {total_independent} 笔 < 30 笔自动升级门槛（需手动复核采纳）",
+                    b_m.expectancy_r, g_m.expectancy_r
                 ),
             )
         } else if defensive_downgrade {
@@ -1949,8 +2858,9 @@ pub fn parse_and_judge_gemini_reply(
                 b_m,
                 g_m,
                 true,
+                false,
                 format!(
-                    "✓ 防守降级通过：基准盲测偏弱({:+.2}R)，同意启用降级观察保护止血",
+                    "✓ 防守降级通过：基准扣费盲测偏弱({:+.2}R)，同意启用降级观察保护止血",
                     b_m.expectancy_r
                 ),
             )
@@ -1959,9 +2869,10 @@ pub fn parse_and_judge_gemini_reply(
                 b_m,
                 g_m,
                 false,
+                false,
                 format!(
-                    "✗ 盲测未跑赢基准（基准 {:+.2}R vs 提案 {:+.2}R），已打回以防过拟合",
-                    b_m.expectancy_r, g_m.expectancy_r
+                    "✗ 盲测未达标（基准 {:+.2}R vs 提案 {:+.2}R · 盲测 {} 笔），已打回以防过拟合",
+                    b_m.expectancy_r, g_m.expectancy_r, g_m.total
                 ),
             )
         }
@@ -1970,13 +2881,14 @@ pub fn parse_and_judge_gemini_reply(
             EvalMetrics::default(),
             EvalMetrics::default(),
             false,
+            false,
             format!("✗ K 线不足（{n} 根 < 56 根），无法盲测验证，已打回"),
         )
     };
 
-    // Charge Gemini survival compute burn regardless of pass/fail (real survival accountability!)
+    // Charge survival compute burn regardless of pass/fail (real survival accountability!)
     ledger.survival.charge_gemini_thought(&reply.usage, verdict_passed);
-    let applied = verdict_passed && auto_apply_if_passed;
+    let applied = verdict_passed && can_auto_apply && auto_apply_if_passed;
     if applied {
         ledger.apply_profile(asset, period, proposed);
     }
@@ -2260,5 +3172,199 @@ mod tests {
         assert_eq!(reloaded.survival.generation, 1);
         assert_eq!(reloaded.evolutions.len(), 1);
         assert_eq!(reloaded.evolutions[0].diagnosis, "近期插针较多，止损略紧");
+    }
+
+    #[test]
+    fn p0_settlement_accounts_for_costs_gaps_dual_hits_expiry_and_incomplete() {
+        let cost = ExecutionCostModel {
+            fee_rate_per_side: 0.0005,
+            slippage_rate_per_side: 0.0,
+        };
+        // 1) Next-bar open entry + TP with exact bilateral 0.05% fee deduction
+        // Entry=60000, SL=59000 (risk=1000), TP=61000 (+1.0R gross), round-trip cost=0.10%*60000=60 => -0.06R => net +0.94R
+        let tp_bars = vec![
+            mk_candle(1, 60_000.0, 60_400.0, 59_500.0, 60_200.0, 100.0),
+            mk_candle(2, 60_200.0, 61_200.0, 60_100.0, 61_050.0, 120.0),
+        ];
+        let (t_tp, off_tp) =
+            settle_trade_path(true, 59_950.0, 59_000.0, 61_000.0, &tp_bars, 28, cost, [true; 3])
+                .expect("tp trade");
+        assert_eq!(t_tp.exit_kind, TradeExitKind::TakeProfit);
+        assert_eq!(off_tp, 1);
+        assert!((t_tp.realized_r - 0.94).abs() < 1e-6, "got {}", t_tp.realized_r);
+
+        // 2) Same-bar dual trigger -> conservative StopLoss + flagged ambiguous
+        let dual_bars = vec![mk_candle(1, 60_000.0, 62_000.0, 58_000.0, 61_500.0, 200.0)];
+        let (t_dual, _) =
+            settle_trade_path(true, 60_000.0, 59_000.0, 61_000.0, &dual_bars, 28, cost, [true; 3])
+                .expect("dual hit");
+        assert_eq!(t_dual.exit_kind, TradeExitKind::StopLossDualHit);
+        assert!(!t_dual.won);
+        assert!((t_dual.realized_r - (-1.06)).abs() < 1e-6);
+
+        // 3) Gap-through open past stop on bar 2 -> fill at worse open price, never pretend SL filled!
+        let gap_bars = vec![
+            mk_candle(1, 60_000.0, 60_200.0, 59_500.0, 59_600.0, 100.0),
+            mk_candle(2, 58_500.0, 58_600.0, 58_400.0, 58_500.0, 100.0),
+        ];
+        let (t_gap, _) =
+            settle_trade_path(true, 60_000.0, 59_000.0, 61_000.0, &gap_bars, 28, cost, [true; 3])
+                .expect("gap sl");
+        assert_eq!(t_gap.exit_kind, TradeExitKind::StopLoss);
+        assert!((t_gap.realized_r - (-1.56)).abs() < 1e-6, "got {}", t_gap.realized_r);
+
+        // 4) Expired trade settlement (NOT dropped!) vs Incomplete tail (explicitly separated)
+        let flat_full: Vec<Candle> = (0..5)
+            .map(|i| mk_candle(i, 60_000.0, 60_300.0, 59_700.0, 60_200.0, 100.0))
+            .collect();
+        let (t_exp, off_exp) =
+            settle_trade_path(true, 60_000.0, 59_000.0, 61_000.0, &flat_full, 5, cost, [true; 3])
+                .expect("expired settled");
+        assert_eq!(t_exp.exit_kind, TradeExitKind::Expired);
+        assert_eq!(off_exp, 4);
+        assert!(t_exp.won); // +0.20R gross - 0.06R cost = +0.14R net
+        assert!((t_exp.realized_r - 0.14).abs() < 1e-6);
+
+        let short_tail = &flat_full[..3];
+        assert!(
+            settle_trade_path(true, 60_000.0, 59_000.0, 61_000.0, short_tail, 5, cost, [true; 3])
+                .is_none(),
+            "insufficient future bars must remain incomplete instead of silently dropping or marking loss"
+        );
+
+        // 5) Exact 100-trade reconciliation from technical audit: 50 TP + 20 SL + 30 Expired losers => 50% win rate (NOT 50/70 = 71.43%)!
+        let mut trades = Vec::new();
+        for _ in 0..50 {
+            trades.push(SimTrade {
+                exit_kind: TradeExitKind::TakeProfit,
+                won: true,
+                breakeven: false,
+                realized_r: 1.5,
+                cost_r: 0.05,
+                mae_r: 0.3,
+                mfe_r: 1.6,
+                near_miss: false,
+                pillars: [true; 3],
+            });
+        }
+        for _ in 0..20 {
+            trades.push(SimTrade {
+                exit_kind: TradeExitKind::StopLoss,
+                won: false,
+                breakeven: false,
+                realized_r: -1.05,
+                cost_r: 0.05,
+                mae_r: 1.0,
+                mfe_r: 0.2,
+                near_miss: false,
+                pillars: [true; 3],
+            });
+        }
+        for _ in 0..30 {
+            trades.push(SimTrade {
+                exit_kind: TradeExitKind::Expired,
+                won: false,
+                breakeven: false,
+                realized_r: -0.25,
+                cost_r: 0.05,
+                mae_r: 0.5,
+                mfe_r: 0.4,
+                near_miss: false,
+                pillars: [true; 3],
+            });
+        }
+        let m = summarize_trades(&trades, 4);
+        assert_eq!(m.total, 100);
+        assert_eq!(m.wins, 50);
+        assert_eq!(m.losses, 50);
+        assert_eq!(m.expired, 30);
+        assert_eq!(m.incomplete, 4);
+        assert!((m.win_rate_pct - 50.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn p0_upgrade_gate_blocks_small_samples_and_archive_roundtrips_and_rejects_tamper() {
+        let base = EvalMetrics {
+            total: 10,
+            wins: 5,
+            losses: 5,
+            win_rate_pct: 50.0,
+            expectancy_r: 0.05,
+            profit_factor: 1.10,
+            max_drawdown_r: 2.0,
+            ..Default::default()
+        };
+        let cand_small = EvalMetrics {
+            total: 8,
+            wins: 6,
+            losses: 2,
+            win_rate_pct: 75.0,
+            expectancy_r: 0.60,
+            profit_factor: 2.50,
+            max_drawdown_r: 1.0,
+            ..Default::default()
+        };
+        assert!(
+            !passes_auto_upgrade_gate(18, base, cand_small),
+            "must refuse auto-upgrade when total samples < 30 or OOS < 12"
+        );
+        let cand_ready = EvalMetrics {
+            total: 14,
+            ..cand_small
+        };
+        assert!(passes_auto_upgrade_gate(42, base, cand_ready));
+
+        // Embargo split guarantees train_end + EMBARGO_BARS <= oos_start when history is sufficient.
+        let (start, train_end, oos_start) = wf_split_bounds(300);
+        assert!(start < train_end && train_end + EMBARGO_BARS <= oos_start && oos_start < 300);
+
+        // Portable StrategyArchive export -> import -> rollback -> tamper rejection
+        let mut ledger = StrategyLedger::default();
+        let v1 = CalibrationProfile {
+            sl_buffer_mult: 1.10,
+            t1_mult: 1.00,
+            pillar_weights: [1.0, 1.0, 1.0],
+            min_rr: 1.50,
+            active: true,
+            ..Default::default()
+        };
+        let v2 = CalibrationProfile {
+            sl_buffer_mult: 1.35,
+            t1_mult: 1.12,
+            pillar_weights: [1.15, 1.05, 0.90],
+            min_rr: 1.75,
+            active: true,
+            ..Default::default()
+        };
+        ledger.apply_profile("ETH", "4H", v1);
+        ledger.apply_profile("ETH", "4H", v2);
+        assert!(ledger.can_rollback("ETH", "4H"));
+
+        let (archive_str, _) = ledger
+            .export_strategy_archive("ETH", "4H", None)
+            .expect("export archive");
+        assert!(!archive_str.contains("api_key"));
+
+        // Tampered archive MUST be rejected by checksum check!
+        let tampered = archive_str.replace("1.35", "1.50");
+        let mut peer = StrategyLedger::default();
+        assert!(peer.import_strategy_archive_str(&tampered).is_err());
+
+        // Valid archive imports cleanly on another machine!
+        let (a, p, imported) = peer
+            .import_strategy_archive_str(&archive_str)
+            .expect("import valid archive");
+        assert_eq!((a.as_str(), p.as_str()), ("ETH", "4H"));
+        assert!((imported.sl_buffer_mult - 1.35).abs() < 1e-6);
+
+        // Rollback restores v1 cleanly!
+        let rolled = ledger.rollback_profile("ETH", "4H").expect("rollback");
+        assert!((rolled.sl_buffer_mult - 1.10).abs() < 1e-6);
+        assert!((ledger.active_profile("ETH", "4H").unwrap().sl_buffer_mult - 1.10).abs() < 1e-6);
+
+        // Readiness assessment never fakes "优秀" on empty/small samples!
+        let ready = ledger.readiness_assessment(None);
+        assert!(!ready.reached_excellent);
+        assert!(ready.progress_pct < 30.0);
     }
 }

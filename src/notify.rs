@@ -30,7 +30,7 @@ end run"#
 display notification (item 3 of argv) with title (item 1 of argv) subtitle (item 2 of argv)
 end run"#
     };
-    let _ = std::process::Command::new("osascript")
+    let _ = std::process::Command::new("/usr/bin/osascript")
         .arg("-e")
         .arg(script)
         .arg(title)

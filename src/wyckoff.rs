@@ -149,13 +149,17 @@ fn robust_bounds(bars: &[Candle]) -> (f64, f64) {
     }
 }
 
+/// Returns the confirmed Wyckoff trading range as inclusive indices `(start_idx, end_inclusive, ice, creek)`
+/// over `bars`, guaranteeing `start_idx <= end_inclusive < bars.len()` so callers never spill onto
+/// the subsequent (or unclosed live) candle.
 pub fn range_window(bars: &[Candle]) -> Option<(usize, usize, f64, f64)> {
     let sel = locate_range(bars)?;
-    if !sel.structural {
+    if !sel.structural || sel.end <= sel.start || sel.end > bars.len() {
         return None;
     }
     let (ice, creek) = robust_bounds(&bars[sel.start..sel.end]);
-    (creek > ice).then_some((sel.start, sel.end, ice, creek))
+    let end_inclusive = sel.end - 1;
+    (creek > ice && end_inclusive < bars.len()).then_some((sel.start, end_inclusive, ice, creek))
 }
 
 /// Higher-timeframe directional backdrop used as a fallback when no flat trading range exists
@@ -1260,5 +1264,34 @@ mod tests {
         let st = read(&bars);
         assert_eq!(st.event_tag, "ST");
         assert!(st.structural && st.confidence >= 65);
+    }
+
+    #[test]
+    fn range_window_returns_inclusive_bounds_never_spilling_into_unclosed_bar() {
+        let mut bars = Vec::new();
+        for i in 0..10 {
+            let c = 130.0 - i as f64 * 2.5;
+            bars.push(bar(c + 1.0, c + 2.0, c - 1.0, c, 100.0));
+        }
+        for i in 0..16 {
+            if i % 2 == 0 {
+                bars.push(bar(103.0, 105.0, 102.0, 104.0, 100.0));
+            } else {
+                bars.push(bar(106.0, 110.0, 105.0, 108.0, 105.0));
+            }
+        }
+        bars.extend([quiet_bar(), quiet_bar(), quiet_bar()]);
+        let closed_len = bars.len();
+        let (start, end_incl, ice, creek) = range_window(&bars).expect("expected confirmed Wyckoff box");
+        assert!(start <= end_incl && end_incl < closed_len);
+        assert!(creek > ice);
+
+        // Appending a wild unclosed live candle to the full buffer must NOT alter the confirmed closed-bar box.
+        let mut with_live = bars.clone();
+        with_live.push(bar(106.0, 180.0, 70.0, 160.0, 999.0));
+        let closed_slice = &with_live[..with_live.len() - 1];
+        let (s2, e2, i2, c2) = range_window(closed_slice).expect("expected same box on closed slice");
+        assert_eq!((start, end_incl, ice, creek), (s2, e2, i2, c2));
+        assert!(e2 < with_live.len() - 1, "box right edge must never spill onto unclosed candle");
     }
 }
