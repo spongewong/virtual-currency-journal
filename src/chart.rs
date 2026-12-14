@@ -1221,12 +1221,13 @@ impl Chart {
                         Color32::from_rgba_unmultiplied(TV_FVG_BEAR.r(), TV_FVG_BEAR.g(), TV_FVG_BEAR.b(), 22),
                     );
 
-                    // Header pill showing exact Period + Spot Horizon + Spot Mode
-                    let header_y = y_tp2.min(y_tp1).max(candle_rect.top() + 14.0);
+                    // Header pill showing exact Period + Horizon + Direction/Mode
+                    let header_y = y_tp2.min(y_tp1).min(y_sl).max(candle_rect.top() + 14.0);
                     let header_color = match tp.mode {
                         SpotMode::TrendBuy => GAIN,
-                        SpotMode::RangeAccumulate => crate::ACCENT_LAVENDER,
-                        SpotMode::BearDefense => crate::ACCENT_AMBER,
+                        SpotMode::RangeAccumulate | SpotMode::ShortRange => crate::ACCENT_LAVENDER,
+                        SpotMode::BearDefense | SpotMode::ShortCounter => crate::ACCENT_AMBER,
+                        SpotMode::ShortTrend => LOSS,
                     };
                     painter.text(
                         pos2(x1 - 4.0, header_y - 3.0),
@@ -1287,6 +1288,30 @@ impl Chart {
                             "反抽减仓T1",
                             "反转目标T2",
                             "右侧转强买点".to_owned(),
+                        ),
+                        SpotMode::ShortTrend => (
+                            format!("反弹挂空{:.0}%", tp.probe_pct),
+                            format!("二档加空+{:.0}%", tp.add_pct),
+                            if tp.horizon.is_long_term() { "宽防守止损" } else { "上方止损" },
+                            "空单止盈T1",
+                            "空单目标T2",
+                            format!("破位追空{:.0}%", tp.probe_pct),
+                        ),
+                        SpotMode::ShortRange => (
+                            format!("箱顶挂空{:.0}%", tp.probe_pct),
+                            format!("插针加空+{:.0}%", tp.add_pct),
+                            "破顶止损",
+                            "箱底止盈T1",
+                            "破位目标T2",
+                            "破箱追空".to_owned(),
+                        ),
+                        SpotMode::ShortCounter => (
+                            format!("逆势试空{:.0}%", tp.probe_pct),
+                            format!("扫高补空+{:.0}%", tp.add_pct),
+                            "严控止损",
+                            "回踩止盈T1",
+                            "深踩目标T2",
+                            "破位转空确认".to_owned(),
                         ),
                     };
                     if (tp.confirm_entry - tp.ambush_entry).abs() / tp.ambush_entry.max(1e-9) > 0.0025 {

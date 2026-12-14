@@ -1466,7 +1466,8 @@ impl StrategyLedger {
         if dup {
             return false;
         }
-        let entry = if tp.mode == resonance::SpotMode::BearDefense {
+        let is_short = tp.is_short();
+        let entry = if tp.mode == resonance::SpotMode::BearDefense || is_short {
             tp.ambush_entry
         } else {
             live_price
@@ -1476,7 +1477,7 @@ impl StrategyLedger {
             asset: asset.to_owned(),
             period: tp.period.clone(),
             horizon: tp.horizon.label().to_owned(),
-            bullish: true,
+            bullish: !is_short,
             tier: format!("手动追踪·{}", tp.mode.label()),
             created_stamp: now_ms,
             entry_price: entry,

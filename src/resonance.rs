@@ -74,6 +74,50 @@ pub struct MacroChannel {
     pub descending: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TradeDirection {
+    #[default]
+    Long,
+    Short,
+}
+
+impl TradeDirection {
+    pub const ALL: [Self; 2] = [Self::Long, Self::Short];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Long => "做多",
+            Self::Short => "做空",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Long => "long",
+            Self::Short => "short",
+        }
+    }
+
+    pub fn from_id(s: &str) -> Option<Self> {
+        match s {
+            "long" => Some(Self::Long),
+            "short" => Some(Self::Short),
+            _ => None,
+        }
+    }
+
+    pub fn is_short(self) -> bool {
+        self == Self::Short
+    }
+
+    pub fn expected_bias(self) -> Bias {
+        match self {
+            Self::Long => Bias::Up,
+            Self::Short => Bias::Down,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct AnalysisContext<'a> {
     pub macro_bias: Option<Bias>,
@@ -82,6 +126,7 @@ pub struct AnalysisContext<'a> {
     pub derivatives: Option<&'a DerivativesSnapshot>,
     pub use_log: bool,
     pub calibration: Option<crate::calibration::CalibrationProfile>,
+    pub direction: TradeDirection,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -216,8 +261,14 @@ pub enum SpotMode {
     TrendBuy,
     /// 宽幅震荡/箱体：箱底低吸 + 插针黄金坑补仓 + 破箱右侧追强 + 箱顶高抛
     RangeAccumulate,
-    /// 趋势偏空（现货防守视角）：不追高/不开空，给出左侧分批接货、深跌黄金坑、反抽减仓与右侧转强买点
+    /// 趋势偏空（做多防守视角）：不追高，给出左侧分批接货、深跌黄金坑、反抽减仓与右侧转强买点
     BearDefense,
+    /// 趋势偏空（做空视角）：反弹压力挂空 + 二档防扫加空 + 上方止损 + 顺势下看止盈
+    ShortTrend,
+    /// 宽幅震荡/箱体（做空视角）：箱顶遇阻挂空 + 上影插针加空 + 破顶止损 + 箱底止盈
+    ShortRange,
+    /// 趋势偏多（逆势做空警戒）：半仓轻试关键强压，严守上方止损，明确警示逆势风险
+    ShortCounter,
 }
 
 impl SpotMode {
@@ -226,7 +277,14 @@ impl SpotMode {
             Self::TrendBuy => "顺势低吸",
             Self::RangeAccumulate => "箱体高抛低吸",
             Self::BearDefense => "偏空防守·左侧接货",
+            Self::ShortTrend => "顺势反弹做空",
+            Self::ShortRange => "箱顶遇阻做空",
+            Self::ShortCounter => "逆势试空·严控止损",
         }
+    }
+
+    pub fn is_short(self) -> bool {
+        matches!(self, Self::ShortTrend | Self::ShortRange | Self::ShortCounter)
     }
 }
 
@@ -250,6 +308,12 @@ pub struct TradePlan {
     pub ambush_rr: f64,
     pub confirm_rr: f64,
     pub strategy_note: String,
+}
+
+impl TradePlan {
+    pub fn is_short(&self) -> bool {
+        self.mode.is_short()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -293,6 +357,11 @@ pub struct ExecutionPlan {
 #[derive(Clone, Debug)]
 pub struct Report {
     pub bias: Bias,
+    pub direction: TradeDirection,
+    pub direction_aligned: bool,
+    pub dir_support_count: u8,
+    pub dir_oppose_count: u8,
+    pub dir_verdict_badge: String,
     pub aligned: u8,
     pub total: u8,
     pub strength: Strength,
@@ -710,6 +779,7 @@ pub fn analyze_with_context(
         dual_prz.as_ref(),
         &fvgs,
         active_cal,
+        ctx.direction,
     );
     let prz_gate_active = dual_prz.as_ref().is_some_and(|p| {
         p.state == patterns::State::Touched
@@ -965,8 +1035,60 @@ pub fn analyze_with_context(
         None
     };
 
+    let expected_bias = ctx.direction.expected_bias();
+    let (dir_support_count, dir_oppose_count) = match ctx.direction {
+        TradeDirection::Long => (up, dn),
+        TradeDirection::Short => (dn, up),
+    };
+    let direction_aligned = consensus == expected_bias;
+    let dir_verdict_badge = match (ctx.direction, consensus) {
+        (TradeDirection::Long, Bias::Up) => {
+            if prz_gate_active {
+                "做多抵PRZ红框 · 别追高先减仓".into()
+            } else if confirmed || prz_confirmed_aligned {
+                format!("✓ 符合做多 · {dir_support_count}/3共振确认")
+            } else if plan.chase_warning {
+                "做多顺势 · 位置偏高先等回踩".into()
+            } else if macro_conflict {
+                format!("做多短线共振({dir_support_count}/3) · 逆大周期控仓")
+            } else {
+                format!("✓ 符合做多 · {dir_support_count}/3支持(等确认/回踩)")
+            }
+        }
+        (TradeDirection::Long, Bias::Neutral) => {
+            format!("做多等待确认 · 支持{dir_support_count}/反对{dir_oppose_count}")
+        }
+        (TradeDirection::Long, Bias::Down) => {
+            format!("⚠ 逆势做多 · 当前偏空({dir_oppose_count}/3反对)仅左侧防守")
+        }
+        (TradeDirection::Short, Bias::Down) => {
+            if prz_gate_active {
+                "做空抵PRZ红框 · 别追空先止盈".into()
+            } else if confirmed || prz_confirmed_aligned {
+                format!("✓ 符合做空 · {dir_support_count}/3共振确认")
+            } else if plan.chase_warning {
+                "做空顺势 · 位置偏低先等反抽".into()
+            } else if macro_conflict {
+                format!("做空短线共振({dir_support_count}/3) · 逆大周期控仓")
+            } else {
+                format!("✓ 符合做空 · {dir_support_count}/3支持(等反抽/跌破)")
+            }
+        }
+        (TradeDirection::Short, Bias::Neutral) => {
+            format!("做空等待确认 · 支持{dir_support_count}/反对{dir_oppose_count}")
+        }
+        (TradeDirection::Short, Bias::Up) => {
+            format!("⚠ 逆势做空 · 当前偏多({dir_oppose_count}/3反对)谨防拉爆")
+        }
+    };
+
     Some(Report {
         bias: consensus,
+        direction: ctx.direction,
+        direction_aligned,
+        dir_support_count,
+        dir_oppose_count,
+        dir_verdict_badge,
         aligned,
         total: 3,
         strength,
@@ -1758,6 +1880,7 @@ fn eval_execution(
     dual_prz: Option<&patterns::DualFibPrzSignal>,
     fvgs: &[patterns::FvgZone],
     cal: Option<crate::calibration::CalibrationProfile>,
+    direction: TradeDirection,
 ) -> (Dimension, ExecutionPlan) {
     let sl_mult = cal.map_or(1.0, |c| c.sl_buffer_mult);
     let t1_mult = cal.map_or(1.0, |c| c.t1_mult);
@@ -1862,60 +1985,197 @@ fn eval_execution(
             add_pct,
             chart::price(confirm_entry),
         );
-        let neutral_plan = Some(TradePlan {
-            period: period.to_owned(),
-            horizon,
-            mode: SpotMode::RangeAccumulate,
-            probe_pct,
-            add_pct,
-            max_pct,
-            ambush_entry: raw_ambush,
-            ambush_basis,
-            confirm_entry,
-            confirm_basis: "放量破箱右侧追强".to_owned(),
-            defense_add,
-            defense_basis: if horizon.is_long_term() {
-                "插针黄金坑加仓".to_owned()
+        let neutral_plan = if direction.is_short() {
+            // ShortRange: short near box ceiling / Bearish FVG CE, stop above ceiling, target box floor & breakdown.
+            let bear_fvg_ce = fvgs
+                .iter()
+                .filter(|z| !z.bullish)
+                .map(|z| 0.5 * (z.bottom + z.top))
+                .filter(|&ce| ce <= box_hi * 1.02 && ce > price + 0.15 * atr)
+                .min_by(|a, b| (*a - price).abs().total_cmp(&(*b - price).abs()));
+            let (raw_ambush, ambush_basis) = if let Some(ce) = bear_fvg_ce {
+                (ce, "箱顶FVG中轴挂空".to_owned())
             } else {
-                "下沿插针补仓".to_owned()
-            },
-            stop_loss,
-            take_profit_1,
-            take_profit_2,
-            ambush_rr,
-            confirm_rr,
-            strategy_note,
-        });
+                let top_entry = (box_hi - 0.08 * box_span).max(price * 1.005);
+                (
+                    top_entry.min(box_hi),
+                    if horizon.is_long_term() {
+                        "大箱体上沿遇阻挂空".to_owned()
+                    } else {
+                        "箱体上沿遇阻挂空".to_owned()
+                    },
+                )
+            };
+            let cap_ratio = if horizon.is_long_term() { 1.25 } else { 1.12 };
+            let stop_loss = (box_hi + (sl_atr + 0.30) * atr)
+                .max(raw_ambush + 0.45 * atr)
+                .min(raw_ambush * cap_ratio);
+            let defense_add = (box_hi + 0.20 * atr).clamp(
+                raw_ambush + (stop_loss - raw_ambush) * 0.28,
+                raw_ambush + (stop_loss - raw_ambush) * 0.75,
+            );
+            let confirm_entry = (box_lo - 0.15 * atr).min(price * 0.995).max(1e-9);
+            let take_profit_1 = box_lo
+                .min(raw_ambush - t1_min_atr * atr)
+                .max(raw_ambush * 0.45)
+                .max(1e-9);
+            let take_profit_2 = (take_profit_1 - t2_step_atr * atr)
+                .min(box_lo - 0.50 * box_span)
+                .max(take_profit_1 * 0.55)
+                .max(1e-9);
+            let risk = (stop_loss - raw_ambush).max(atr * 0.4);
+            let ambush_rr = ((raw_ambush - take_profit_1).max(0.0) / risk).clamp(0.0, 9.9);
+            let confirm_risk = (box_hi - confirm_entry).max(atr * 0.6);
+            let confirm_rr = ((confirm_entry - take_profit_2).max(0.0) / confirm_risk).clamp(0.0, 9.9);
+            let strategy_note = format!(
+                "{period} {}（{}·做空）：箱体震荡适合上沿遇阻分批挂空 {:.0}%+{:.0}%，箱底先止盈，放量跌破 {} 右侧追空",
+                horizon.label(),
+                horizon.holding_span(),
+                probe_pct,
+                add_pct,
+                chart::price(confirm_entry),
+            );
+            Some(TradePlan {
+                period: period.to_owned(),
+                horizon,
+                mode: SpotMode::ShortRange,
+                probe_pct,
+                add_pct,
+                max_pct,
+                ambush_entry: raw_ambush,
+                ambush_basis,
+                confirm_entry,
+                confirm_basis: "放量破箱右侧追空".to_owned(),
+                defense_add,
+                defense_basis: "箱顶插针扫损加空".to_owned(),
+                stop_loss,
+                take_profit_1,
+                take_profit_2,
+                ambush_rr,
+                confirm_rr,
+                strategy_note,
+            })
+        } else {
+            Some(TradePlan {
+                period: period.to_owned(),
+                horizon,
+                mode: SpotMode::RangeAccumulate,
+                probe_pct,
+                add_pct,
+                max_pct,
+                ambush_entry: raw_ambush,
+                ambush_basis,
+                confirm_entry,
+                confirm_basis: "放量破箱右侧追强".to_owned(),
+                defense_add,
+                defense_basis: if horizon.is_long_term() {
+                    "插针黄金坑加仓".to_owned()
+                } else {
+                    "下沿插针补仓".to_owned()
+                },
+                stop_loss,
+                take_profit_1,
+                take_profit_2,
+                ambush_rr,
+                confirm_rr,
+                strategy_note,
+            })
+        };
+        let (scen_a, scen_b, plan_inv, plan_trig, plan_t1, plan_t2, plan_rr, plan_add) =
+            if let Some(ref np) = neutral_plan {
+                if direction.is_short() {
+                    (
+                        format!(
+                            "{period} 反抽 {} 遇阻分批挂空；收盘放量跌破 {} 右侧追空下看 {}",
+                            chart::price(np.ambush_entry),
+                            chart::price(box_lo),
+                            chart::price(np.take_profit_2)
+                        ),
+                        format!(
+                            "{period} 放量站上 {} 破顶止损，停止做空转为观望",
+                            chart::price(np.stop_loss)
+                        ),
+                        np.stop_loss,
+                        np.confirm_entry,
+                        np.take_profit_1,
+                        np.take_profit_2,
+                        np.ambush_rr,
+                        np.defense_add,
+                    )
+                } else {
+                    (
+                        format!(
+                            "{period} 收盘放量站上 {} → 转强看涨，上看 {}",
+                            chart::price(box_hi),
+                            chart::price(take_profit_2)
+                        ),
+                        format!(
+                            "{period} 回踩 {} 附近分批低吸；有效跌破 {} 则暂停加仓防守",
+                            chart::price(raw_ambush),
+                            chart::price(stop_loss)
+                        ),
+                        stop_loss,
+                        confirm_entry,
+                        take_profit_1,
+                        take_profit_2,
+                        ambush_rr,
+                        defense_add,
+                    )
+                }
+            } else {
+                (
+                    String::new(),
+                    String::new(),
+                    stop_loss,
+                    confirm_entry,
+                    take_profit_1,
+                    take_profit_2,
+                    ambush_rr,
+                    defense_add,
+                )
+            };
         return (
             Dimension {
                 bias: Bias::Neutral,
                 caution: false,
-                tag: "震荡箱体·低吸高抛".into(),
-                summary: format!(
-                    "{period} 震荡区间 {}–{}，现货在下沿附近分批低吸、上沿高抛或等突破",
-                    chart::price(box_lo),
-                    chart::price(box_hi)
-                ),
+                tag: if direction.is_short() {
+                    "震荡箱体·箱顶做空".into()
+                } else {
+                    "震荡箱体·低吸高抛".into()
+                },
+                summary: if direction.is_short() {
+                    format!(
+                        "{period} 震荡区间 {}–{}，做空视角等上沿受阻分批挂空、箱底止盈或等破位",
+                        chart::price(box_lo),
+                        chart::price(box_hi)
+                    )
+                } else {
+                    format!(
+                        "{period} 震荡区间 {}–{}，做多视角在下沿附近分批低吸、上沿高抛或等突破",
+                        chart::price(box_lo),
+                        chart::price(box_hi)
+                    )
+                },
                 detail: format!("当前在区间 {:.0}% 位置 · {}（{}）", pos * 100.0, horizon.label(), horizon.holding_span()),
             },
             ExecutionPlan {
-                scenario_a_label: "向上怎么看".into(),
-                scenario_a_text: format!("{period} 收盘放量站上 {} → 转强看涨，上看 {}", chart::price(box_hi), chart::price(take_profit_2)),
-                scenario_b_label: "向下怎么看".into(),
-                scenario_b_text: format!("{period} 回踩 {} 附近分批低吸；有效跌破 {} 则暂停加仓防守", chart::price(raw_ambush), chart::price(stop_loss)),
+                scenario_a_label: if direction.is_short() { "做空怎么做".into() } else { "向上怎么看".into() },
+                scenario_a_text: scen_a,
+                scenario_b_label: if direction.is_short() { "走反止损".into() } else { "向下怎么看".into() },
+                scenario_b_text: scen_b,
                 support: Some(box_lo),
                 resistance: Some(box_hi.max(box_lo * 1.001)),
-                invalidation: Some(stop_loss),
-                trigger: Some(confirm_entry),
-                target_1: Some(take_profit_1),
-                target_2: Some(take_profit_2),
+                invalidation: Some(plan_inv),
+                trigger: Some(plan_trig),
+                target_1: Some(plan_t1),
+                target_2: Some(plan_t2),
                 range_position: Some(pos),
-                rr_ratio: Some(ambush_rr),
+                rr_ratio: Some(plan_rr),
                 chase_warning: false,
                 live_break_pending: false,
                 resweep_warning: false,
                 sizing: PositionSizing {
-                    add_trigger: Some(defense_add),
+                    add_trigger: Some(plan_add),
                     ..default_sizing
                 },
                 trade_plan: neutral_plan,
@@ -2142,7 +2402,175 @@ fn eval_execution(
         })
         .min_by(|a, b| (*a - price).abs().total_cmp(&(*b - price).abs()));
 
-    let trade_plan = if !bear {
+    let trade_plan = if direction.is_short() && bear {
+        // ShortTrend: exact mirror of TrendBuy -> rebound short ambush ABOVE/near price,
+        // stop loss ABOVE resistance, TP1 & TP2 BELOW entry (0 < tp2 <= tp1 < ambush < defense_add < stop_loss).
+        let log_reb_up = |lo: f64, hi: f64, r: f64| -> f64 {
+            if use_log_fib && lo > 0.0 && hi > lo {
+                (lo.ln() + r * (hi.ln() - lo.ln())).exp()
+            } else {
+                lo + r * (hi - lo)
+            }
+        };
+        let (mut ambush_entry, ambush_basis) = if let Some(p) = prz_confirmed {
+            (0.5 * (p.primary.low + p.primary.high), "反抽PRZ红框挂空".to_owned())
+        } else if let Some(ce) = bear_fvg_ce {
+            (ce, "反抽FVG中轴挂空".to_owned())
+        } else if confirmed && !horizon.is_long_term() {
+            (boundary.max(price), "反抽破位S/R挂空".to_owned())
+        } else if horizon.is_long_term() {
+            let reb_382 = log_reb_up(macro_lo, macro_hi, 0.382);
+            let candidate = if reb_382 > price + 0.25 * atr && reb_382 < macro_hi {
+                reb_382.min(pa.upper.min(chan_res))
+            } else {
+                pa.upper.min(chan_res)
+            };
+            (
+                candidate.max(price * 1.004).min(macro_hi),
+                "反抽大周期压力/0.382挂空".to_owned(),
+            )
+        } else {
+            (pa.upper.min(chan_res).max(price * 1.003), "反抽通道上沿挂空".to_owned())
+        };
+        let (confirm_entry, confirm_basis) = if confirmed || prz_confirmed.is_some() {
+            (price, "右侧空头已确认".to_owned())
+        } else {
+            (trigger.min(price).max(1e-9), "收盘跌破下沿右侧追空".to_owned())
+        };
+        let wide_ceil = match horizon {
+            StrategyHorizon::ShortTerm => invalidation,
+            StrategyHorizon::Swing4H => invalidation.max(chan_res + sl_atr * atr),
+            StrategyHorizon::MidLongDaily => {
+                let reb_618 = log_reb_up(macro_lo, macro_hi, 0.618);
+                invalidation
+                    .max(chan_res + sl_atr * atr)
+                    .max(reb_618.max(macro_hi - 0.15 * macro_span) + 0.35 * atr)
+            }
+            StrategyHorizon::LongTermMacro => (macro_hi.max(chan_res) + sl_atr * atr).max(invalidation),
+        }
+        .min(ambush_entry * if horizon.is_long_term() { 1.45 } else { 1.22 });
+        let stop_loss = wide_ceil.max(ambush_entry + (sl_atr + 0.35) * atr);
+        if ambush_entry >= stop_loss - 0.25 * atr {
+            ambush_entry = (stop_loss - 0.50 * atr).max(1e-9);
+        }
+        let (raw_def, defense_basis) =
+            if let Some(sec) = prz_confirmed.or(prz_gate).and_then(|p| p.secondary) {
+                (0.5 * (sec.low + sec.high), "双菲波防扫二档加空".to_owned())
+            } else if let Some(at) = add_trigger {
+                (at, "1.13扫高插针加空".to_owned())
+            } else {
+                (ambush_entry + 0.5 * atr, "次级压力加空".to_owned())
+            };
+        let defense_add = if raw_def > ambush_entry + 0.05 * atr && raw_def < stop_loss - 0.15 * atr {
+            raw_def
+        } else {
+            ambush_entry + (stop_loss - ambush_entry) * 0.50
+        };
+        let tp1_cap = confirm_entry.min(ambush_entry) - t1_min_atr * atr;
+        let take_profit_1 = target_1
+            .min(tp1_cap)
+            .max(ambush_entry * if horizon.is_long_term() { 0.35 } else { 0.60 })
+            .max(1e-9);
+        let take_profit_2 = target_2
+            .min(take_profit_1 - t2_step_atr * atr)
+            .max(take_profit_1 * if horizon.is_long_term() { 0.45 } else { 0.65 })
+            .max(1e-9);
+        let calc_short_rr = |ent: f64, tp: f64| {
+            let risk = (stop_loss - ent).max(atr * 0.4);
+            let reward = (ent - tp).max(0.0);
+            (reward / risk).clamp(0.0, 9.9)
+        };
+        let strategy_note = format!(
+            "{period} {}（{}·顺势做空）：空头趋势逢反抽分批挂空 {:.0}%+{:.0}%（上限 {:.0}%），止损 {}，下看止盈 {} → {}",
+            horizon.label(),
+            horizon.holding_span(),
+            probe_pct,
+            add_pct,
+            max_pct,
+            chart::price(stop_loss),
+            chart::price(take_profit_1),
+            chart::price(take_profit_2),
+        );
+        Some(TradePlan {
+            period: period.to_owned(),
+            horizon,
+            mode: SpotMode::ShortTrend,
+            probe_pct,
+            add_pct,
+            max_pct,
+            ambush_entry,
+            ambush_basis,
+            confirm_entry,
+            confirm_basis,
+            defense_add,
+            defense_basis,
+            stop_loss,
+            take_profit_1,
+            take_profit_2,
+            ambush_rr: calc_short_rr(ambush_entry, take_profit_1),
+            confirm_rr: calc_short_rr(confirm_entry, take_profit_1),
+            strategy_note,
+        })
+    } else if direction.is_short() && !bear {
+        // ShortCounter: market consensus is Up, user intentionally inspects Short -> strict counter-trend resistance
+        // ambush with 50% reduced sizing & tight upper stop loss + clear warning.
+        let s_probe = (probe_pct * 0.5).max(3.0);
+        let s_add = (add_pct * 0.5).max(3.0);
+        let s_max = (max_pct * 0.5).max(10.0);
+        let (ambush_entry, ambush_basis) = if let Some(p) = prz_gate {
+            (0.5 * (p.primary.low + p.primary.high), "上方PRZ红框遇阻试空".to_owned())
+        } else if let Some(ce) = bear_fvg_ce {
+            (ce, "上方FVG阻力轻仓试空".to_owned())
+        } else {
+            (
+                chan_res.max(pa.upper).max(price + 0.45 * atr),
+                "上方强压遇阻轻仓试空".to_owned(),
+            )
+        };
+        let defense_add = (ambush_entry + 0.55 * atr).max(macro_hi.min(ambush_entry * 1.06));
+        let stop_loss = (defense_add + (sl_atr + 0.35) * atr).max(defense_add * 1.01);
+        let confirm_entry = chan_sup.min(pa.lower).min(price - 0.25 * atr).max(1e-9);
+        let take_profit_1 = chan_mid
+            .min(ambush_entry - t1_min_atr * atr)
+            .max(ambush_entry * 0.65)
+            .max(1e-9);
+        let take_profit_2 = chan_sup
+            .min(take_profit_1 - t2_step_atr * atr)
+            .max(take_profit_1 * 0.70)
+            .max(1e-9);
+        let risk = (stop_loss - ambush_entry).max(atr * 0.4);
+        let ambush_rr = ((ambush_entry - take_profit_1).max(0.0) / risk).clamp(0.0, 9.9);
+        let confirm_risk = (ambush_entry - confirm_entry).max(atr * 0.6);
+        let confirm_rr = ((confirm_entry - take_profit_2).max(0.0) / confirm_risk).clamp(0.0, 9.9);
+        let strategy_note = format!(
+            "{period} {}（逆势做空警戒）：当前趋势偏多，切忌盲目摸顶！仅可在强压 {} 出现受阻后轻仓 {:.0}% 试空，严守止损 {}，或等破位 {} 转空确认",
+            horizon.label(),
+            chart::price(ambush_entry),
+            s_probe,
+            chart::price(stop_loss),
+            chart::price(confirm_entry),
+        );
+        Some(TradePlan {
+            period: period.to_owned(),
+            horizon,
+            mode: SpotMode::ShortCounter,
+            probe_pct: s_probe,
+            add_pct: s_add,
+            max_pct: s_max,
+            ambush_entry,
+            ambush_basis,
+            confirm_entry,
+            confirm_basis: "破位下沿·右侧转空确认".to_owned(),
+            defense_add,
+            defense_basis: "假突破扫高补空".to_owned(),
+            stop_loss,
+            take_profit_1,
+            take_profit_2,
+            ambush_rr,
+            confirm_rr,
+            strategy_note,
+        })
+    } else if !bear {
         // Spot TrendBuy: pullback accumulation + wide long-term defense + horizon-scaled targets.
         let (mut ambush_entry, ambush_basis) = if let Some(p) = prz_confirmed {
             (0.5 * (p.primary.low + p.primary.high), "回踩PRZ红框低吸".to_owned())
@@ -2463,15 +2891,16 @@ pub fn chart_trade_plan(
             }
         }
     }
-    macro_spot_fallback_plan(raw, horizon, label)
+    macro_spot_fallback_plan(raw, horizon, label, ctx.direction)
 }
 
-/// Logarithmic cycle-level Spot TradePlan for long-term timeframes with limited history (4–23 bars,
+/// Logarithmic cycle-level TradePlan for long-term timeframes with limited history (4–23 bars,
 /// such as Monthly / 4-Month / Yearly charts or recently listed tokens).
 fn macro_spot_fallback_plan(
     raw: &[Candle],
     horizon: StrategyHorizon,
     period: &str,
+    direction: TradeDirection,
 ) -> Option<TradePlan> {
     let mut bars = Vec::with_capacity(raw.len());
     for c in raw {
@@ -2498,7 +2927,15 @@ fn macro_spot_fallback_plan(
     let recent_up = price >= bars[tail_start].close * 1.03;
     let recent_dn = price <= bars[tail_start].close * 0.95;
 
-    let mode = if recent_dn && log_pos < 0.55 {
+    let mode = if direction.is_short() {
+        if recent_dn && log_pos < 0.55 {
+            SpotMode::ShortTrend
+        } else if recent_up || log_pos >= 0.65 {
+            SpotMode::ShortCounter
+        } else {
+            SpotMode::ShortRange
+        }
+    } else if recent_dn && log_pos < 0.55 {
         SpotMode::BearDefense
     } else if recent_up || log_pos >= 0.55 {
         SpotMode::TrendBuy
@@ -2508,6 +2945,25 @@ fn macro_spot_fallback_plan(
 
     let (ambush_entry, ambush_basis, defense_add, defense_basis, stop_loss, confirm_entry, confirm_basis, take_profit_1, take_profit_2) =
         match mode {
+            SpotMode::ShortTrend | SpotMode::ShortRange | SpotMode::ShortCounter => {
+                let amb = log_ret(0.236).max(price * 1.04).min(hi * 0.99);
+                let def = hi.max(amb * 1.06);
+                let sl = (def * 1.10).max(amb * 1.12);
+                let cfm = lo.min(price * 0.96).max(1e-9);
+                let tp1 = log_ret(0.618).min(price * 0.88).max(lo * 1.02);
+                let tp2 = (lo * 0.85).min(tp1 * 0.82).max(1e-9);
+                (
+                    amb,
+                    "大周期压力区挂空".to_owned(),
+                    def,
+                    "前高扫损二档加空".to_owned(),
+                    sl,
+                    cfm,
+                    "跌破周期低点追空确认".to_owned(),
+                    tp1,
+                    tp2,
+                )
+            }
             SpotMode::TrendBuy => {
                 let amb = log_ret(0.382).min(price * 0.96).max(lo * 1.02);
                 let def = log_ret(0.618).min(amb * 0.90).max(lo * 1.01);
@@ -2567,10 +3023,19 @@ fn macro_spot_fallback_plan(
             }
         };
 
-    let risk = (ambush_entry - stop_loss).max(ambush_entry * 0.05);
-    let ambush_rr = ((take_profit_1 - ambush_entry).max(0.0) / risk).clamp(0.0, 9.9);
-    let confirm_risk = (confirm_entry - ambush_entry).max(confirm_entry * 0.06);
-    let confirm_rr = ((take_profit_2 - confirm_entry).max(0.0) / confirm_risk).clamp(0.0, 9.9);
+    let (ambush_rr, confirm_rr) = if mode.is_short() {
+        let risk = (stop_loss - ambush_entry).max(ambush_entry * 0.05);
+        let a_rr = ((ambush_entry - take_profit_1).max(0.0) / risk).clamp(0.0, 9.9);
+        let c_risk = (stop_loss - confirm_entry).max(confirm_entry * 0.06);
+        let c_rr = ((confirm_entry - take_profit_2).max(0.0) / c_risk).clamp(0.0, 9.9);
+        (a_rr, c_rr)
+    } else {
+        let risk = (ambush_entry - stop_loss).max(ambush_entry * 0.05);
+        let a_rr = ((take_profit_1 - ambush_entry).max(0.0) / risk).clamp(0.0, 9.9);
+        let c_risk = (confirm_entry - ambush_entry).max(confirm_entry * 0.06);
+        let c_rr = ((take_profit_2 - confirm_entry).max(0.0) / c_risk).clamp(0.0, 9.9);
+        (a_rr, c_rr)
+    };
     let strategy_note = format!(
         "{period} {}（{}）：对数周期低点 {} – 高点 {}，现货按 {:.0}%+{:.0}% 分批布局（上限 {:.0}%）",
         horizon.label(),
@@ -2866,6 +3331,7 @@ mod tests {
             derivatives: Some(&deriv),
             use_log: true,
             calibration: None,
+            direction: TradeDirection::Long,
         };
         let rep = analyze_with_context(&bars, &wy, &ctx, "4H").expect("ctx report");
         assert!(
@@ -3127,5 +3593,36 @@ mod tests {
         assert_eq!(tp_1m.horizon, StrategyHorizon::LongTermMacro);
         assert!(tp_1m.stop_loss > 0.0 && tp_1m.stop_loss < tp_1m.defense_add && tp_1m.defense_add < tp_1m.ambush_entry);
         assert!(tp_1m.take_profit_1 > tp_1m.ambush_entry && tp_1m.take_profit_2 >= tp_1m.take_profit_1);
+
+        // 4) Short direction builds exact inverted short geometry (tp2 <= tp1 < ambush < defense_add < stop_loss)
+        //    and honestly distinguishes trend-aligned short vs counter-trend short!
+        let ctx_short = AnalysisContext {
+            direction: TradeDirection::Short,
+            ..Default::default()
+        };
+        let short_dn = chart_trade_plan(&dn_bars, Period::Day, &ctx_short).expect("short on bear trend");
+        assert!(short_dn.is_short());
+        assert!(
+            short_dn.take_profit_2 > 0.0
+                && short_dn.take_profit_2 <= short_dn.take_profit_1
+                && short_dn.take_profit_1 < short_dn.ambush_entry
+                && short_dn.ambush_entry < short_dn.defense_add
+                && short_dn.defense_add < short_dn.stop_loss,
+            "invalid short geometry: tp2={} tp1={} amb={} def={} sl={}",
+            short_dn.take_profit_2,
+            short_dn.take_profit_1,
+            short_dn.ambush_entry,
+            short_dn.defense_add,
+            short_dn.stop_loss,
+        );
+        let short_up = chart_trade_plan(&up_bars, Period::FourHours, &ctx_short).expect("counter short on bull trend");
+        assert!(short_up.is_short());
+        assert!(short_up.take_profit_1 < short_up.ambush_entry && short_up.ambush_entry < short_up.stop_loss);
+        assert!(short_up.probe_pct < tp_4h.probe_pct, "counter-trend short must reduce position sizing");
+
+        let wy_dn = wyckoff::read(&dn_bars);
+        let rep_short = analyze_with_context(&dn_bars, &wy_dn, &ctx_short, "日K").expect("short report");
+        assert_eq!(rep_short.direction, TradeDirection::Short);
+        assert!(!rep_short.dir_verdict_badge.is_empty());
     }
 }

@@ -1564,6 +1564,7 @@ pub fn start(
                                 derivatives: deriv.as_ref(),
                                 use_log: false,
                                 calibration: None,
+                                direction: crate::resonance::TradeDirection::Long,
                             };
                             if let Some(rep) = crate::resonance::analyze_with_context(&h1_bars, &wy_1h, &rctx_1h, "1H") {
                                 let dir_bias = rep.opportunity.as_ref().map_or(crate::wyckoff::Bias::Up, |o| {
@@ -1599,6 +1600,7 @@ pub fn start(
                             derivatives: deriv.as_ref(),
                             use_log: true,
                             calibration: None,
+                            direction: crate::resonance::TradeDirection::Long,
                         };
                         if let Some(rep) = crate::resonance::analyze_with_context(&h4_bars, &wy_4h, &rctx, "4H") {
                             let dir_bias = rep.opportunity.as_ref().map_or(crate::wyckoff::Bias::Up, |o| {
