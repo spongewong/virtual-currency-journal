@@ -1131,10 +1131,17 @@ enum DashboardTab {
     Rebuy,
     Chart,
     Paper,
+    Live,
 }
 
 impl DashboardTab {
-    const ALL: [Self; 4] = [Self::Holdings, Self::Rebuy, Self::Chart, Self::Paper];
+    const ALL: [Self; 5] = [
+        Self::Holdings,
+        Self::Rebuy,
+        Self::Chart,
+        Self::Paper,
+        Self::Live,
+    ];
 
     fn label(self) -> &'static str {
         match self {
@@ -1142,6 +1149,7 @@ impl DashboardTab {
             Self::Rebuy => "卖出回买测算",
             Self::Chart => "K 线与技术分析",
             Self::Paper => "模拟交易",
+            Self::Live => "实盘交易",
         }
     }
 }
@@ -1869,11 +1877,45 @@ impl Diary {
         }
     }
 
+    fn mini_page_capacity(total: usize, monitor_width: f32) -> (usize, f32) {
+        let controls_width = 3.0 * WINDOW_BUTTON_WIDTH + 6.0;
+        let lead_width = 24.0;
+        let max_width = (monitor_width - 24.0).clamp(360.0, 1280.0);
+        let min_tile_w = 154.0_f32;
+        if total == 0 {
+            return (1, max_width);
+        }
+        let avail_no_pager = (max_width - lead_width - controls_width).max(min_tile_w);
+        let fit_no_pager = ((avail_no_pager / min_tile_w).floor() as usize).clamp(1, PAGE);
+        if total <= fit_no_pager {
+            return (fit_no_pager, max_width);
+        }
+        let pager_width = 48.0;
+        let avail_with_pager = (max_width - lead_width - pager_width - controls_width).max(min_tile_w);
+        let fit_with_pager = ((avail_with_pager / min_tile_w).floor() as usize).clamp(1, PAGE);
+        (fit_with_pager, max_width)
+    }
+
+    fn mini_page_assets(&mut self, monitor_width: f32) -> (Vec<String>, usize) {
+        let assets = self.scoped_assets();
+        let (per_page, _) = Self::mini_page_capacity(assets.len(), monitor_width);
+        let pages = assets.len().div_ceil(per_page).max(1);
+        self.page = self.page.min(pages - 1);
+        (
+            assets
+                .into_iter()
+                .skip(self.page * per_page)
+                .take(per_page)
+                .collect(),
+            pages,
+        )
+    }
+
     fn mini_layout(&self, assets: &[String], pages: usize, monitor_width: f32) -> MiniLayout {
         let controls_width = 3.0 * WINDOW_BUTTON_WIDTH + 6.0;
-        let pager_width = if pages > 1 { 40.0 } else { 0.0 };
+        let pager_width = if pages > 1 { 48.0 } else { 0.0 };
         let lead_width = 24.0;
-        let max_width = (monitor_width - 24.0).clamp(320.0, 960.0);
+        let max_width = (monitor_width - 24.0).clamp(360.0, 1280.0);
         if assets.is_empty() {
             return MiniLayout {
                 width: (lead_width + 170.0 + controls_width).min(max_width),
@@ -1881,8 +1923,8 @@ impl Diary {
                 pager_width: 0.0,
             };
         }
-        let available = (max_width - lead_width - pager_width - controls_width).max(96.0);
-        let tile_width = (available / assets.len() as f32).clamp(92.0, 146.0).floor();
+        let available = (max_width - lead_width - pager_width - controls_width).max(120.0);
+        let tile_width = (available / assets.len() as f32).clamp(154.0, 178.0).floor();
         let width = (lead_width + tile_width * assets.len() as f32 + pager_width + controls_width)
             .min(max_width);
         MiniLayout {
@@ -1893,12 +1935,12 @@ impl Diary {
     }
 
     fn mini_geometry(&mut self, ctx: &egui::Context, place: bool) {
-        let (assets, pages) = self.page_assets();
-        let scale = ctx.zoom_factor();
+        let scale = ctx.zoom_factor().max(0.1);
         let monitor = ctx
             .input(|input| input.viewport().monitor_size)
             .map(|size| size * scale)
             .unwrap_or(Vec2::new(1280.0, 800.0));
+        let (assets, pages) = self.mini_page_assets(monitor.x);
         let layout = self.mini_layout(&assets, pages, monitor.x);
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
             Vec2::new(layout.width, layout.height) / scale,
@@ -1915,9 +1957,23 @@ impl Diary {
                     egui::pos2((monitor.x - layout.width) / 2.0, 12.0)
                 }
             });
+            let clamped = egui::pos2(
+                position.x.clamp(0.0, (monitor.x - layout.width).max(0.0)),
+                position.y.clamp(0.0, (monitor.y - layout.height).max(0.0)),
+            );
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
-                (position.to_vec2() / scale).to_pos2(),
+                (clamped.to_vec2() / scale).to_pos2(),
             ));
+        } else if let Some(outer) = ctx.input(|input| input.viewport().outer_rect) {
+            let outer_x = outer.min.x * scale;
+            let outer_y = outer.min.y * scale;
+            let max_x = (monitor.x - layout.width).max(0.0);
+            if outer_x > max_x + 1.0 {
+                let clamped = egui::pos2(max_x, outer_y.clamp(0.0, (monitor.y - layout.height).max(0.0)));
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                    (clamped.to_vec2() / scale).to_pos2(),
+                ));
+            }
         }
     }
 
@@ -1940,15 +1996,15 @@ impl Diary {
         self.compact = true;
         self.compact_popover_rect = None;
         self.popover_blur_applied = false;
+        ctx.set_zoom_factor(1.0);
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
-            Vec2::new(180.0, TITLE_HEIGHT) / ctx.zoom_factor(),
+            Vec2::new(180.0, TITLE_HEIGHT),
         ));
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
             egui::WindowLevel::AlwaysOnTop,
         ));
         self.mini_geometry(ctx, true);
-        ctx.set_zoom_factor(1.0);
     }
 
     fn restored_window_rect(
@@ -5658,11 +5714,13 @@ impl Diary {
         canvas.text(22.0, 45.0, "SPOT LEDGER", 8.5, MUTED);
         canvas.line(&[(20.0, 61.0), (110.0, 61.0)], GRID_LINE, 1.0);
         let paper_status = self.paper_ui.sidebar_status();
+        let live_configured = self.paper_ui.has_live_api_configured();
         for (index, (tab, label)) in [
             (DashboardTab::Holdings, "持仓"),
             (DashboardTab::Chart, "K 线行情"),
             (DashboardTab::Rebuy, "回买测算"),
             (DashboardTab::Paper, "模拟交易"),
+            (DashboardTab::Live, "实盘交易"),
         ]
         .into_iter()
         .enumerate()
@@ -5687,6 +5745,13 @@ impl Diary {
                     }
                 );
                 resp = resp.on_hover_text(status_tip);
+            } else if tab == DashboardTab::Live {
+                let tip = if live_configured {
+                    "实盘交易（Binance / OKX / Gate.io）· 已配置 API 密钥，下单前需二次确认"
+                } else {
+                    "实盘交易（Binance / OKX / Gate.io）· 点此填入 API 密钥对接真实账户"
+                };
+                resp = resp.on_hover_text(tip);
             }
             if resp.clicked() {
                 self.dashboard_tab = tab;
@@ -5696,7 +5761,12 @@ impl Diary {
                     canvas.pos(19.5, y + 7.5),
                     Vec2::new(2.8, ROW_HEIGHT - 15.0),
                 );
-                canvas.painter.rect_filled(bar, 2.0, ACCENT_LAVENDER);
+                let accent = if tab == DashboardTab::Live {
+                    ACCENT_AMBER
+                } else {
+                    ACCENT_LAVENDER
+                };
+                canvas.painter.rect_filled(bar, 2.0, accent);
             }
             if tab == DashboardTab::Paper {
                 let dot_color = if paper_status.breaker_tripped {
@@ -5717,6 +5787,12 @@ impl Diary {
                         col,
                     );
                 }
+            } else if tab == DashboardTab::Live && live_configured {
+                canvas.painter.circle_filled(
+                    egui::pos2(btn_rect.right() - 8.5, btn_rect.center().y),
+                    3.0,
+                    ACCENT_AMBER,
+                );
             }
         }
         let best_opp = self.best_entry_opportunity();
@@ -5772,7 +5848,7 @@ impl Diary {
                 .max_height(area.height())
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    if self.dashboard_tab == DashboardTab::Paper {
+                    if matches!(self.dashboard_tab, DashboardTab::Paper | DashboardTab::Live) {
                         let mut ai_creds = virtual_diary::sentinel::AiCredentials::load_default();
                         if !self.analysis.key_for(analysis::Provider::Gemini).trim().is_empty() {
                             ai_creds.gemini_key =
@@ -5790,6 +5866,8 @@ impl Diary {
                                 self.analysis.key_for(analysis::Provider::OpenAI).trim().to_owned();
                         }
                         let proxy = analysis::detected_proxy_url(&self.ai_proxy_override);
+                        self.paper_ui
+                            .set_live_mode(self.dashboard_tab == DashboardTab::Live, proxy.clone());
                         let panel_w = 708.0 * content_scale_x;
                         let chart_asset_ref = self.chart_asset.clone();
                         let mut paper_action = None;
@@ -5823,7 +5901,7 @@ impl Diary {
                                 + if pages > 1 { 40.0 } else { SECTION_GAP }
                         }
                         DashboardTab::Rebuy => DASHBOARD_BODY_HEIGHT + extra_h,
-                        DashboardTab::Paper => 0.0,
+                        DashboardTab::Paper | DashboardTab::Live => 0.0,
                     };
                     let (content, _) = ui.allocate_exact_size(
                         Vec2::new(710.0 * content_scale_x, content_height),
@@ -5935,7 +6013,7 @@ impl Diary {
             DashboardTab::Chart => {
                 self.chart_panel(ui, canvas.rect(132.0, 312.0, 708.0, chart_height))
             }
-            DashboardTab::Paper => {}
+            DashboardTab::Paper | DashboardTab::Live => {}
         }
     }
 
@@ -6190,16 +6268,33 @@ impl Diary {
     }
 
     fn strip(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> Option<MiniPopover> {
-        let (assets, pages) = self.page_assets();
         let monitor = ctx
             .input(|input| input.viewport().monitor_size)
             .unwrap_or(Vec2::new(1280.0, 800.0));
+        let (_, pages) = self.mini_page_assets(monitor.x);
+        if pages > 1 {
+            let wheel_y = ctx.input(|input| input.raw_scroll_delta.y);
+            if wheel_y.abs() >= 10.0 {
+                if wheel_y < 0.0 {
+                    self.page = (self.page + 1) % pages;
+                } else {
+                    self.page = (self.page + pages - 1) % pages;
+                }
+                self.compact_popover_rect = None;
+                self.popover_blur_applied = false;
+                self.mini_geometry(ctx, false);
+            }
+        }
+        let (assets, pages) = self.mini_page_assets(monitor.x);
         let strip_origin = ctx
             .input(|input| input.viewport().inner_rect.or(input.viewport().outer_rect))
             .map(|r| r.min)
             .unwrap_or(egui::Pos2::ZERO);
         let size = self.mini_layout(&assets, pages, monitor.x);
         let bounds = ui.max_rect();
+        if (bounds.width() - size.width).abs() > 4.0 && bounds.width() > 60.0 {
+            self.mini_geometry(ctx, false);
+        }
         let bar_inset = if cfg!(windows) { 0.0 } else { 1.0 };
         let bar_radius = if cfg!(windows) { 8.0 } else { 14.0 };
         let bar_rect = egui::Rect::from_min_max(
@@ -6325,32 +6420,7 @@ impl Diary {
                 let icon_center = canvas.pos(x + 13.0, cy);
                 icons::paint(&clipped, icon_center, 7.6, asset, BADGE_WELL, ICON_SUBCARD, INK);
 
-                // Inline ticker + live price + compact delta/PnL badge.
-                let mut cursor_x = x + 24.0;
-                let sym_galley = clipped.layout_no_wrap(
-                    asset.clone(),
-                    egui::FontId::proportional(10.0),
-                    if hovered_tile { INK } else { DIM },
-                );
-                clipped.galley(
-                    canvas.pos(cursor_x, cy - sym_galley.size().y * 0.5),
-                    sym_galley.clone(),
-                    if hovered_tile { INK } else { DIM },
-                );
-                cursor_x += sym_galley.size().x + 4.5;
-
-                let price_galley = clipped.layout_no_wrap(
-                    price_text(asset, price),
-                    egui::FontId::proportional(11.5),
-                    INK,
-                );
-                clipped.galley(
-                    canvas.pos(cursor_x, cy - price_galley.size().y * 0.5),
-                    price_galley.clone(),
-                    INK,
-                );
-                cursor_x += price_galley.size().x + 4.5;
-
+                // Inline ticker + live price + compact delta/PnL badge (auto-fit so data never truncates).
                 let metric = if let Some((pnl, _)) = row.pnl(price) {
                     let text = if pnl.abs() >= 100.0 {
                         format!("{pnl:+.0}")
@@ -6368,16 +6438,87 @@ impl Diary {
                             )
                         })
                 };
-                if let Some((badge_text, badge_color)) = metric {
-                    let badge_galley = clipped.layout_no_wrap(
-                        badge_text,
-                        egui::FontId::proportional(9.5),
-                        badge_color,
+                let p_text = price_text(asset, price);
+                let avail_text_w = (tile_w - 26.0).max(40.0);
+                let mut sym_pt = 10.0_f32;
+                let mut price_pt = 11.5_f32;
+                let mut badge_pt = 9.5_f32;
+                let mut gap_x = 4.5_f32;
+
+                type MeasuredTile = (
+                    Arc<egui::Galley>,
+                    Arc<egui::Galley>,
+                    Option<(Arc<egui::Galley>, Color32)>,
+                    f32,
+                );
+                let measure = |sp: f32, pp: f32, bp: f32, g: f32| -> MeasuredTile {
+                    let sg = clipped.layout_no_wrap(
+                        asset.clone(),
+                        egui::FontId::proportional(sp),
+                        if hovered_tile { INK } else { DIM },
                     );
-                    if cursor_x + badge_galley.size().x <= x + tile_w - 3.0 {
+                    let pg = clipped.layout_no_wrap(
+                        p_text.clone(),
+                        egui::FontId::proportional(pp),
+                        INK,
+                    );
+                    let bg = metric.as_ref().map(|(txt, col)| {
+                        (
+                            clipped.layout_no_wrap(txt.clone(), egui::FontId::proportional(bp), *col),
+                            *col,
+                        )
+                    });
+                    let total = sg.size().x
+                        + g
+                        + pg.size().x
+                        + bg.as_ref().map(|(b, _)| g + b.size().x).unwrap_or(0.0);
+                    (sg, pg, bg, total)
+                };
+
+                let (mut sym_galley, mut price_galley, mut badge_galley, mut total_w) =
+                    measure(sym_pt, price_pt, badge_pt, gap_x);
+                if total_w > avail_text_w {
+                    sym_pt = 9.2;
+                    price_pt = 10.2;
+                    badge_pt = 8.8;
+                    gap_x = 3.0;
+                    let (sg, pg, bg, tw) = measure(sym_pt, price_pt, badge_pt, gap_x);
+                    sym_galley = sg;
+                    price_galley = pg;
+                    badge_galley = bg;
+                    total_w = tw;
+                }
+                if total_w > avail_text_w {
+                    sym_pt = 8.5;
+                    price_pt = 9.5;
+                    badge_pt = 8.2;
+                    gap_x = 2.0;
+                    let (sg, pg, bg, _) = measure(sym_pt, price_pt, badge_pt, gap_x);
+                    sym_galley = sg;
+                    price_galley = pg;
+                    badge_galley = bg;
+                }
+
+                let mut cursor_x = x + 23.0;
+                clipped.galley(
+                    canvas.pos(cursor_x, cy - sym_galley.size().y * 0.5),
+                    sym_galley.clone(),
+                    if hovered_tile { INK } else { DIM },
+                );
+                cursor_x += sym_galley.size().x + gap_x;
+
+                clipped.galley(
+                    canvas.pos(cursor_x, cy - price_galley.size().y * 0.5),
+                    price_galley.clone(),
+                    INK,
+                );
+                cursor_x += price_galley.size().x + gap_x;
+
+                if let Some((bg, badge_color)) = badge_galley {
+                    if cursor_x + bg.size().x <= x + tile_w - 2.0 {
                         clipped.galley(
-                            canvas.pos(cursor_x, cy - badge_galley.size().y * 0.5),
-                            badge_galley,
+                            canvas.pos(cursor_x, cy - bg.size().y * 0.5),
+                            bg,
                             badge_color,
                         );
                     }
@@ -7129,6 +7270,13 @@ impl Diary {
             if let Some(it) = self.intel.get(&self.chart_asset) {
                 facts.extend(it.fact_lines());
             }
+            if let Ok(eng) =
+                virtual_diary::paper::PaperEngine::open(&virtual_diary::default_paper_db_path())
+            {
+                if let Ok(digest) = eng.ai_learning_digest(Some(&self.chart_asset)) {
+                    facts.extend(digest.to_fact_lines());
+                }
+            }
             let market_label = label.clone();
             let closed = self.chart.closed_candles();
             let data = closed[closed.len().saturating_sub(48)..].to_vec();
@@ -7564,13 +7712,23 @@ impl Diary {
                     use_log,
                     &ledger_snapshot,
                 );
-                let dossier = calibration::build_gemini_dossier(
+                let mut dossier = calibration::build_gemini_dossier(
                     &asset_name,
                     &period_name,
                     &prop,
                     active_prof,
                     &ledger_snapshot,
                 );
+                if let Ok(eng) =
+                    virtual_diary::paper::PaperEngine::open(&virtual_diary::default_paper_db_path())
+                {
+                    if let Ok(digest) = eng.ai_learning_digest(Some(&asset_name)) {
+                        let block = digest.to_prompt_block();
+                        if !block.is_empty() {
+                            dossier.push_str(&block);
+                        }
+                    }
+                }
                 let reply = analysis::evolve_strategy_with_failover(
                     &candidates,
                     &dossier,
@@ -9845,5 +10003,38 @@ mod popup_tests {
         let pop_right = Diary::mini_hover_popover_rect(right_strip, 1410.0, pop_size, monitor);
         assert!(!pop_right.intersects(right_strip));
         assert!(pop_right.right() <= monitor.x - 8.0);
+    }
+
+    #[test]
+    fn mini_page_capacity_preserves_min_tile_width_across_monitors() {
+        let controls_w = 3.0 * WINDOW_BUTTON_WIDTH + 6.0;
+        let lead_w = 24.0;
+
+        // 1) Wide monitor (1440px) with 8 coins (> 1 page): fits 6 per page with pager and >= 154px/tile.
+        let (cap_wide, max_wide) = Diary::mini_page_capacity(8, 1440.0);
+        assert_eq!(cap_wide, PAGE);
+        let avail_wide = max_wide - lead_w - 48.0 - controls_w;
+        assert!(
+            avail_wide / cap_wide as f32 >= 154.0,
+            "wide tile width should be >= 154px, got {}",
+            avail_wide / cap_wide as f32
+        );
+
+        // 2) Narrower monitor (900px) with 7 coins: dynamically shrinks per-page count so tiles never truncate.
+        let (cap_narrow, max_narrow) = Diary::mini_page_capacity(7, 900.0);
+        assert!((3..PAGE).contains(&cap_narrow), "cap_narrow={cap_narrow}");
+        let avail_narrow = max_narrow - lead_w - 48.0 - controls_w;
+        assert!(
+            avail_narrow / cap_narrow as f32 >= 154.0,
+            "narrow tile width should be >= 154px, got {}",
+            avail_narrow / cap_narrow as f32
+        );
+        assert!(7usize.div_ceil(cap_narrow) >= 2);
+
+        // 3) Small portfolio (3 coins) fits on 1 page without pager even on 800px screen.
+        let (cap_small, max_small) = Diary::mini_page_capacity(3, 800.0);
+        assert!(cap_small >= 3);
+        let avail_small = max_small - lead_w - controls_w;
+        assert!(avail_small / 3.0 >= 154.0);
     }
 }

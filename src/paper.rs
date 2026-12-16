@@ -214,6 +214,147 @@ pub enum TickEvent {
     },
 }
 
+/// Aggregated paper trading performance and trade-review digest fed back into AI
+/// technical analysis, Critic debate, strategy evolution, and the 24/7 AI sentinel.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PaperLearningDigest {
+    pub focus_symbol: Option<String>,
+    pub closed_trades: usize,
+    pub win_rate_pct: f64,
+    pub profit_factor: Option<f64>,
+    pub net_realized_pnl: f64,
+    pub avg_win_usd: f64,
+    pub avg_loss_usd: f64,
+    pub consecutive_losses: usize,
+    pub drawdown_pct: f64,
+    pub long_closed: usize,
+    pub long_win_rate_pct: f64,
+    pub long_pnl: f64,
+    pub short_closed: usize,
+    pub short_win_rate_pct: f64,
+    pub short_pnl: f64,
+    pub stop_loss_count: usize,
+    pub take_profit_count: usize,
+    pub liquidation_count: usize,
+    pub manual_close_count: usize,
+    pub symbol_closed: usize,
+    pub symbol_win_rate_pct: f64,
+    pub symbol_pnl: f64,
+    pub open_position_lines: Vec<String>,
+    pub recent_closed_lines: Vec<String>,
+    pub recent_signal_total: usize,
+    pub recent_signal_blocked: usize,
+    pub lessons: Vec<String>,
+}
+
+impl PaperLearningDigest {
+    pub fn has_data(&self) -> bool {
+        self.closed_trades > 0
+            || !self.open_position_lines.is_empty()
+            || self.recent_signal_total > 0
+    }
+
+    /// Short single-line status badge for UI visibility.
+    pub fn compact_badge(&self) -> String {
+        if !self.has_data() {
+            return "AI 复盘闭环已就绪（产生首笔模拟成交后自动反哺技术分析）".into();
+        }
+        let pf = self
+            .profit_factor
+            .map(|v| format!(" · 盈亏比 {v:.2}"))
+            .unwrap_or_default();
+        format!(
+            "已同步给 AI：{} 笔闭环 · 胜率 {:.1}%{pf} · 净盈亏 {:+.2} USDT（行情分析 / 自养校准 / 机器人共享）",
+            self.closed_trades, self.win_rate_pct, self.net_realized_pnl
+        )
+    }
+
+    /// Structured fact lines appended directly into K-line AI analysis (`local_facts`).
+    pub fn to_fact_lines(&self) -> Vec<String> {
+        if !self.has_data() {
+            return Vec::new();
+        }
+        let mut lines = Vec::new();
+        if self.closed_trades > 0 {
+            let pf_str = self
+                .profit_factor
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "∞".into());
+            lines.push(format!(
+                "模拟实战复盘(全账户 {} 笔已平仓): 胜率 {:.1}% · ProfitFactor {} · 净盈亏 {:+.2} USDT · 均盈 +{:.2} / 均亏 -{:.2} · 当前连亏 {} 笔 · 回撤 {:.2}%",
+                self.closed_trades,
+                self.win_rate_pct,
+                pf_str,
+                self.net_realized_pnl,
+                self.avg_win_usd,
+                self.avg_loss_usd,
+                self.consecutive_losses,
+                self.drawdown_pct
+            ));
+            lines.push(format!(
+                "模拟多空方向归因: 做多 {} 笔(胜率 {:.1}%, 盈亏 {:+.2}) | 做空 {} 笔(胜率 {:.1}%, 盈亏 {:+.2}) | 出场分布 止损 {} / 止盈 {} / 强平 {} / 手动 {}",
+                self.long_closed,
+                self.long_win_rate_pct,
+                self.long_pnl,
+                self.short_closed,
+                self.short_win_rate_pct,
+                self.short_pnl,
+                self.stop_loss_count,
+                self.take_profit_count,
+                self.liquidation_count,
+                self.manual_close_count
+            ));
+        }
+        if let Some(ref sym) = self.focus_symbol {
+            if self.symbol_closed > 0 {
+                lines.push(format!(
+                    "当前标的 {sym} 模拟战绩: {} 笔已平仓 · 胜率 {:.1}% · 累计盈亏 {:+.2} USDT",
+                    self.symbol_closed, self.symbol_win_rate_pct, self.symbol_pnl
+                ));
+            }
+        }
+        if !self.open_position_lines.is_empty() {
+            lines.push(format!(
+                "当前模拟活跃持仓: {}",
+                self.open_position_lines.join("；")
+            ));
+        }
+        if !self.lessons.is_empty() {
+            lines.push(format!("模拟盘诊断警示: {}", self.lessons.join("；")));
+        }
+        if !self.recent_closed_lines.is_empty() {
+            lines.push(format!(
+                "最近模拟平仓样本: {}",
+                self.recent_closed_lines.join(" | ")
+            ));
+        }
+        lines
+    }
+
+    /// Multi-line prompt section for AI strategy evolution (`dossier`) and 24/7 AI Sentinel.
+    pub fn to_prompt_block(&self) -> String {
+        let lines = self.to_fact_lines();
+        if lines.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from(
+            "\n【本地模拟盘实战复盘数据（请吸收以下真实成交盈亏教训以提升技术分析与风控精度）】\n",
+        );
+        for l in lines {
+            out.push_str("- ");
+            out.push_str(&l);
+            out.push('\n');
+        }
+        if self.recent_signal_total > 0 {
+            out.push_str(&format!(
+                "- 近期机器人信号审计: 共 {} 条，风控拦截 {} 条\n",
+                self.recent_signal_total, self.recent_signal_blocked
+            ));
+        }
+        out
+    }
+}
+
 pub struct PaperEngine {
     conn: Connection,
 }
@@ -1709,6 +1850,239 @@ impl PaperEngine {
             .map_err(|e| format!("记录资金曲线失败: {e}"))?;
         Ok(())
     }
+
+    /// Computes a compact, statistically grounded digest of paper trading results so
+    /// AI technical analysis, Critic debate, strategy evolution, and the 24/7 sentinel
+    /// can learn from live simulated execution outcomes.
+    pub fn ai_learning_digest(&self, focus_symbol: Option<&str>) -> Result<PaperLearningDigest, String> {
+        let focus = focus_symbol
+            .map(|s| normalize_pair(s).0)
+            .filter(|s| !s.is_empty());
+        let sum = self.account_summary(&HashMap::new())?;
+        let positions = self.open_positions()?;
+        let trades = self.recent_trades(200)?;
+        let signals = self.recent_signals(20)?;
+
+        let closed: Vec<&PaperTrade> = trades.iter().filter(|t| t.action != "OPEN").collect();
+        let closed_trades = closed.len();
+        let mut wins = 0usize;
+        let mut gross_win = 0.0;
+        let mut gross_loss = 0.0;
+        let mut net_pnl = 0.0;
+
+        let mut long_closed = 0usize;
+        let mut long_wins = 0usize;
+        let mut long_pnl = 0.0;
+        let mut short_closed = 0usize;
+        let mut short_wins = 0usize;
+        let mut short_pnl = 0.0;
+
+        let mut stop_loss_count = 0usize;
+        let mut take_profit_count = 0usize;
+        let mut liquidation_count = 0usize;
+        let mut manual_close_count = 0usize;
+
+        let mut symbol_closed = 0usize;
+        let mut symbol_wins = 0usize;
+        let mut symbol_pnl = 0.0;
+
+        for t in &closed {
+            let pnl = if t.realized_pnl.is_finite() {
+                t.realized_pnl
+            } else {
+                0.0
+            };
+            net_pnl += pnl;
+            if pnl > 0.0 {
+                wins += 1;
+                gross_win += pnl;
+            } else if pnl < 0.0 {
+                gross_loss += -pnl;
+            }
+            match t.position_side {
+                PositionSide::Long => {
+                    long_closed += 1;
+                    long_pnl += pnl;
+                    if pnl > 0.0 {
+                        long_wins += 1;
+                    }
+                }
+                PositionSide::Short => {
+                    short_closed += 1;
+                    short_pnl += pnl;
+                    if pnl > 0.0 {
+                        short_wins += 1;
+                    }
+                }
+            }
+            match t.action.as_str() {
+                "STOP_LOSS" => stop_loss_count += 1,
+                "TAKE_PROFIT" => take_profit_count += 1,
+                "LIQUIDATION" => liquidation_count += 1,
+                _ => manual_close_count += 1,
+            }
+            if focus.as_deref() == Some(t.symbol.as_str()) {
+                symbol_closed += 1;
+                symbol_pnl += pnl;
+                if pnl > 0.0 {
+                    symbol_wins += 1;
+                }
+            }
+        }
+
+        // `closed` is sorted newest-first (`recent_trades` orders by executed_ms DESC).
+        let consecutive_losses = closed.iter().take_while(|t| t.realized_pnl < 0.0).count();
+        let losses_count = closed_trades.saturating_sub(wins);
+        let win_rate_pct = if closed_trades > 0 {
+            (wins as f64 / closed_trades as f64) * 100.0
+        } else {
+            0.0
+        };
+        let avg_win_usd = if wins > 0 {
+            gross_win / wins as f64
+        } else {
+            0.0
+        };
+        let avg_loss_usd = if losses_count > 0 {
+            gross_loss / losses_count as f64
+        } else {
+            0.0
+        };
+        let profit_factor = if gross_loss > 1e-6 {
+            Some(gross_win / gross_loss)
+        } else if gross_win > 1e-6 {
+            None
+        } else {
+            Some(0.0)
+        };
+
+        let long_win_rate_pct = if long_closed > 0 {
+            (long_wins as f64 / long_closed as f64) * 100.0
+        } else {
+            0.0
+        };
+        let short_win_rate_pct = if short_closed > 0 {
+            (short_wins as f64 / short_closed as f64) * 100.0
+        } else {
+            0.0
+        };
+        let symbol_win_rate_pct = if symbol_closed > 0 {
+            (symbol_wins as f64 / symbol_closed as f64) * 100.0
+        } else {
+            0.0
+        };
+
+        let open_position_lines: Vec<String> = positions
+            .iter()
+            .take(6)
+            .map(|p| {
+                format!(
+                    "{} {} {:.1}x 量 {:.4} 均价 {:.2} 强平 {:.2} SL {} TP {}",
+                    p.symbol,
+                    p.side.label(),
+                    p.leverage,
+                    p.quantity,
+                    p.entry_price,
+                    p.liquidation_price,
+                    p.stop_loss
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "无".into()),
+                    p.take_profit
+                        .map(|v| format!("{v:.2}"))
+                        .unwrap_or_else(|| "无".into())
+                )
+            })
+            .collect();
+
+        let recent_closed_lines: Vec<String> = closed
+            .iter()
+            .take(6)
+            .map(|t| {
+                let ts = DateTime::<Utc>::from_timestamp_millis(t.executed_ms)
+                    .map(|dt| dt.format("%m-%d %H:%M").to_string())
+                    .unwrap_or_default();
+                format!(
+                    "[{ts}] {} {} {:.0}x {} @ {:.2} ({:+.2}U)",
+                    t.symbol,
+                    t.position_side.label(),
+                    t.leverage,
+                    t.action,
+                    t.price,
+                    t.realized_pnl
+                )
+            })
+            .collect();
+
+        let mut lessons = Vec::new();
+        if consecutive_losses >= 3 {
+            lessons.push(format!(
+                "近期已连续亏损 {consecutive_losses} 笔，请提高入场确认门槛并降低仓位/杠杆"
+            ));
+        }
+        if stop_loss_count >= 3 && stop_loss_count > take_profit_count.saturating_mul(2) {
+            lessons.push(format!(
+                "止损触发偏频({stop_loss_count}次 vs 止盈{take_profit_count}次)，请警惕插针假突破并结合ATR适当放宽止损缓冲"
+            ));
+        }
+        if liquidation_count > 0 {
+            lessons.push(format!(
+                "历史发生过 {liquidation_count} 次强平，严禁高杠杆重仓且必须留足强平安全缓冲"
+            ));
+        }
+        if long_closed >= 3 && long_win_rate_pct < 38.0 && long_pnl < 0.0 {
+            lessons.push(format!(
+                "做多方向近期表现偏弱(胜率 {:.0}%, 盈亏 {:+.1}U)，警惕盲目追多",
+                long_win_rate_pct, long_pnl
+            ));
+        }
+        if short_closed >= 3 && short_win_rate_pct < 38.0 && short_pnl < 0.0 {
+            lessons.push(format!(
+                "做空方向近期表现偏弱(胜率 {:.0}%, 盈亏 {:+.1}U)，警惕逆势摸顶",
+                short_win_rate_pct, short_pnl
+            ));
+        }
+        if let Some(ref sym) = focus {
+            if symbol_closed >= 3 && symbol_win_rate_pct < 40.0 && symbol_pnl < 0.0 {
+                lessons.push(format!(
+                    "{sym} 近期模拟胜率偏低({:.0}%)，对该标的需等待更清晰的多周期结构共振",
+                    symbol_win_rate_pct
+                ));
+            }
+        }
+
+        let recent_signal_total = signals.len();
+        let recent_signal_blocked = signals.iter().filter(|s| !s.risk_approved).count();
+
+        Ok(PaperLearningDigest {
+            focus_symbol: focus,
+            closed_trades,
+            win_rate_pct,
+            profit_factor,
+            net_realized_pnl: net_pnl,
+            avg_win_usd,
+            avg_loss_usd,
+            consecutive_losses,
+            drawdown_pct: sum.drawdown_pct,
+            long_closed,
+            long_win_rate_pct,
+            long_pnl,
+            short_closed,
+            short_win_rate_pct,
+            short_pnl,
+            stop_loss_count,
+            take_profit_count,
+            liquidation_count,
+            manual_close_count,
+            symbol_closed,
+            symbol_win_rate_pct,
+            symbol_pnl,
+            open_position_lines,
+            recent_closed_lines,
+            recent_signal_total,
+            recent_signal_blocked,
+            lessons,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1811,5 +2185,66 @@ mod tests {
         assert!(!sum.margin_in_use.is_sign_negative());
         assert!(!sum.unrealized_pnl.is_sign_negative());
         assert!(!sum.total_return_pct.is_sign_negative());
+    }
+
+    #[test]
+    fn builds_ai_learning_digest_from_closed_trades_and_positions() {
+        let engine = PaperEngine::open_in_memory(10_000.0).unwrap();
+        let cfg = RiskConfig {
+            require_stop_loss: false,
+            ..Default::default()
+        };
+
+        // Open and close a profitable BTC long, then a losing ETH short.
+        let req1 = PaperOrderRequest {
+            symbol: "BTC".into(),
+            exchange: ExchangeKind::Binance,
+            position_side: PositionSide::Long,
+            order_type: OrderType::Market,
+            quantity: Some(0.1),
+            limit_price: None,
+            stop_loss: Some(48_000.0),
+            take_profit: Some(54_000.0),
+            leverage: 2.0,
+            source: "test".into(),
+            note: "win long".into(),
+        };
+        engine.submit_open_order(&req1, 50_000.0, None, &cfg).unwrap();
+        engine
+            .close_position("BTC", PositionSide::Long, None, 52_000.0, "TAKE_PROFIT", "tp", &cfg)
+            .unwrap();
+
+        let req2 = PaperOrderRequest {
+            symbol: "ETH".into(),
+            exchange: ExchangeKind::Binance,
+            position_side: PositionSide::Short,
+            order_type: OrderType::Market,
+            quantity: Some(1.0),
+            limit_price: None,
+            stop_loss: Some(3_100.0),
+            take_profit: Some(2_800.0),
+            leverage: 2.0,
+            source: "test".into(),
+            note: "loss short".into(),
+        };
+        engine.submit_open_order(&req2, 3_000.0, None, &cfg).unwrap();
+        engine
+            .close_position("ETH", PositionSide::Short, None, 3_100.0, "STOP_LOSS", "sl", &cfg)
+            .unwrap();
+
+        let digest = engine.ai_learning_digest(Some("BTC")).unwrap();
+        assert!(digest.has_data());
+        assert_eq!(digest.closed_trades, 2);
+        assert_eq!(digest.long_closed, 1);
+        assert_eq!(digest.short_closed, 1);
+        assert_eq!(digest.take_profit_count, 1);
+        assert_eq!(digest.stop_loss_count, 1);
+        assert_eq!(digest.symbol_closed, 1);
+        assert!((digest.win_rate_pct - 50.0).abs() < 1e-6);
+        assert!(digest.profit_factor.unwrap_or(0.0) > 1.0);
+        let prompt = digest.to_prompt_block();
+        assert!(prompt.contains("本地模拟盘实战复盘数据"));
+        assert!(prompt.contains("当前标的 BTC 模拟战绩"));
+        assert!(prompt.contains("模拟多空方向归因"));
     }
 }

@@ -543,10 +543,12 @@ pub fn build_structured_prompt(
     account_equity: f64,
     drawdown_pct: f64,
     open_position_desc: &str,
+    paper_feedback: Option<&str>,
 ) -> (String, String) {
     let system_prompt = format!(
         "你是一位严谨的加密货币量化交易决策引擎（Virtual Diary 24/7 Sentinel）。\n\
          你必须严格遵守给定的 Playbook 与风控规则，只输出合法 JSON 对象，不要输出任何额外解释或 Markdown。\n\
+         若提供了【本地模拟盘实战复盘数据】，你必须结合历史多空胜率偏差、连亏警示、止损触发频率与最近平仓样本来校准判断：弱势方向提高入场门槛，频繁扫损时避免窄止损追单，避免重复踩坑。\n\
          Playbook: {} \n\
          规则: {}\n\
          硬性风控上限: 单笔风险 <= {:.2}%、最大杠杆 <= {:.1}x、最低盈亏比 >= {:.2}R、最大回撤熔断 {:.1}%。\n\
@@ -590,6 +592,9 @@ pub fn build_structured_prompt(
         .minefield_warning
         .as_deref()
         .unwrap_or("无高危雷区");
+    let feedback_section = paper_feedback
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("");
 
     let user_prompt = format!(
         "标的: {}/USDT | 交易所: {} | 周期: {}\n\
@@ -597,7 +602,7 @@ pub fn build_structured_prompt(
          技术指标: EMA20={:.4} | EMA50={:.4} | RSI14={:.2} | ATR14={:.4} | 量比={:.2}x | 20根高点={:.4} / 低点={:.4}\n\
          订单簿微结构: {}\n\
          爆仓与资讯: 1H多爆 ${:.1}k / 空爆 ${:.1}k | 雷区: {} | 快讯: {}\n\
-         账户风控状态: 当前权益 ${:.2} | 当前回撤 {:.2}% | 当前持仓: {}\n\
+         账户风控状态: 当前权益 ${:.2} | 当前回撤 {:.2}% | 当前持仓: {}{}\n\
          请严格按 JSON Schema 输出交易信号：",
         ctx.symbol,
         ctx.exchange.label(),
@@ -621,6 +626,7 @@ pub fn build_structured_prompt(
         account_equity,
         drawdown_pct,
         open_position_desc,
+        feedback_section,
     );
 
     (system_prompt, user_prompt)
@@ -956,6 +962,7 @@ pub fn decide_signal(
     has_long: bool,
     has_short: bool,
     open_position_desc: &str,
+    paper_feedback: Option<&str>,
     manual_proxy: Option<&str>,
 ) -> TradeSignal {
     if provider == AiProviderKind::RuleOnly {
@@ -968,6 +975,7 @@ pub fn decide_signal(
         account_equity,
         drawdown_pct,
         open_position_desc,
+        paper_feedback,
     );
     let agent = crate::build_http_agent(20, manual_proxy);
 
@@ -1153,8 +1161,13 @@ impl SentinelRunner {
         let mut prices = HashMap::new();
         prices.insert(ctx.symbol.clone(), ctx.tech.last_price);
         let summary = paper.account_summary(&prices)?;
+        let paper_feedback_block = paper
+            .ai_learning_digest(Some(&ctx.symbol))
+            .ok()
+            .filter(|d| d.has_data())
+            .map(|d| d.to_prompt_block());
 
-        // 2. Ask AI / Playbook engine for structured signal.
+        // 2. Ask AI / Playbook engine for structured signal (enriched with paper trade feedback).
         let mut signal = decide_signal(
             ctx,
             playbook,
@@ -1166,6 +1179,7 @@ impl SentinelRunner {
             long_pos.is_some(),
             short_pos.is_some(),
             &open_desc,
+            paper_feedback_block.as_deref(),
             self.config.manual_proxy.as_deref(),
         );
 
@@ -1491,5 +1505,42 @@ mod tests {
         assert_eq!(rep_ok.execution_status, "PAPER_FILLED");
         assert_eq!(paper.open_positions().unwrap().len(), 1);
         assert_eq!(paper.recent_signals(10).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn structured_prompt_includes_paper_learning_feedback() {
+        let ctx = MarketContext {
+            symbol: "BTC".into(),
+            exchange: ExchangeKind::Binance,
+            interval: KlineInterval::H1,
+            timestamp_ms: 0,
+            tech: TechnicalSummary {
+                last_price: 50_000.0,
+                high_bar: 50_500.0,
+                low_bar: 49_500.0,
+                ema20: 49_800.0,
+                ema50: 49_200.0,
+                rsi14: 58.0,
+                atr14: 420.0,
+                volume_ratio: 1.4,
+                change_24_bars_pct: 2.5,
+                swing_high_20: 50_600.0,
+                swing_low_20: 48_800.0,
+            },
+            order_book: None,
+            intel: IntelContext::default(),
+        };
+        let feedback = "\n【本地模拟盘实战复盘数据】\n- 模拟实战复盘: 胜率 40.0% · 当前连亏 3 笔\n";
+        let (sys_p, user_p) = build_structured_prompt(
+            &ctx,
+            &PlaybookKind::TrendBreakout.definition(),
+            &RiskConfig::default(),
+            9_500.0,
+            5.0,
+            "空仓",
+            Some(feedback),
+        );
+        assert!(sys_p.contains("本地模拟盘实战复盘数据"));
+        assert!(user_p.contains("当前连亏 3 笔"));
     }
 }

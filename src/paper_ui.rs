@@ -10,8 +10,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use virtual_diary::exchange::{
-    build_signed_order_request, normalize_pair, ExchangeClient, ExchangeCredentials, ExchangeKind,
-    KlineInterval, OrderBook, OrderRequest, OrderSide, OrderType, TimeInForce,
+    build_signed_order_request, normalize_pair, ExchangeClient, ExchangeCredentials,
+    ExchangeKeyStore, ExchangeKind, KlineInterval, LiveBalance, LiveOrderReceipt, MarketCandle,
+    OrderBook, OrderRequest, OrderSide, OrderType, TimeInForce,
 };
 use virtual_diary::paper::{
     AccountSummary, EquityPoint, PaperEngine, PaperOrder, PaperOrderRequest, PaperPosition,
@@ -23,7 +24,7 @@ use virtual_diary::sentinel::{
     TradeAction,
 };
 
-// Palette: Plum-Obsidian surfaces fused with classic Binance Long/Short accents.
+// Palette: Plum-Obsidian surfaces fused with classic exchange Long/Short accents.
 const CARD: Color32 = Color32::from_rgba_premultiplied(18, 16, 28, 232);
 const SUBCARD: Color32 = Color32::from_rgba_premultiplied(24, 22, 36, 175);
 const WELL: Color32 = Color32::from_rgba_premultiplied(12, 11, 20, 200);
@@ -36,14 +37,23 @@ const ACCENT_VIOLET: Color32 = Color32::from_rgb(138, 118, 252);
 const ACCENT_LAVENDER: Color32 = Color32::from_rgb(192, 174, 255);
 const ACCENT_CYAN: Color32 = Color32::from_rgb(98, 200, 245);
 const GOLD: Color32 = Color32::from_rgb(240, 185, 11);
+const LIVE_ORANGE: Color32 = Color32::from_rgb(245, 138, 66);
 const LONG_GREEN: Color32 = Color32::from_rgb(46, 189, 133);
 const LONG_GREEN_BG: Color32 = Color32::from_rgba_premultiplied(7, 28, 20, 38);
 const SHORT_RED: Color32 = Color32::from_rgb(246, 70, 93);
 const SHORT_RED_BG: Color32 = Color32::from_rgba_premultiplied(37, 10, 14, 38);
 
 const SENTINEL_PREFS_KEY: &str = "sentinel_prefs";
-const QUICK_SYMBOLS: [&str; 6] = ["BTC", "ETH", "SOL", "BNB", "XRP", "DOGE"];
+const WATCHLIST_KEY: &str = "paper_watchlist";
+const DEFAULT_WATCHLIST: [&str; 6] = ["BTC", "ETH", "SOL", "BNB", "XRP", "DOGE"];
 const LEVERAGE_PRESETS: [f64; 6] = [1.0, 2.0, 3.0, 5.0, 10.0, 20.0];
+const CHART_INTERVALS: [KlineInterval; 5] = [
+    KlineInterval::M5,
+    KlineInterval::M15,
+    KlineInterval::H1,
+    KlineInterval::H4,
+    KlineInterval::D1,
+];
 
 #[inline]
 fn clean_zero(v: f64) -> f64 {
@@ -104,6 +114,12 @@ impl Default for SentinelPrefs {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum AccountMode {
+    Paper,
+    Live,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum TradeMode {
     Open,
     Close,
@@ -123,6 +139,13 @@ enum BottomSubTab {
     Trades,
 }
 
+#[derive(Clone, Debug)]
+struct PendingLiveOrder {
+    req: OrderRequest,
+    est_usdt: f64,
+    ref_price: f64,
+}
+
 enum SentinelMsg {
     CycleDone {
         reports: Vec<CycleReport>,
@@ -137,6 +160,7 @@ enum OrderExecMsg {
         message: String,
         switch_tab: Option<BottomSubTab>,
         notification: Option<PaperNotification>,
+        live_receipt: Option<LiveOrderReceipt>,
     },
 }
 
@@ -147,6 +171,21 @@ enum BookMsg {
         book: OrderBook,
     },
     Failed,
+}
+
+enum ChartMsg {
+    Updated {
+        symbol: String,
+        exchange: ExchangeKind,
+        interval: KlineInterval,
+        candles: Vec<MarketCandle>,
+    },
+    Failed,
+}
+
+enum BalanceMsg {
+    Ok(LiveBalance),
+    Err(String),
 }
 
 pub struct PaperSentinelPanel {
@@ -163,11 +202,27 @@ pub struct PaperSentinelPanel {
     last_refresh: Instant,
     last_tick_sync: Instant,
 
-    // Simplified Futures-style order ticket
+    // Paper vs Live mode + Watchlist
+    account_mode: AccountMode,
+    watchlist: Vec<String>,
+    show_add_coin: bool,
+    new_coin_input: String,
+
+    // Inline K-line chart state
+    show_inline_chart: bool,
+    chart_interval: KlineInterval,
+    chart_candles: Vec<MarketCandle>,
+    chart_symbol: String,
+    chart_exchange: ExchangeKind,
+    chart_loaded_interval: KlineInterval,
+    chart_busy: bool,
+    chart_rx: Option<mpsc::Receiver<ChartMsg>>,
+    last_chart_fetch: Instant,
+
+    // Simplified Futures/Spot order ticket
     trade_mode: TradeMode,
     order_exchange: ExchangeKind,
     order_symbol: String,
-    custom_symbol_input: String,
     order_type: OrderType,
     amount_unit: AmountUnit,
     amount_input: String,
@@ -181,6 +236,14 @@ pub struct PaperSentinelPanel {
     order_rx: Option<mpsc::Receiver<OrderExecMsg>>,
     feedback: Option<(bool, String)>,
 
+    // Live trading state (API credentials, balances, 2-step confirmation, receipts)
+    exchange_keys: ExchangeKeyStore,
+    live_balance: Option<LiveBalance>,
+    balance_busy: bool,
+    balance_rx: Option<mpsc::Receiver<BalanceMsg>>,
+    pending_live_confirm: Option<PendingLiveOrder>,
+    live_receipts: Vec<LiveOrderReceipt>,
+
     // Live orderbook pane
     orderbook: Option<OrderBook>,
     orderbook_symbol: String,
@@ -189,7 +252,7 @@ pub struct PaperSentinelPanel {
     orderbook_rx: Option<mpsc::Receiver<BookMsg>>,
     last_book_fetch: Instant,
 
-    // Collapsible advanced drawer (equity curve, risk config, Dry-Run signing)
+    // Collapsible plain-language Settings & Guide drawer
     show_more_drawer: bool,
     dry_run_preview: Option<String>,
     hide_other_symbols: bool,
@@ -208,6 +271,7 @@ pub struct PaperSentinelPanel {
     sentinel_stop: Arc<AtomicBool>,
     sentinel_rx: Option<mpsc::Receiver<SentinelMsg>>,
     last_cycle_summary: String,
+    ai_digest_badge: String,
 
     bottom_tab: BottomSubTab,
 }
@@ -215,25 +279,42 @@ pub struct PaperSentinelPanel {
 impl Default for PaperSentinelPanel {
     fn default() -> Self {
         let db_path = virtual_diary::default_paper_db_path();
-        let (risk_cfg, prefs, positions, open_orders, summary) = match PaperEngine::open(&db_path) {
-            Ok(e) => {
-                let risk = e.load_risk_config();
-                let prefs = e
-                    .load_kv::<SentinelPrefs>(SENTINEL_PREFS_KEY)
-                    .unwrap_or_default();
-                let pos = e.open_positions().unwrap_or_default();
-                let ords = e.open_orders().unwrap_or_default();
-                let sum = e.account_summary(&HashMap::new()).ok();
-                (risk, prefs, pos, ords, sum)
-            }
-            Err(_) => (
-                RiskConfig::default(),
-                SentinelPrefs::default(),
-                Vec::new(),
-                Vec::new(),
-                None,
-            ),
-        };
+        let (risk_cfg, prefs, watchlist, positions, open_orders, summary, ai_digest_badge) =
+            match PaperEngine::open(&db_path) {
+                Ok(e) => {
+                    let risk = e.load_risk_config();
+                    let prefs = e
+                        .load_kv::<SentinelPrefs>(SENTINEL_PREFS_KEY)
+                        .unwrap_or_default();
+                    let saved_list = e
+                        .load_kv::<Vec<String>>(WATCHLIST_KEY)
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| {
+                            DEFAULT_WATCHLIST.iter().map(|s| (*s).to_owned()).collect()
+                        });
+                    let pos = e.open_positions().unwrap_or_default();
+                    let ords = e.open_orders().unwrap_or_default();
+                    let sum = e.account_summary(&HashMap::new()).ok();
+                    let badge = e
+                        .ai_learning_digest(None)
+                        .map(|d| d.compact_badge())
+                        .unwrap_or_else(|_| "AI 复盘闭环已就绪".into());
+                    (risk, prefs, saved_list, pos, ords, sum, badge)
+                }
+                Err(_) => (
+                    RiskConfig::default(),
+                    SentinelPrefs::default(),
+                    DEFAULT_WATCHLIST.iter().map(|s| (*s).to_owned()).collect(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    "AI 复盘闭环已就绪".into(),
+                ),
+            };
+        let initial_sym = watchlist
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "BTC".to_owned());
         Self {
             db_path,
             summary,
@@ -247,10 +328,22 @@ impl Default for PaperSentinelPanel {
             symbols_dirty: true,
             last_refresh: Instant::now() - Duration::from_secs(60),
             last_tick_sync: Instant::now() - Duration::from_secs(60),
+            account_mode: AccountMode::Paper,
+            watchlist,
+            show_add_coin: false,
+            new_coin_input: String::new(),
+            show_inline_chart: true,
+            chart_interval: KlineInterval::H1,
+            chart_candles: Vec::new(),
+            chart_symbol: String::new(),
+            chart_exchange: prefs.exchange,
+            chart_loaded_interval: KlineInterval::H1,
+            chart_busy: false,
+            chart_rx: None,
+            last_chart_fetch: Instant::now() - Duration::from_secs(60),
             trade_mode: TradeMode::Open,
             order_exchange: prefs.exchange,
-            order_symbol: "BTC".into(),
-            custom_symbol_input: String::new(),
+            order_symbol: initial_sym,
             order_type: OrderType::Market,
             amount_unit: AmountUnit::Usdt,
             amount_input: String::new(),
@@ -263,6 +356,12 @@ impl Default for PaperSentinelPanel {
             order_busy: false,
             order_rx: None,
             feedback: None,
+            exchange_keys: ExchangeKeyStore::load_default(),
+            live_balance: None,
+            balance_busy: false,
+            balance_rx: None,
+            pending_live_confirm: None,
+            live_receipts: Vec::new(),
             orderbook: None,
             orderbook_symbol: String::new(),
             orderbook_exchange: prefs.exchange,
@@ -285,6 +384,7 @@ impl Default for PaperSentinelPanel {
             sentinel_stop: Arc::new(AtomicBool::new(false)),
             sentinel_rx: None,
             last_cycle_summary: "尚未执行巡检".into(),
+            ai_digest_badge,
             bottom_tab: BottomSubTab::Positions,
         }
     }
@@ -310,10 +410,40 @@ impl PaperSentinelPanel {
         }
     }
 
+    pub fn has_live_api_configured(&self) -> bool {
+        ExchangeKind::ALL
+            .iter()
+            .any(|ex| self.exchange_keys.is_configured(*ex))
+    }
+
+    pub fn set_live_mode(&mut self, live: bool, manual_proxy: Option<String>) {
+        let target = if live {
+            AccountMode::Live
+        } else {
+            AccountMode::Paper
+        };
+        if self.account_mode != target {
+            self.account_mode = target;
+            self.pending_live_confirm = None;
+            if live {
+                self.trade_mode = TradeMode::Open;
+                if self.exchange_keys.is_configured(self.order_exchange)
+                    && self.live_balance.is_none()
+                    && !self.balance_busy
+                {
+                    self.spawn_fetch_live_balance(manual_proxy);
+                }
+            }
+        }
+    }
+
     pub fn tracked_symbols(&self) -> Vec<String> {
         let mut set = BTreeSet::new();
-        for s in QUICK_SYMBOLS {
-            set.insert(s.to_owned());
+        for s in &self.watchlist {
+            let base = normalize_pair(s).0;
+            if is_valid_base_symbol(&base) {
+                set.insert(base);
+            }
         }
         let form_base = normalize_pair(&self.order_symbol).0;
         if is_valid_base_symbol(&form_base) {
@@ -355,8 +485,10 @@ impl PaperSentinelPanel {
     ) {
         let base = normalize_pair(symbol).0;
         if is_valid_base_symbol(&base) {
+            self.add_coin_to_watchlist(&base);
             self.set_symbol(&base);
         }
+        self.account_mode = AccountMode::Paper;
         self.trade_mode = TradeMode::Open;
         if let Some(ep) = entry_price.filter(|v| v.is_finite() && *v > 0.0) {
             self.order_type = OrderType::Limit;
@@ -383,6 +515,42 @@ impl PaperSentinelPanel {
         self.dirty = true;
     }
 
+    fn save_watchlist(&self) {
+        if let Ok(eng) = PaperEngine::open(&self.db_path) {
+            let _ = eng.save_kv(WATCHLIST_KEY, &self.watchlist);
+        }
+    }
+
+    fn add_coin_to_watchlist(&mut self, raw: &str) -> bool {
+        let base = normalize_pair(raw).0;
+        if !is_valid_base_symbol(&base) {
+            self.feedback = Some((false, "币种名称需为字母或数字（例如 PEPE、SUI、AVAX）".into()));
+            return false;
+        }
+        if !self.watchlist.iter().any(|s| s == &base) {
+            self.watchlist.push(base.clone());
+            self.save_watchlist();
+            self.symbols_dirty = true;
+        }
+        self.set_symbol(&base);
+        self.feedback = Some((true, format!("已添加并切换到 {base}USDT")));
+        true
+    }
+
+    fn remove_coin_from_watchlist(&mut self, sym: &str) {
+        if self.watchlist.len() <= 1 {
+            return;
+        }
+        self.watchlist.retain(|s| s != sym);
+        self.save_watchlist();
+        self.symbols_dirty = true;
+        if self.order_symbol == sym {
+            if let Some(first) = self.watchlist.first().cloned() {
+                self.set_symbol(&first);
+            }
+        }
+    }
+
     fn set_symbol(&mut self, raw: &str) {
         let base = normalize_pair(raw).0;
         if is_valid_base_symbol(&base) && base != self.order_symbol {
@@ -390,9 +558,14 @@ impl PaperSentinelPanel {
             self.order_limit_price.clear();
             self.order_tp.clear();
             self.order_sl.clear();
+            self.pending_live_confirm = None;
             self.orderbook = None;
             self.orderbook_symbol.clear();
             self.last_book_fetch = Instant::now() - Duration::from_secs(60);
+            self.chart_candles.clear();
+            self.chart_symbol.clear();
+            self.last_chart_fetch = Instant::now() - Duration::from_secs(60);
+            self.live_balance = None;
             self.symbols_dirty = true;
         }
     }
@@ -449,7 +622,81 @@ impl PaperSentinelPanel {
             self.orderbook_busy = false;
         }
 
-        // 2. Drain manual order execution worker.
+        // 2. Drain inline K-line fetcher.
+        let mut chart_disconnect = false;
+        if let Some(rx) = &self.chart_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ChartMsg::Updated {
+                        symbol,
+                        exchange,
+                        interval,
+                        candles,
+                    }) => {
+                        self.chart_busy = false;
+                        if symbol == self.order_symbol
+                            && exchange == self.order_exchange
+                            && interval == self.chart_interval
+                        {
+                            self.chart_candles = candles;
+                            self.chart_symbol = symbol;
+                            self.chart_exchange = exchange;
+                            self.chart_loaded_interval = interval;
+                        }
+                    }
+                    Ok(ChartMsg::Failed) => {
+                        self.chart_busy = false;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        chart_disconnect = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if chart_disconnect {
+            self.chart_rx = None;
+            self.chart_busy = false;
+        }
+
+        // 3. Drain live exchange balance fetcher.
+        let mut bal_disconnect = false;
+        if let Some(rx) = &self.balance_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(BalanceMsg::Ok(bal)) => {
+                        self.balance_busy = false;
+                        self.feedback = Some((
+                            true,
+                            format!(
+                                "{} API 连接成功：可用 {:.2} USDT / {:.5} {}",
+                                bal.exchange.label(),
+                                bal.usdt_available,
+                                bal.base_available,
+                                bal.base_symbol
+                            ),
+                        ));
+                        self.live_balance = Some(bal);
+                    }
+                    Ok(BalanceMsg::Err(err)) => {
+                        self.balance_busy = false;
+                        self.feedback = Some((false, err));
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        bal_disconnect = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if bal_disconnect {
+            self.balance_rx = None;
+            self.balance_busy = false;
+        }
+
+        // 4. Drain order execution worker (paper VWAP or live exchange API).
         let mut order_disconnect = false;
         if let Some(rx) = &self.order_rx {
             loop {
@@ -459,11 +706,16 @@ impl PaperSentinelPanel {
                         message,
                         switch_tab,
                         notification,
+                        live_receipt,
                     }) => {
                         self.order_busy = false;
                         self.feedback = Some((ok, message));
                         self.dirty = true;
                         self.symbols_dirty = true;
+                        if let Some(r) = live_receipt {
+                            self.live_receipts.insert(0, r);
+                            self.live_receipts.truncate(30);
+                        }
                         if let Some(tab) = switch_tab {
                             self.bottom_tab = tab;
                         }
@@ -484,7 +736,7 @@ impl PaperSentinelPanel {
             self.order_busy = false;
         }
 
-        // 3. Drain 24/7 sentinel worker.
+        // 5. Drain 24/7 sentinel worker.
         let mut disconnect = false;
         if let Some(rx) = &self.sentinel_rx {
             loop {
@@ -557,7 +809,7 @@ impl PaperSentinelPanel {
             self.sentinel_once_busy = false;
         }
 
-        // 4. Live SL/TP/limit/liquidation matching even when on other tabs.
+        // 6. Live SL/TP/limit/liquidation matching for paper positions across all tabs.
         if (!self.positions.is_empty() || !self.open_orders.is_empty())
             && self.last_tick_sync.elapsed() >= Duration::from_secs(3)
         {
@@ -605,6 +857,75 @@ impl PaperSentinelPanel {
                 }
                 Err(_) => {
                     let _ = tx.send(BookMsg::Failed);
+                }
+            }
+        });
+    }
+
+    fn maybe_fetch_inline_chart(&mut self, manual_proxy: Option<String>) {
+        if !self.show_inline_chart || self.chart_busy {
+            return;
+        }
+        let sym = normalize_pair(&self.order_symbol).0;
+        if !is_valid_base_symbol(&sym) {
+            return;
+        }
+        let stale = self.chart_symbol != sym
+            || self.chart_exchange != self.order_exchange
+            || self.chart_loaded_interval != self.chart_interval
+            || self.last_chart_fetch.elapsed() >= Duration::from_secs(12);
+        if !stale {
+            return;
+        }
+        self.chart_busy = true;
+        self.last_chart_fetch = Instant::now();
+        let ex = self.order_exchange;
+        let iv = self.chart_interval;
+        let (tx, rx) = mpsc::channel();
+        self.chart_rx = Some(rx);
+        std::thread::spawn(move || {
+            let client = ExchangeClient::new(manual_proxy.as_deref());
+            match client.fetch_klines_with_fallback(ex, &sym, iv, 72) {
+                Ok((_, candles)) if !candles.is_empty() => {
+                    let _ = tx.send(ChartMsg::Updated {
+                        symbol: sym,
+                        exchange: ex,
+                        interval: iv,
+                        candles,
+                    });
+                }
+                _ => {
+                    let _ = tx.send(ChartMsg::Failed);
+                }
+            }
+        });
+    }
+
+    fn spawn_fetch_live_balance(&mut self, manual_proxy: Option<String>) {
+        if self.balance_busy {
+            return;
+        }
+        let ex = self.order_exchange;
+        let Some(creds) = self.exchange_keys.credentials(ex) else {
+            self.feedback = Some((
+                false,
+                format!("请先填写 {} 的 API Key 与 Secret", ex.label()),
+            ));
+            return;
+        };
+        let sym = normalize_pair(&self.order_symbol).0;
+        self.balance_busy = true;
+        self.feedback = Some((true, format!("正在连接 {} 查询真实余额…", ex.label())));
+        let (tx, rx) = mpsc::channel();
+        self.balance_rx = Some(rx);
+        std::thread::spawn(move || {
+            let client = ExchangeClient::new(manual_proxy.as_deref());
+            match client.fetch_live_balance(ex, &sym, &creds) {
+                Ok(bal) => {
+                    let _ = tx.send(BalanceMsg::Ok(bal));
+                }
+                Err(e) => {
+                    let _ = tx.send(BalanceMsg::Err(e));
                 }
             }
         });
@@ -669,6 +990,9 @@ impl PaperSentinelPanel {
         self.trades = engine.recent_trades(40).unwrap_or_default();
         self.curve = engine.equity_curve(120).unwrap_or_default();
         self.signals = engine.recent_signals(30).unwrap_or_default();
+        if let Ok(digest) = engine.ai_learning_digest(Some(&self.order_symbol)) {
+            self.ai_digest_badge = digest.compact_badge();
+        }
         if self.positions.len() != prev_pos || self.open_orders.len() != prev_ord {
             self.symbols_dirty = true;
         }
@@ -678,18 +1002,142 @@ impl PaperSentinelPanel {
 
     fn effective_manual_risk_cfg(&self) -> RiskConfig {
         let mut cfg = self.risk_cfg.clone();
-        // In simple mode, only require Stop-Loss when the user ticks the TP/SL box.
         if !self.enable_tpsl {
             cfg.require_stop_loss = false;
             cfg.min_risk_reward = 0.0;
         }
-        // Allow up to 95% cash margin usage when user drags slider toward 100% manually.
         cfg.max_position_margin_pct = cfg.max_position_margin_pct.max(95.0);
         cfg.max_total_exposure_pct = cfg
             .max_total_exposure_pct
             .max(self.order_leverage.max(1.0) * 100.0);
         cfg.max_leverage = cfg.max_leverage.max(self.order_leverage);
         cfg
+    }
+
+    fn prepare_live_order(&mut self, side: OrderSide, live_price: f64) {
+        let ex = self.order_exchange;
+        if !self.exchange_keys.is_configured(ex) {
+            self.feedback = Some((
+                false,
+                format!("请先填写 {} 的 API Key / Secret 并测试连接", ex.label()),
+            ));
+            return;
+        }
+        let base_sym = normalize_pair(&self.order_symbol).0;
+        let parsed_lim = self.order_limit_price.trim().parse::<f64>().ok();
+        let entry_ref = match self.order_type {
+            OrderType::Market => live_price,
+            OrderType::Limit => parsed_lim.unwrap_or(live_price),
+        };
+        if entry_ref <= 0.0 {
+            self.feedback = Some((false, "暂无有效行情价格，请稍候或填写限价".into()));
+            return;
+        }
+
+        let (avail_usdt, avail_base) = self
+            .live_balance
+            .as_ref()
+            .filter(|b| b.exchange == ex && b.base_symbol == base_sym)
+            .map(|b| (b.usdt_available, b.base_available))
+            .unwrap_or((0.0, 0.0));
+
+        let parsed_input = self
+            .amount_input
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0);
+
+        let qty = match parsed_input {
+            Some(v) => match self.amount_unit {
+                AmountUnit::Usdt => v / entry_ref,
+                AmountUnit::Coin => v,
+            },
+            None if self.slider_pct > 0.005 => match side {
+                OrderSide::Buy => (avail_usdt * 0.99 * self.slider_pct as f64) / entry_ref,
+                OrderSide::Sell => avail_base * 0.999 * self.slider_pct as f64,
+            },
+            None => 0.0,
+        };
+
+        if !qty.is_finite() || qty <= 0.0 {
+            self.feedback = Some((
+                false,
+                "请输入下单数量/金额，或先点「刷新余额」再用滑块按比例下单".into(),
+            ));
+            return;
+        }
+
+        let req = OrderRequest {
+            exchange: ex,
+            symbol: base_sym,
+            side,
+            order_type: self.order_type,
+            quantity: qty,
+            price: if self.order_type == OrderType::Limit
+                || (ex == ExchangeKind::Gate && side == OrderSide::Buy)
+            {
+                Some(entry_ref)
+            } else {
+                None
+            },
+            time_in_force: TimeInForce::Gtc,
+            reduce_only: false,
+            client_order_id: Some(format!("vd-live-{}", chrono::Utc::now().timestamp())),
+        };
+        self.pending_live_confirm = Some(PendingLiveOrder {
+            est_usdt: qty * entry_ref,
+            ref_price: entry_ref,
+            req,
+        });
+    }
+
+    fn execute_confirmed_live_order(
+        &mut self,
+        pending: PendingLiveOrder,
+        manual_proxy: Option<String>,
+    ) {
+        if self.order_busy {
+            return;
+        }
+        let ex = pending.req.exchange;
+        let Some(creds) = self.exchange_keys.credentials(ex) else {
+            self.feedback = Some((false, format!("{} API 密钥未配置完整", ex.label())));
+            return;
+        };
+        self.order_busy = true;
+        self.pending_live_confirm = None;
+        self.feedback = Some((
+            true,
+            format!("正在向 {} 发送真实委托…", ex.label()),
+        ));
+        let (tx, rx) = mpsc::channel();
+        self.order_rx = Some(rx);
+        std::thread::spawn(move || {
+            let client = ExchangeClient::new(manual_proxy.as_deref());
+            let msg = match client.place_order_confirmed(&pending.req, &creds, true) {
+                Ok(receipt) => OrderExecMsg::Done {
+                    ok: true,
+                    message: receipt.summary.clone(),
+                    switch_tab: Some(BottomSubTab::Trades),
+                    notification: Some(PaperNotification {
+                        title: format!("虚拟日记 · 实盘委托已提交 {}", receipt.symbol),
+                        subtitle: format!("{} #{}", receipt.exchange.label(), receipt.order_id),
+                        body: receipt.summary.clone(),
+                        sound: true,
+                    }),
+                    live_receipt: Some(receipt),
+                },
+                Err(e) => OrderExecMsg::Done {
+                    ok: false,
+                    message: e,
+                    switch_tab: None,
+                    notification: None,
+                    live_receipt: None,
+                },
+            };
+            let _ = tx.send(msg);
+        });
     }
 
     fn submit_open_side(
@@ -767,7 +1215,6 @@ impl PaperSentinelPanel {
 
         let eff_risk = self.effective_manual_risk_cfg();
 
-        // Limit orders rest immediately on SQLite.
         if req.order_type == OrderType::Limit {
             if let Ok(eng) = PaperEngine::open(&self.db_path) {
                 match eng.submit_open_order(&req, entry_ref, None, &eff_risk) {
@@ -796,7 +1243,6 @@ impl PaperSentinelPanel {
             return;
         }
 
-        // Market order: use cached live L2 orderbook immediately if fresh, else fetch on worker.
         let cached_book = self.orderbook.clone().filter(|b| {
             b.symbol == req.symbol
                 && self.last_book_fetch.elapsed() <= Duration::from_secs(8)
@@ -847,6 +1293,7 @@ impl PaperSentinelPanel {
                                 body: summary,
                                 sound: false,
                             }),
+                            live_receipt: None,
                         }
                     }
                     Ok(res) => OrderExecMsg::Done {
@@ -854,12 +1301,14 @@ impl PaperSentinelPanel {
                         message: res.risk.reasons.join("；"),
                         switch_tab: None,
                         notification: None,
+                        live_receipt: None,
                     },
                     Err(e) => OrderExecMsg::Done {
                         ok: false,
                         message: e,
                         switch_tab: None,
                         notification: None,
+                        live_receipt: None,
                     },
                 },
                 Err(e) => OrderExecMsg::Done {
@@ -867,6 +1316,7 @@ impl PaperSentinelPanel {
                     message: e,
                     switch_tab: None,
                     notification: None,
+                    live_receipt: None,
                 },
             };
             let _ = tx.send(msg);
@@ -912,7 +1362,7 @@ impl PaperSentinelPanel {
             }
             None if self.slider_pct >= 0.995 => None,
             None if self.slider_pct > 0.005 => Some(pos.quantity * self.slider_pct as f64),
-            None => None, // Default full close if slider at 0
+            None => None,
         };
         if let Ok(eng) = PaperEngine::open(&self.db_path) {
             match eng.close_position(
@@ -1058,7 +1508,13 @@ impl PaperSentinelPanel {
             self.refresh_snapshot(&prices);
         }
         self.maybe_fetch_orderbook(manual_proxy.clone());
-        if self.sentinel_running || self.sentinel_once_busy || self.order_busy || self.orderbook_busy
+        self.maybe_fetch_inline_chart(manual_proxy.clone());
+        if self.sentinel_running
+            || self.sentinel_once_busy
+            || self.order_busy
+            || self.orderbook_busy
+            || self.chart_busy
+            || self.balance_busy
         {
             ctx.request_repaint_after(Duration::from_millis(350));
         }
@@ -1076,27 +1532,33 @@ impl PaperSentinelPanel {
                     .as_ref()
                     .and_then(|b| b.best_bid().or_else(|| b.best_ask()))
             })
+            .or_else(|| self.chart_candles.last().map(|c| c.close))
             .unwrap_or(0.0);
         let change_pct = quote_opt.map(|q| q.change).unwrap_or(0.0);
 
-        // 1. Compact Header Bar (Symbol selector + 24h change + Account Equity + Chart/More)
-        if let Some(a) = self.render_header_bar(
-            ui,
-            &base_sym,
-            change_pct,
-            chart_asset,
-            &prices,
-            live_price,
-        ) {
+        // 1. Compact Header Bar (Pair Selector + Add Coin + Mode Badge + Chart toggle + Settings)
+        if let Some(a) = self.render_header_bar(ui, &base_sym, change_pct, chart_asset, &prices) {
             action = Some(a);
         }
 
-        // Optional collapsible advanced drawer (Equity Curve, Risk Config, Dry-Run signing)
-        if self.show_more_drawer {
-            self.render_advanced_drawer(ui, &base_sym, live_price);
+        // Optional add/manage coins bar
+        if self.show_add_coin {
+            self.render_watchlist_manager(ui, &base_sym);
         }
 
-        // 2. Main Split Trading Card (Left: Foolproof Order Ticket | Right: Live Orderbook)
+        // Optional plain-language Settings & Guide drawer
+        if self.show_more_drawer {
+            self.render_guide_and_settings_drawer(ui, &base_sym, live_price, manual_proxy.clone());
+        }
+
+        // 2. Embedded Live K-line Chart right above the order panel (看图下单!)
+        if self.show_inline_chart {
+            if let Some(a) = self.render_inline_kline_card(ui, &base_sym, live_price, change_pct) {
+                action = Some(a);
+            }
+        }
+
+        // 3. Main Split Trading Card (Left: Paper/Live Order Ticket | Right: Live Orderbook)
         Self::show_full_width_card(ui, |ui| {
             let total_w = ui.available_width();
             let gap = 14.0;
@@ -1128,7 +1590,7 @@ impl PaperSentinelPanel {
             });
         });
 
-        // 3. Bottom Positions / Open Orders / Bot / Trades Card (Binance-style underline tabs)
+        // 4. Bottom Positions / Open Orders / Bot / Trades Card
         if let Some(a) = self.render_bottom_tabs(ui, &base_sym, &prices, ai_creds, manual_proxy) {
             action = Some(a);
         }
@@ -1141,7 +1603,7 @@ impl PaperSentinelPanel {
             .fill(CARD)
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
             .corner_radius(14.0)
-            .inner_margin(egui::Margin::same(12))
+            .inner_margin(egui::Margin::same(11))
     }
 
     fn subcard_frame() -> Frame {
@@ -1173,59 +1635,63 @@ impl PaperSentinelPanel {
         change_pct: f64,
         chart_asset: &str,
         prices: &HashMap<String, f64>,
-        live_price: f64,
     ) -> Option<PaperUiAction> {
         let mut action = None;
         Self::show_full_width_card(ui, |ui| {
             ui.horizontal(|ui| {
-                // Big Pair Selector like "BTCUSDT 永续 ▾"
+                // Pair Selector backed by user's customizable watchlist
+                let list_clone = self.watchlist.clone();
                 egui::ComboBox::from_id_salt("simple_pair_selector")
                     .selected_text(
                         RichText::new(format!("{base_sym}USDT"))
-                            .size(16.0)
+                            .size(15.5)
                             .strong()
                             .color(INK),
                     )
-                    .width(126.0)
+                    .width(120.0)
                     .show_ui(ui, |ui| {
-                        for sym in QUICK_SYMBOLS {
+                        for sym in &list_clone {
                             let px_txt = prices
                                 .get(sym)
                                 .map(|p| format!("  ${}", format_price(*p)))
                                 .unwrap_or_default();
                             if ui
-                                .selectable_label(
-                                    base_sym == sym,
-                                    format!("{sym}USDT{px_txt}"),
-                                )
+                                .selectable_label(base_sym == sym, format!("{sym}USDT{px_txt}"))
                                 .clicked()
                             {
                                 self.set_symbol(sym);
                             }
                         }
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.custom_symbol_input)
-                                    .hint_text("其他币如 AVAX")
-                                    .desired_width(92.0),
-                            );
-                            if ui.small_button("切换").clicked()
-                                && !self.custom_symbol_input.trim().is_empty()
-                            {
-                                let next = self.custom_symbol_input.clone();
-                                self.custom_symbol_input.clear();
-                                self.set_symbol(&next);
-                            }
-                        });
                     });
 
+                if ui
+                    .small_button(RichText::new("+ 币种").color(if self.show_add_coin {
+                        GOLD
+                    } else {
+                        ACCENT_LAVENDER
+                    }))
+                    .on_hover_text("添加或管理交易币种（支持任意币种如 PEPE、SUI、AVAX）")
+                    .clicked()
+                {
+                    self.show_add_coin = !self.show_add_coin;
+                }
+
+                // Clear Mode Badge matching the active sidebar tab (模拟交易 vs 实盘交易)
+                let (badge_txt, badge_bg, badge_fg) = match self.account_mode {
+                    AccountMode::Paper => ("模拟盘", ACCENT_VIOLET, Color32::WHITE),
+                    AccountMode::Live => ("实盘交易 · 真实资金", LIVE_ORANGE, Color32::WHITE),
+                };
                 Frame::new()
-                    .fill(FIELD_BG)
-                    .corner_radius(4.0)
-                    .inner_margin(egui::Margin::symmetric(6, 2))
+                    .fill(badge_bg)
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(8, 3))
                     .show(ui, |ui| {
-                        ui.label(RichText::new("模拟永续").size(10.5).color(DIM));
+                        ui.label(
+                            RichText::new(badge_txt)
+                                .size(11.0)
+                                .strong()
+                                .color(badge_fg),
+                        );
                     });
 
                 let chg_col = if change_pct >= 0.0 {
@@ -1235,16 +1701,16 @@ impl PaperSentinelPanel {
                 };
                 ui.label(
                     RichText::new(format!("{change_pct:+.2}%"))
-                        .size(12.5)
+                        .size(12.0)
                         .strong()
                         .color(chg_col),
                 );
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let more_lbl = if self.show_more_drawer {
-                        "收起工具"
+                        "收起设置"
                     } else {
-                        "⋯ 工具"
+                        "设置与说明"
                     };
                     if ui
                         .small_button(RichText::new(more_lbl).color(if self.show_more_drawer {
@@ -1252,18 +1718,22 @@ impl PaperSentinelPanel {
                         } else {
                             DIM
                         }))
-                        .on_hover_text("展开资金曲线、风控参数与交易所签名演练")
+                        .on_hover_text("查看收益曲线、机器人保护伞和实盘 API 设置")
                         .clicked()
                     {
                         self.show_more_drawer = !self.show_more_drawer;
                     }
 
                     if ui
-                        .small_button("看 K 线")
-                        .on_hover_text(format!("跳转到 {base_sym} K 线图"))
+                        .small_button(if self.show_inline_chart {
+                            "隐藏K线"
+                        } else {
+                            "显示K线"
+                        })
+                        .on_hover_text("展开或收起上方实时看图 K 线")
                         .clicked()
                     {
-                        action = Some(PaperUiAction::OpenChart(base_sym.to_owned()));
+                        self.show_inline_chart = !self.show_inline_chart;
                     }
 
                     if !chart_asset.is_empty() {
@@ -1271,44 +1741,416 @@ impl PaperSentinelPanel {
                         if chart_base != base_sym
                             && ui
                                 .small_button(format!("同步 {chart_base}"))
-                                .on_hover_text("切换到当前 K 线正在查看的币种")
+                                .on_hover_text("切换到主 K 线分析页正在看的币种")
                                 .clicked()
                         {
-                            self.set_symbol(&chart_base);
+                            self.add_coin_to_watchlist(&chart_base);
                         }
                     }
 
-                    if let Some(ref sum) = self.summary {
-                        let eq = clean_zero(sum.equity);
-                        let ret = clean_zero(sum.total_return_pct);
-                        let ret_col = if ret >= 0.0 { LONG_GREEN } else { SHORT_RED };
-                        if sum.account.circuit_breaker_tripped
-                            && ui
-                                .small_button(RichText::new("已熔断·点此解除").color(SHORT_RED))
-                                .clicked()
-                        {
-                            if let Ok(eng) = PaperEngine::open(&self.db_path) {
-                                if eng.reset_circuit_breaker().is_ok() {
-                                    self.feedback = Some((true, "已解除风控熔断".into()));
-                                    self.dirty = true;
+                    match self.account_mode {
+                        AccountMode::Paper => {
+                            if let Some(ref sum) = self.summary {
+                                let eq = clean_zero(sum.equity);
+                                let ret = clean_zero(sum.total_return_pct);
+                                let ret_col = if ret >= 0.0 { LONG_GREEN } else { SHORT_RED };
+                                if sum.account.circuit_breaker_tripped
+                                    && ui
+                                        .small_button(
+                                            RichText::new("已停手·点此恢复").color(SHORT_RED),
+                                        )
+                                        .clicked()
+                                {
+                                    if let Ok(eng) = PaperEngine::open(&self.db_path) {
+                                        if eng.reset_circuit_breaker().is_ok() {
+                                            self.feedback = Some((true, "已解除机器人保护锁".into()));
+                                            self.dirty = true;
+                                        }
+                                    }
                                 }
+                                ui.label(
+                                    RichText::new(format!("{ret:+.2}%"))
+                                        .size(11.0)
+                                        .color(ret_col),
+                                );
+                                ui.label(
+                                    RichText::new(format!("权益 ${eq:.2}"))
+                                        .size(11.5)
+                                        .strong()
+                                        .color(INK),
+                                );
                             }
                         }
-                        ui.label(
-                            RichText::new(format!("{ret:+.2}%"))
-                                .size(11.5)
-                                .color(ret_col),
-                        );
-                        ui.label(
-                            RichText::new(format!("模拟总权益 ${eq:.2}"))
-                                .size(12.0)
-                                .strong()
-                                .color(INK),
-                        );
+                        AccountMode::Live => {
+                            if let Some(b) = self
+                                .live_balance
+                                .as_ref()
+                                .filter(|b| b.exchange == self.order_exchange)
+                            {
+                                ui.label(
+                                    RichText::new(format!("实盘可用 ${:.2}", b.usdt_available))
+                                        .size(11.5)
+                                        .strong()
+                                        .color(LIVE_ORANGE),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new("实盘未同步余额")
+                                        .size(11.0)
+                                        .color(LIVE_ORANGE),
+                                );
+                            }
+                        }
                     }
-                    let _ = live_price;
+                    let _ = &mut action;
                 });
             });
+        });
+        action
+    }
+
+    fn render_watchlist_manager(&mut self, ui: &mut egui::Ui, base_sym: &str) {
+        Self::show_full_width_card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("管理交易币种")
+                        .size(12.5)
+                        .strong()
+                        .color(INK),
+                );
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.new_coin_input)
+                        .hint_text("输入币种代码，如 PEPE / SUI / AVAX / TON")
+                        .desired_width(240.0),
+                );
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.button("添加并切换").clicked() || enter)
+                    && !self.new_coin_input.trim().is_empty()
+                {
+                    let raw = self.new_coin_input.clone();
+                    if self.add_coin_to_watchlist(&raw) {
+                        self.new_coin_input.clear();
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("完成").clicked() {
+                        self.show_add_coin = false;
+                    }
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                let list = self.watchlist.clone();
+                let can_remove = list.len() > 1;
+                for sym in list {
+                    let active = sym == base_sym;
+                    Frame::new()
+                        .fill(if active { ACCENT_VIOLET } else { FIELD_BG })
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(6, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(&sym)
+                                                .size(11.5)
+                                                .strong()
+                                                .color(if active { Color32::WHITE } else { INK }),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE),
+                                    )
+                                    .clicked()
+                                {
+                                    self.set_symbol(&sym);
+                                }
+                                if can_remove
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("×").size(11.0).color(DIM),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE),
+                                        )
+                                        .on_hover_text(format!("从快捷列表移除 {sym}"))
+                                        .clicked()
+                                {
+                                    self.remove_coin_from_watchlist(&sym);
+                                }
+                            });
+                        });
+                }
+            });
+        });
+    }
+
+    fn render_inline_kline_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        base_sym: &str,
+        live_price: f64,
+        change_pct: f64,
+    ) -> Option<PaperUiAction> {
+        let mut action = None;
+        Self::show_full_width_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{base_sym}/USDT 实时 K 线"))
+                        .size(12.5)
+                        .strong()
+                        .color(INK),
+                );
+                ui.separator();
+                for iv in CHART_INTERVALS {
+                    let selected = self.chart_interval == iv;
+                    if ui
+                        .selectable_label(selected, RichText::new(iv.label()).size(11.5))
+                        .clicked()
+                    {
+                        self.chart_interval = iv;
+                        self.last_chart_fetch = Instant::now() - Duration::from_secs(60);
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("打开大图分析")
+                        .on_hover_text("跳到完整 K 线页查看威科夫、形态识别与 AI 深度解读")
+                        .clicked()
+                    {
+                        action = Some(PaperUiAction::OpenChart(base_sym.to_owned()));
+                    }
+                    ui.label(
+                        RichText::new("EMA20")
+                            .size(10.5)
+                            .color(GOLD),
+                    );
+                });
+            });
+
+            let plot_w = ui.available_width();
+            let plot_h = 134.0;
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(plot_w, plot_h), egui::Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect(
+                rect,
+                8.0,
+                WELL,
+                Stroke::new(1.0_f32, BORDER_SUBTLE),
+                egui::StrokeKind::Inside,
+            );
+
+            // Overlay live tick price onto the newest candle for real-time movement
+            let mut candles = self.chart_candles.clone();
+            if let Some(last) = candles.last_mut() {
+                if live_price > 0.0 && self.chart_symbol == base_sym {
+                    last.close = live_price;
+                    last.high = last.high.max(live_price);
+                    last.low = last.low.min(live_price);
+                }
+            }
+
+            if candles.len() < 2 {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    if self.chart_busy {
+                        format!("正在加载 {base_sym}/USDT K 线…")
+                    } else {
+                        "等待 K 线数据同步…".into()
+                    },
+                    egui::FontId::proportional(11.5),
+                    MUTED,
+                );
+                return;
+            }
+
+            let right_axis_w = 64.0;
+            let vol_h = 28.0;
+            let price_rect = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + 6.0, rect.top() + 14.0),
+                egui::pos2(rect.right() - right_axis_w, rect.bottom() - vol_h - 4.0),
+            );
+            let vol_rect = egui::Rect::from_min_max(
+                egui::pos2(price_rect.left(), price_rect.bottom() + 2.0),
+                egui::pos2(price_rect.right(), rect.bottom() - 4.0),
+            );
+
+            // Compute EMA20 across all fetched candles, then display the latest 56 bars
+            let mut ema20 = Vec::with_capacity(candles.len());
+            let k = 2.0 / 21.0;
+            let mut prev = candles[0].close;
+            for c in &candles {
+                prev = c.close * k + prev * (1.0 - k);
+                ema20.push(prev);
+            }
+
+            let show_n = candles.len().min(56);
+            let start = candles.len() - show_n;
+            let vis_candles = &candles[start..];
+            let vis_ema = &ema20[start..];
+
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            let mut max_vol = 0.0_f64;
+            for (c, &e) in vis_candles.iter().zip(vis_ema.iter()) {
+                lo = lo.min(c.low).min(e);
+                hi = hi.max(c.high).max(e);
+                max_vol = max_vol.max(c.volume);
+            }
+            if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+                return;
+            }
+            let pad = (hi - lo) * 0.08;
+            lo -= pad;
+            hi += pad;
+
+            let y_of = |px: f64| -> f32 {
+                let norm = ((px - lo) / (hi - lo)).clamp(0.0, 1.0) as f32;
+                price_rect.bottom() - norm * price_rect.height()
+            };
+
+            // Horizontal price grid + right labels
+            for i in 0..=3 {
+                let frac = i as f32 / 3.0;
+                let y = price_rect.top() + frac * price_rect.height();
+                let val = hi - (hi - lo) * frac as f64;
+                painter.line_segment(
+                    [egui::pos2(price_rect.left(), y), egui::pos2(price_rect.right(), y)],
+                    Stroke::new(0.6_f32, Color32::from_rgba_unmultiplied(126, 122, 154, 34)),
+                );
+                painter.text(
+                    egui::pos2(price_rect.right() + 4.0, y),
+                    egui::Align2::LEFT_CENTER,
+                    format_price(val),
+                    egui::FontId::monospace(9.5),
+                    MUTED,
+                );
+            }
+
+            let step = price_rect.width() / show_n as f32;
+            let body_w = (step * 0.62).clamp(2.0, 9.0);
+            let mut ema_pts = Vec::with_capacity(show_n);
+
+            for (i, (c, &e)) in vis_candles.iter().zip(vis_ema.iter()).enumerate() {
+                let cx = price_rect.left() + (i as f32 + 0.5) * step;
+                let up = c.close >= c.open;
+                let col = if up { LONG_GREEN } else { SHORT_RED };
+
+                // Wick
+                painter.line_segment(
+                    [egui::pos2(cx, y_of(c.high)), egui::pos2(cx, y_of(c.low))],
+                    Stroke::new(1.0_f32, col),
+                );
+                // Body
+                let y_open = y_of(c.open);
+                let y_close = y_of(c.close);
+                let top = y_open.min(y_close);
+                let bot = y_open.max(y_close).max(top + 1.0);
+                painter.rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(cx - body_w * 0.5, top),
+                        egui::pos2(cx + body_w * 0.5, bot),
+                    ),
+                    1.0,
+                    col,
+                );
+
+                // Volume bar
+                if max_vol > 0.0 {
+                    let vh = ((c.volume / max_vol) as f32 * vol_rect.height()).max(1.0);
+                    let vcol = if up {
+                        Color32::from_rgba_unmultiplied(46, 189, 133, 95)
+                    } else {
+                        Color32::from_rgba_unmultiplied(246, 70, 93, 95)
+                    };
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(cx - body_w * 0.5, vol_rect.bottom() - vh),
+                            egui::pos2(cx + body_w * 0.5, vol_rect.bottom()),
+                        ),
+                        0.5,
+                        vcol,
+                    );
+                }
+
+                ema_pts.push(egui::pos2(cx, y_of(e)));
+            }
+
+            if ema_pts.len() >= 2 {
+                painter.add(egui::Shape::line(ema_pts, Stroke::new(1.3_f32, GOLD)));
+            }
+
+            // Live price horizontal indicator & tag
+            let last_close = vis_candles.last().map(|c| c.close).unwrap_or(live_price);
+            if last_close > 0.0 {
+                let ly = y_of(last_close);
+                let lcol = if change_pct >= 0.0 {
+                    LONG_GREEN
+                } else {
+                    SHORT_RED
+                };
+                painter.line_segment(
+                    [egui::pos2(price_rect.left(), ly), egui::pos2(price_rect.right(), ly)],
+                    Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(lcol.r(), lcol.g(), lcol.b(), 145)),
+                );
+                let tag_rect = egui::Rect::from_min_size(
+                    egui::pos2(price_rect.right() + 2.0, ly - 8.0),
+                    Vec2::new(right_axis_w - 4.0, 16.0),
+                );
+                painter.rect_filled(tag_rect, 3.0, lcol);
+                painter.text(
+                    tag_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format_price(last_close),
+                    egui::FontId::monospace(9.5),
+                    Color32::WHITE,
+                );
+            }
+
+            // Interactive hover crosshair + OHLCV readout
+            let mut header_info = format!(
+                "最新 {} · 24h {:+.2}%",
+                format_price(last_close),
+                change_pct
+            );
+            if let Some(pos) = resp.hover_pos().filter(|p| price_rect.contains(*p)) {
+                let idx = (((pos.x - price_rect.left()) / step).floor() as isize)
+                    .clamp(0, (show_n - 1) as isize) as usize;
+                let c = &vis_candles[idx];
+                let cx = price_rect.left() + (idx as f32 + 0.5) * step;
+                painter.line_segment(
+                    [egui::pos2(cx, price_rect.top()), egui::pos2(cx, vol_rect.bottom())],
+                    Stroke::new(0.8_f32, Color32::from_white_alpha(75)),
+                );
+                painter.line_segment(
+                    [egui::pos2(price_rect.left(), pos.y), egui::pos2(price_rect.right(), pos.y)],
+                    Stroke::new(0.8_f32, Color32::from_white_alpha(75)),
+                );
+                let bar_chg = if c.open > 0.0 {
+                    ((c.close - c.open) / c.open) * 100.0
+                } else {
+                    0.0
+                };
+                header_info = format!(
+                    "{}  开 {}  高 {}  低 {}  收 {} ({:+.2}%)",
+                    beijing_hm(c.open_time_ms),
+                    format_price(c.open),
+                    format_price(c.high),
+                    format_price(c.low),
+                    format_price(c.close),
+                    bar_chg
+                );
+            }
+            painter.text(
+                egui::pos2(price_rect.left() + 4.0, rect.top() + 3.0),
+                egui::Align2::LEFT_TOP,
+                header_info,
+                egui::FontId::monospace(10.0),
+                DIM,
+            );
         });
         action
     }
@@ -1320,6 +2162,11 @@ impl PaperSentinelPanel {
         live_price: f64,
         manual_proxy: Option<String>,
     ) {
+        if self.account_mode == AccountMode::Live {
+            self.render_live_order_ticket(ui, base_sym, live_price, manual_proxy);
+            return;
+        }
+
         let cash = self
             .summary
             .as_ref()
@@ -1383,7 +2230,7 @@ impl PaperSentinelPanel {
                 .corner_radius(6.0)
                 .sense(egui::Sense::hover());
             ui.add_sized(Vec2::new(third, 24.0), iso_btn)
-                .on_hover_text("逐仓保证金模式：单笔风险独立核算");
+                .on_hover_text("逐仓模式：每笔仓位保证金独立核算");
 
             egui::ComboBox::from_id_salt("simple_lev_cb")
                 .selected_text(
@@ -1418,12 +2265,13 @@ impl PaperSentinelPanel {
                         {
                             self.order_exchange = ex;
                             self.last_book_fetch = Instant::now() - Duration::from_secs(60);
+                            self.last_chart_fetch = Instant::now() - Duration::from_secs(60);
                         }
                     }
                 });
         });
 
-        // 3. Order Type Selector (市价单 / 限价单)
+        // 3. Order Type Selector
         if self.trade_mode == TradeMode::Open {
             egui::ComboBox::from_id_salt("simple_order_type_cb")
                 .selected_text(
@@ -1439,7 +2287,7 @@ impl PaperSentinelPanel {
                     if ui
                         .selectable_label(
                             self.order_type == OrderType::Market,
-                            "市价单 — 最快最简单，直接按盘口成交",
+                            "市价单 — 最简单，直接按当前盘口成交",
                         )
                         .clicked()
                     {
@@ -1448,7 +2296,7 @@ impl PaperSentinelPanel {
                     if ui
                         .selectable_label(
                             self.order_type == OrderType::Limit,
-                            "限价单 — 设定心仪价格等待成交",
+                            "限价单 — 设定价格等待市场触达成交",
                         )
                         .clicked()
                     {
@@ -1459,13 +2307,12 @@ impl PaperSentinelPanel {
                     }
                 });
 
-            // 4. Limit Price Row + [最优价] button (only shown in Limit mode!)
             if self.order_type == OrderType::Limit {
                 ui.horizontal(|ui| {
                     let bbo_w = 64.0;
                     let input_w = (ui.available_width() - bbo_w - 6.0).max(100.0);
                     ui.add_sized(
-                        Vec2::new(input_w, 32.0),
+                        Vec2::new(input_w, 30.0),
                         egui::TextEdit::singleline(&mut self.order_limit_price)
                             .hint_text("委托价格 (USDT)")
                             .vertical_align(egui::Align::Center),
@@ -1474,7 +2321,7 @@ impl PaperSentinelPanel {
                         .fill(FIELD_BG)
                         .stroke(Stroke::new(1.2_f32, INK))
                         .corner_radius(7.0);
-                    if ui.add_sized(Vec2::new(bbo_w, 32.0), best_btn).clicked() {
+                    if ui.add_sized(Vec2::new(bbo_w, 30.0), best_btn).clicked() {
                         let best = self
                             .orderbook
                             .as_ref()
@@ -1488,7 +2335,7 @@ impl PaperSentinelPanel {
             }
         }
 
-        // 5. Quantity / Amount Input + Unit Toggle (USDT / Coin)
+        // 4. Quantity / Amount Input + Unit Toggle
         let entry_ref = match (self.trade_mode, self.order_type) {
             (TradeMode::Open, OrderType::Limit) => self
                 .order_limit_price
@@ -1502,12 +2349,16 @@ impl PaperSentinelPanel {
         let max_open_usdt = (cash * 0.95 * self.order_leverage).max(0.0);
 
         ui.horizontal(|ui| {
-            let unit_w = 66.0;
+            let unit_w = 62.0;
             let input_w = (ui.available_width() - unit_w - 6.0).max(100.0);
             let hint = match (self.trade_mode, self.amount_unit) {
                 (TradeMode::Open, AmountUnit::Usdt) => {
                     if self.slider_pct > 0.005 {
-                        format!("约 {:.0} USDT ({:.0}%)", max_open_usdt * self.slider_pct as f64, self.slider_pct * 100.0)
+                        format!(
+                            "约 {:.0} USDT ({:.0}%)",
+                            max_open_usdt * self.slider_pct as f64,
+                            self.slider_pct * 100.0
+                        )
                     } else {
                         "下单金额 (USDT)".into()
                     }
@@ -1523,7 +2374,9 @@ impl PaperSentinelPanel {
                         format!("下单数量 ({base_sym})")
                     }
                 }
-                (TradeMode::Close, _) => format!("平仓比例 {:.0}%（留空按滑块）", self.slider_pct * 100.0),
+                (TradeMode::Close, _) => {
+                    format!("平仓比例 {:.0}%（留空按滑块）", self.slider_pct * 100.0)
+                }
             };
             let edit = ui.add_sized(
                 Vec2::new(input_w, 30.0),
@@ -1532,7 +2385,6 @@ impl PaperSentinelPanel {
                     .vertical_align(egui::Align::Center),
             );
             if edit.changed() && !self.amount_input.trim().is_empty() {
-                // Keep slider synced loosely if user types USDT amount
                 if let Ok(v) = self.amount_input.trim().parse::<f64>() {
                     if self.trade_mode == TradeMode::Open && max_open_usdt > 0.0 {
                         let usdt_v = match self.amount_unit {
@@ -1564,12 +2416,12 @@ impl PaperSentinelPanel {
             }
         });
 
-        // 6. Binance-style 5-diamond percentage slider (0% · 25% · 50% · 75% · 100%)
+        // 5. Binance-style 5-diamond slider
         if diamond_pct_slider(ui, &mut self.slider_pct) {
             self.amount_input.clear();
         }
 
-        // 7. Available Balance + Gold [+] Reset/Top-up button
+        // 6. Available balance + Gold [+] reset button
         ui.horizontal(|ui| {
             ui.label(RichText::new("可用").size(12.0).color(MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1584,13 +2436,14 @@ impl PaperSentinelPanel {
                 .corner_radius(9.0);
                 if ui
                     .add_sized(Vec2::new(18.0, 18.0), plus_btn)
-                    .on_hover_text("一键重置模拟账户资金为 $10,000 USDT")
+                    .on_hover_text("一键重置模拟资金为 $10,000 USDT")
                     .clicked()
                 {
                     if let Ok(eng) = PaperEngine::open(&self.db_path) {
                         match eng.reset_account(10_000.0) {
                             Ok(()) => {
-                                self.feedback = Some((true, "已重置模拟账户资金为 $10,000 USDT".into()));
+                                self.feedback =
+                                    Some((true, "已重新领取 $10,000 模拟资金".into()));
                                 self.dirty = true;
                                 self.symbols_dirty = true;
                             }
@@ -1607,25 +2460,20 @@ impl PaperSentinelPanel {
             });
         });
 
-        // 8. Optional TP/SL checkbox (hidden by default for zero-friction UX!)
+        // 7. Optional TP/SL
         if self.trade_mode == TradeMode::Open {
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.enable_tpsl, RichText::new("止盈/止损").size(12.0).color(DIM));
+                ui.checkbox(
+                    &mut self.enable_tpsl,
+                    RichText::new("止盈/止损").size(12.0).color(DIM),
+                );
                 if self.enable_tpsl && entry_ref > 0.0 {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button("做空 2R")
-                            .on_hover_text("按当前价自动填 +2% 止损 / -4% 止盈")
-                            .clicked()
-                        {
+                        if ui.small_button("做空 2R").clicked() {
                             self.order_sl = format_price(entry_ref * 1.02);
                             self.order_tp = format_price(entry_ref * 0.96);
                         }
-                        if ui
-                            .small_button("做多 2R")
-                            .on_hover_text("按当前价自动填 -2% 止损 / +4% 止盈")
-                            .clicked()
-                        {
+                        if ui.small_button("做多 2R").clicked() {
                             self.order_sl = format_price(entry_ref * 0.98);
                             self.order_tp = format_price(entry_ref * 1.04);
                         }
@@ -1635,13 +2483,13 @@ impl PaperSentinelPanel {
             if self.enable_tpsl {
                 ui.columns(2, |cols| {
                     cols[0].add_sized(
-                        Vec2::new(cols[0].available_width(), 28.0),
+                        Vec2::new(cols[0].available_width(), 26.0),
                         egui::TextEdit::singleline(&mut self.order_tp)
                             .hint_text("止盈价 TP")
                             .vertical_align(egui::Align::Center),
                     );
                     cols[1].add_sized(
-                        Vec2::new(cols[1].available_width(), 28.0),
+                        Vec2::new(cols[1].available_width(), 26.0),
                         egui::TextEdit::singleline(&mut self.order_sl)
                             .hint_text("止损价 SL")
                             .vertical_align(egui::Align::Center),
@@ -1650,7 +2498,6 @@ impl PaperSentinelPanel {
             }
         }
 
-        // Compute preview notional & required margin
         let order_notional = match self
             .amount_input
             .trim()
@@ -1666,9 +2513,6 @@ impl PaperSentinelPanel {
         };
         let req_margin = order_notional / self.order_leverage.max(1.0);
 
-        ui.add_space(2.0);
-
-        // 9. Big Green [开多 看涨] & Big Red [开空 看跌] Buttons (or Close buttons in Close mode)
         match self.trade_mode {
             TradeMode::Open => {
                 kv_line(ui, "可开", &format!("{max_open_usdt:.2} USDT"), INK);
@@ -1680,10 +2524,15 @@ impl PaperSentinelPanel {
                     LONG_GREEN,
                     !self.order_busy,
                 ) {
-                    self.submit_open_side(PositionSide::Long, live_price, cash, manual_proxy.clone());
+                    self.submit_open_side(
+                        PositionSide::Long,
+                        live_price,
+                        cash,
+                        manual_proxy.clone(),
+                    );
                 }
 
-                ui.add_space(4.0);
+                ui.add_space(3.0);
                 kv_line(ui, "可开", &format!("{max_open_usdt:.2} USDT"), INK);
                 kv_line(ui, "预计保证金", &format!("{req_margin:.2} USDT"), DIM);
                 if big_action_button(
@@ -1710,7 +2559,7 @@ impl PaperSentinelPanel {
                     self.submit_close_side(PositionSide::Long, live_price);
                 }
 
-                ui.add_space(6.0);
+                ui.add_space(5.0);
                 kv_line(ui, "可平空仓", &format!("{short_qty:.5} {base_sym}"), SHORT_RED);
                 if big_action_button(
                     ui,
@@ -1725,12 +2574,338 @@ impl PaperSentinelPanel {
         }
 
         if let Some((ok, ref msg)) = self.feedback {
-            ui.add_space(2.0);
             ui.label(
                 RichText::new(msg)
                     .size(11.5)
                     .color(if ok { LONG_GREEN } else { SHORT_RED }),
             );
+        }
+    }
+
+    fn render_live_order_ticket(
+        &mut self,
+        ui: &mut egui::Ui,
+        base_sym: &str,
+        live_price: f64,
+        manual_proxy: Option<String>,
+    ) {
+        let ex = self.order_exchange;
+
+        // Warning banner clearly distinguishing real money API mode
+        Frame::new()
+            .fill(Color32::from_rgba_premultiplied(54, 24, 14, 185))
+            .stroke(Stroke::new(1.0_f32, LIVE_ORANGE))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("实盘 API 模式 · {} 现货真钱交易", ex.label()))
+                            .size(11.5)
+                            .strong()
+                            .color(LIVE_ORANGE),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button(if self.balance_busy {
+                                "查询中…"
+                            } else {
+                                "刷新余额"
+                            })
+                            .clicked()
+                        {
+                            self.spawn_fetch_live_balance(manual_proxy.clone());
+                        }
+                    });
+                });
+            });
+
+        // Exchange selector row
+        ui.horizontal(|ui| {
+            let w = ui.available_width();
+            let half = ((w - 6.0) * 0.5).floor().max(80.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let spot_btn = egui::Button::new(RichText::new("现货实盘 (1x)").size(12.0).color(INK))
+                .fill(FIELD_BG)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .corner_radius(6.0)
+                .sense(egui::Sense::hover());
+            ui.add_sized(Vec2::new(half, 24.0), spot_btn);
+
+            egui::ComboBox::from_id_salt("live_ex_cb")
+                .selected_text(RichText::new(ex.label()).size(12.0).strong().color(INK))
+                .width(half)
+                .show_ui(ui, |ui| {
+                    for item in ExchangeKind::ALL {
+                        if ui
+                            .selectable_label(self.order_exchange == item, item.label())
+                            .clicked()
+                        {
+                            self.order_exchange = item;
+                            self.live_balance = None;
+                            self.pending_live_confirm = None;
+                            self.last_book_fetch = Instant::now() - Duration::from_secs(60);
+                            self.last_chart_fetch = Instant::now() - Duration::from_secs(60);
+                        }
+                    }
+                });
+        });
+
+        // Inline API setup prompt when current exchange keys aren't configured yet
+        if !self.exchange_keys.is_configured(ex) {
+            Self::show_full_width_subcard(ui, |ui| {
+                ui.label(
+                    RichText::new(format!("第一步：配置 {} API 密钥（仅存本机）", ex.label()))
+                        .size(12.5)
+                        .strong()
+                        .color(GOLD),
+                );
+                ui.label(
+                    RichText::new("在交易所官网创建具备「现货交易」权限的 API Key，填入下方保存并测试连接后即可实盘下单。")
+                        .size(11.0)
+                        .color(DIM),
+                );
+                self.render_exchange_key_fields(ui, ex);
+                ui.horizontal(|ui| {
+                    if ui.button("保存并测试连接").clicked() {
+                        match self.exchange_keys.save_default() {
+                            Ok(()) => self.spawn_fetch_live_balance(manual_proxy.clone()),
+                            Err(e) => self.feedback = Some((false, e)),
+                        }
+                    }
+                });
+            });
+            if let Some((ok, ref msg)) = self.feedback {
+                ui.label(
+                    RichText::new(msg)
+                        .size(11.5)
+                        .color(if ok { LONG_GREEN } else { SHORT_RED }),
+                );
+            }
+            return;
+        }
+
+        // Order type selector (Market / Limit)
+        egui::ComboBox::from_id_salt("live_order_type_cb")
+            .selected_text(
+                RichText::new(match self.order_type {
+                    OrderType::Market => "市价单（按当前交易所盘口成交）",
+                    OrderType::Limit => "限价单（挂单到交易所撮合）",
+                })
+                .size(12.0)
+                .color(INK),
+            )
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(self.order_type == OrderType::Market, "市价单")
+                    .clicked()
+                {
+                    self.order_type = OrderType::Market;
+                }
+                if ui
+                    .selectable_label(self.order_type == OrderType::Limit, "限价单")
+                    .clicked()
+                {
+                    self.order_type = OrderType::Limit;
+                    if self.order_limit_price.trim().is_empty() && live_price > 0.0 {
+                        self.order_limit_price = format_price(live_price);
+                    }
+                }
+            });
+
+        if self.order_type == OrderType::Limit {
+            ui.horizontal(|ui| {
+                let bbo_w = 64.0;
+                let input_w = (ui.available_width() - bbo_w - 6.0).max(100.0);
+                ui.add_sized(
+                    Vec2::new(input_w, 28.0),
+                    egui::TextEdit::singleline(&mut self.order_limit_price)
+                        .hint_text("委托价 (USDT)")
+                        .vertical_align(egui::Align::Center),
+                );
+                let best_btn = egui::Button::new(RichText::new("最优价").size(12.0).color(INK))
+                    .fill(FIELD_BG)
+                    .stroke(Stroke::new(1.0_f32, INK))
+                    .corner_radius(6.0);
+                if ui.add_sized(Vec2::new(bbo_w, 28.0), best_btn).clicked() {
+                    let best = self
+                        .orderbook
+                        .as_ref()
+                        .and_then(|b| b.best_bid().or_else(|| b.best_ask()))
+                        .unwrap_or(live_price);
+                    if best > 0.0 {
+                        self.order_limit_price = format_price(best);
+                    }
+                }
+            });
+        }
+
+        // Amount input + unit toggle
+        ui.horizontal(|ui| {
+            let unit_w = 62.0;
+            let input_w = (ui.available_width() - unit_w - 6.0).max(100.0);
+            let hint = match self.amount_unit {
+                AmountUnit::Usdt => "实盘金额 (USDT)".to_owned(),
+                AmountUnit::Coin => format!("实盘数量 ({base_sym})"),
+            };
+            ui.add_sized(
+                Vec2::new(input_w, 30.0),
+                egui::TextEdit::singleline(&mut self.amount_input)
+                    .hint_text(hint)
+                    .vertical_align(egui::Align::Center),
+            );
+            let unit_lbl = match self.amount_unit {
+                AmountUnit::Usdt => "USDT".to_owned(),
+                AmountUnit::Coin => base_sym.to_owned(),
+            };
+            let unit_btn = egui::Button::new(RichText::new(unit_lbl).size(12.0).strong().color(INK))
+                .fill(FIELD_BG)
+                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .corner_radius(7.0);
+            if ui.add_sized(Vec2::new(unit_w, 30.0), unit_btn).clicked() {
+                self.amount_unit = match self.amount_unit {
+                    AmountUnit::Usdt => AmountUnit::Coin,
+                    AmountUnit::Coin => AmountUnit::Usdt,
+                };
+                self.amount_input.clear();
+            }
+        });
+
+        if diamond_pct_slider(ui, &mut self.slider_pct) {
+            self.amount_input.clear();
+        }
+
+        let (avail_usdt, avail_base) = self
+            .live_balance
+            .as_ref()
+            .filter(|b| b.exchange == ex && b.base_symbol == base_sym)
+            .map(|b| (b.usdt_available, b.base_available))
+            .unwrap_or((0.0, 0.0));
+        kv_line(ui, "实盘可用 USDT", &format!("{avail_usdt:.2} USDT"), INK);
+        kv_line(
+            ui,
+            &format!("实盘可卖 {base_sym}"),
+            &format!("{avail_base:.5} {base_sym}"),
+            DIM,
+        );
+
+        // Live Buy / Sell buttons (step 1: prepares confirmation strip to prevent accidental clicks!)
+        if big_action_button(
+            ui,
+            if self.order_busy {
+                "实盘发送中…"
+            } else {
+                "实盘买入"
+            },
+            base_sym,
+            LONG_GREEN,
+            !self.order_busy,
+        ) {
+            self.prepare_live_order(OrderSide::Buy, live_price);
+        }
+        ui.add_space(4.0);
+        if big_action_button(
+            ui,
+            if self.order_busy {
+                "实盘发送中…"
+            } else {
+                "实盘卖出"
+            },
+            base_sym,
+            SHORT_RED,
+            !self.order_busy,
+        ) {
+            self.prepare_live_order(OrderSide::Sell, live_price);
+        }
+
+        // Step 2: Explicit confirmation card before hitting real exchange REST endpoint
+        if let Some(pending) = self.pending_live_confirm.clone() {
+            Frame::new()
+                .fill(Color32::from_rgba_premultiplied(58, 20, 26, 225))
+                .stroke(Stroke::new(1.2_f32, SHORT_RED))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let side_zh = if pending.req.side == OrderSide::Buy {
+                        "买入"
+                    } else {
+                        "卖出"
+                    };
+                    let type_zh = if pending.req.order_type == OrderType::Market {
+                        "市价"
+                    } else {
+                        "限价"
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "⚠ 二次确认：通过 {} {}实盘{side_zh} {:.5} {}（约 ${:.2} @ ${}）",
+                            pending.req.exchange.label(),
+                            type_zh,
+                            pending.req.quantity,
+                            pending.req.symbol,
+                            pending.est_usdt,
+                            format_price(pending.ref_price)
+                        ))
+                        .size(11.5)
+                        .strong()
+                        .color(INK),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(RichText::new("确认发出实盘委托").strong().color(GOLD))
+                            .clicked()
+                        {
+                            self.execute_confirmed_live_order(pending, manual_proxy.clone());
+                        }
+                        if ui.button("取消").clicked() {
+                            self.pending_live_confirm = None;
+                        }
+                    });
+                });
+        }
+
+        if let Some((ok, ref msg)) = self.feedback {
+            ui.label(
+                RichText::new(msg)
+                    .size(11.5)
+                    .color(if ok { LONG_GREEN } else { SHORT_RED }),
+            );
+        }
+    }
+
+    fn render_exchange_key_fields(&mut self, ui: &mut egui::Ui, ex: ExchangeKind) {
+        let entry = self.exchange_keys.entry_mut(ex);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("API Key").size(11.0).color(DIM));
+            ui.add(
+                egui::TextEdit::singleline(&mut entry.api_key)
+                    .password(true)
+                    .hint_text("粘贴交易所 API Key")
+                    .desired_width(ui.available_width()),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Secret  ").size(11.0).color(DIM));
+            ui.add(
+                egui::TextEdit::singleline(&mut entry.api_secret)
+                    .password(true)
+                    .hint_text("粘贴交易所 Secret Key")
+                    .desired_width(ui.available_width()),
+            );
+        });
+        if ex == ExchangeKind::Okx {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("口令    ").size(11.0).color(DIM));
+                ui.add(
+                    egui::TextEdit::singleline(&mut entry.passphrase)
+                        .password(true)
+                        .hint_text("OKX API Passphrase")
+                        .desired_width(ui.available_width()),
+                );
+            });
         }
     }
 
@@ -1771,7 +2946,7 @@ impl PaperSentinelPanel {
                     .take(levels)
                     .map(|l| (l.price, l.price * l.size))
                     .collect();
-                a.reverse(); // highest ask at top, best ask nearest mid price
+                a.reverse();
                 let bd: Vec<(f64, f64)> = b
                     .bids
                     .iter()
@@ -1791,20 +2966,25 @@ impl PaperSentinelPanel {
 
         let mut clicked_price: Option<f64> = None;
 
-        // Asks (Red)
         if asks.is_empty() {
             for _ in 0..levels {
                 orderbook_placeholder_row(ui, SHORT_RED);
             }
         } else {
             for &(px, vol_usdt) in &asks {
-                if orderbook_row(ui, px, vol_usdt, (vol_usdt / max_vol) as f32, SHORT_RED, SHORT_RED_BG) {
+                if orderbook_row(
+                    ui,
+                    px,
+                    vol_usdt,
+                    (vol_usdt / max_vol) as f32,
+                    SHORT_RED,
+                    SHORT_RED_BG,
+                ) {
                     clicked_price = Some(px);
                 }
             }
         }
 
-        // Center Last Price Banner
         ui.add_space(4.0);
         let mid_col = if change_pct >= 0.0 {
             LONG_GREEN
@@ -1817,7 +2997,7 @@ impl PaperSentinelPanel {
             "—".into()
         };
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new(&display_px).size(19.0).strong().color(mid_col));
+            ui.label(RichText::new(&display_px).size(18.5).strong().color(mid_col));
             if let Some(ref b) = self.orderbook {
                 if let (Some(bid), Some(ask)) = (b.best_bid(), b.best_ask()) {
                     ui.label(
@@ -1830,14 +3010,20 @@ impl PaperSentinelPanel {
         });
         ui.add_space(4.0);
 
-        // Bids (Green)
         if bids.is_empty() {
             for _ in 0..levels {
                 orderbook_placeholder_row(ui, LONG_GREEN);
             }
         } else {
             for &(px, vol_usdt) in &bids {
-                if orderbook_row(ui, px, vol_usdt, (vol_usdt / max_vol) as f32, LONG_GREEN, LONG_GREEN_BG) {
+                if orderbook_row(
+                    ui,
+                    px,
+                    vol_usdt,
+                    (vol_usdt / max_vol) as f32,
+                    LONG_GREEN,
+                    LONG_GREEN_BG,
+                ) {
                     clicked_price = Some(px);
                 }
             }
@@ -1848,8 +3034,7 @@ impl PaperSentinelPanel {
             self.order_limit_price = format_price(px);
         }
 
-        // Bid/Ask Imbalance Bar at bottom of orderbook
-        ui.add_space(6.0);
+        ui.add_space(5.0);
         let bid_sum: f64 = bids.iter().map(|(_, v)| *v).sum();
         let ask_sum: f64 = asks.iter().map(|(_, v)| *v).sum();
         let total = bid_sum + ask_sum;
@@ -1898,9 +3083,45 @@ impl PaperSentinelPanel {
     ) -> Option<PaperUiAction> {
         let mut action = None;
         Self::show_full_width_card(ui, |ui| {
-            // Binance-style underline tabs
+            if self.account_mode == AccountMode::Live {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("实盘委托记录 ({})", self.live_receipts.len()))
+                            .size(13.0)
+                            .strong()
+                            .color(LIVE_ORANGE),
+                    );
+                    ui.label(
+                        RichText::new("真实委托经二次确认后直接发往交易所")
+                            .size(11.0)
+                            .color(DIM),
+                    );
+                });
+                ui.separator();
+                if self.live_receipts.is_empty() {
+                    ui.label(
+                        RichText::new("暂无本次会话的实盘委托记录。上方填好 API Key 并确认下单后，这里会实时显示交易所返回的订单回执。")
+                            .size(11.5)
+                            .color(MUTED),
+                    );
+                } else {
+                    for r in &self.live_receipts {
+                        ui.label(
+                            RichText::new(&r.summary)
+                                .size(11.5)
+                                .color(if r.side == OrderSide::Buy {
+                                    LONG_GREEN
+                                } else {
+                                    SHORT_RED
+                                }),
+                        );
+                    }
+                }
+                return;
+            }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 18.0;
+                let total_hist = self.trades.len();
                 for (tab, label) in [
                     (
                         BottomSubTab::Positions,
@@ -1918,10 +3139,7 @@ impl PaperSentinelPanel {
                             "交易机器人".to_owned()
                         },
                     ),
-                    (
-                        BottomSubTab::Trades,
-                        format!("历史成交 ({})", self.trades.len()),
-                    ),
+                    (BottomSubTab::Trades, format!("成交记录 ({total_hist})")),
                 ] {
                     let active = self.bottom_tab == tab;
                     let resp = ui.add(
@@ -1963,9 +3181,11 @@ impl PaperSentinelPanel {
                             if ui
                                 .add_enabled(
                                     !self.positions.is_empty(),
-                                    egui::Button::new(RichText::new("一键平仓").size(11.5).color(INK))
-                                        .fill(FIELD_BG)
-                                        .corner_radius(6.0),
+                                    egui::Button::new(
+                                        RichText::new("一键平仓").size(11.5).color(INK),
+                                    )
+                                    .fill(FIELD_BG)
+                                    .corner_radius(6.0),
                                 )
                                 .clicked()
                             {
@@ -1983,13 +3203,15 @@ impl PaperSentinelPanel {
 
                     if visible.is_empty() {
                         ui.vertical_centered(|ui| {
-                            ui.add_space(10.0);
+                            ui.add_space(8.0);
                             ui.label(
-                                RichText::new("暂无持仓 — 拖动上方滑块，点「开多」或「开空」即可 1 秒开仓")
-                                    .size(12.0)
-                                    .color(MUTED),
+                                RichText::new(
+                                    "暂无模拟持仓 — 看上方 K 线，拖滑块点「开多」或「开空」即可 1 秒开单",
+                                )
+                                .size(12.0)
+                                .color(MUTED),
                             );
-                            ui.add_space(10.0);
+                            ui.add_space(8.0);
                         });
                     } else {
                         for pos in visible {
@@ -2040,14 +3262,19 @@ impl PaperSentinelPanel {
                                             );
                                         });
 
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{upnl:+.2} USDT ({roe:+.2}%)"))
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{upnl:+.2} USDT ({roe:+.2}%)"
+                                                ))
                                                 .size(13.5)
                                                 .strong()
                                                 .color(pnl_col),
-                                        );
-                                    });
+                                            );
+                                        },
+                                    );
                                 });
 
                                 ui.columns(3, |cols| {
@@ -2215,8 +3442,28 @@ impl PaperSentinelPanel {
                     }
                 }
                 BottomSubTab::Trades => {
+                    if !self.live_receipts.is_empty() {
+                        ui.label(
+                            RichText::new("本次会话实盘 API 委托回执")
+                                .size(11.5)
+                                .strong()
+                                .color(LIVE_ORANGE),
+                        );
+                        for r in &self.live_receipts {
+                            ui.label(
+                                RichText::new(&r.summary)
+                                    .size(11.5)
+                                    .color(if r.side == OrderSide::Buy {
+                                        LONG_GREEN
+                                    } else {
+                                        SHORT_RED
+                                    }),
+                            );
+                        }
+                        ui.separator();
+                    }
                     if self.trades.is_empty() {
-                        ui.label(RichText::new("暂无成交记录").size(12.0).color(MUTED));
+                        ui.label(RichText::new("暂无模拟成交记录").size(12.0).color(MUTED));
                     } else {
                         for t in self.trades.iter().take(15) {
                             let rpnl = clean_zero(t.realized_pnl);
@@ -2306,7 +3553,9 @@ impl PaperSentinelPanel {
             } else if ui
                 .add_enabled(
                     !self.sentinel_once_busy,
-                    egui::Button::new(RichText::new("启动 24/7 机器人").color(LONG_GREEN).strong()),
+                    egui::Button::new(
+                        RichText::new("启动 24/7 机器人").color(LONG_GREEN).strong(),
+                    ),
                 )
                 .clicked()
             {
@@ -2367,6 +3616,11 @@ impl PaperSentinelPanel {
         }
 
         ui.label(
+            RichText::new(format!("AI 学习闭环：{}", self.ai_digest_badge))
+                .size(11.0)
+                .color(ACCENT_CYAN),
+        );
+        ui.label(
             RichText::new(format!("最新巡检：{}", self.last_cycle_summary))
                 .size(11.0)
                 .color(DIM),
@@ -2418,37 +3672,159 @@ impl PaperSentinelPanel {
         action
     }
 
-    fn render_advanced_drawer(&mut self, ui: &mut egui::Ui, base_sym: &str, live_price: f64) {
+    /// Plain-language Settings & Guide drawer explaining WHAT each tool is, HOW to use it,
+    /// and WHAT happens after using it.
+    fn render_guide_and_settings_drawer(
+        &mut self,
+        ui: &mut egui::Ui,
+        base_sym: &str,
+        live_price: f64,
+        manual_proxy: Option<String>,
+    ) {
         Self::show_full_width_card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("进阶工具：资金曲线 · 风控参数 · 交易所签名演练")
-                        .size(13.0)
-                        .strong()
-                        .color(ACCENT_LAVENDER),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("重置 $10k").clicked() {
-                        if let Ok(eng) = PaperEngine::open(&self.db_path) {
-                            if eng.reset_account(10_000.0).is_ok() {
-                                self.feedback = Some((true, "模拟账户已重置为 $10,000".into()));
-                                self.dirty = true;
-                                self.symbols_dirty = true;
+            if self.account_mode == AccountMode::Paper {
+                // Card 1: Plain-language Profit Curve
+                Self::show_full_width_subcard(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("1. 模拟收益走势（自动记录盈亏）")
+                                .size(13.0)
+                                .strong()
+                                .color(INK),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("重新领 $10,000 模拟金").clicked() {
+                                if let Ok(eng) = PaperEngine::open(&self.db_path) {
+                                    if eng.reset_account(10_000.0).is_ok() {
+                                        self.feedback =
+                                            Some((true, "已重新领取 $10,000 模拟资金".into()));
+                                        self.dirty = true;
+                                        self.symbols_dirty = true;
+                                    }
+                                }
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new("是什么：记录你的模拟账户赚了还是亏了，并自动喂给 AI 用来提升技术分析准确率。怎么用：正常模拟下单即可自动画线，亏光了点右侧按钮随时免费重置。")
+                            .size(11.0)
+                            .color(DIM),
+                    );
+                    ui.label(
+                        RichText::new(format!("AI 学习闭环：{}", self.ai_digest_badge))
+                            .size(11.0)
+                            .color(ACCENT_CYAN),
+                    );
+                    if let Some(ref sum) = self.summary {
+                        self.render_equity_curve(ui, sum.account.initial_capital);
+                    }
+                });
+
+                // Card 2: Plain-language Bot Safety Guardrails
+                Self::show_full_width_subcard(ui, |ui| {
+                    ui.label(
+                        RichText::new("2. AI 机器人防亏保护伞（仅在开启「交易机器人」时生效）")
+                            .size(13.0)
+                            .strong()
+                            .color(INK),
+                    );
+                    ui.label(
+                        RichText::new("怎么用：设好下面 3 条红线并点「保存保护伞」。用了后会怎样：机器人每笔下单都会按单笔风险自动算仓，一旦账户回撤或当天亏损碰到红线，机器人会立刻自动停手不再开新单。")
+                            .size(11.0)
+                            .color(DIM),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("单笔最多亏");
+                        ui.add(
+                            egui::DragValue::new(&mut self.risk_cfg.max_risk_per_trade_pct)
+                                .speed(0.1)
+                                .range(0.1..=10.0)
+                                .suffix("%"),
+                        );
+                        ui.label("累计回撤停手线");
+                        ui.add(
+                            egui::DragValue::new(&mut self.risk_cfg.max_drawdown_pct)
+                                .speed(0.5)
+                                .range(1.0..=50.0)
+                                .suffix("%"),
+                        );
+                        ui.label("今日亏损停手线");
+                        ui.add(
+                            egui::DragValue::new(&mut self.risk_cfg.daily_loss_limit_pct)
+                                .speed(0.5)
+                                .range(0.5..=30.0)
+                                .suffix("%"),
+                        );
+                        ui.checkbox(&mut self.risk_cfg.require_stop_loss, "机器人必须带止损");
+                        if ui.small_button("保存保护伞").clicked() {
+                            if let Ok(eng) = PaperEngine::open(&self.db_path) {
+                                if eng.save_risk_config(&self.risk_cfg).is_ok() {
+                                    self.risk_cfg = self.risk_cfg.sanitized();
+                                    self.feedback =
+                                        Some((true, "机器人保护伞已保存，下次自动巡检立即生效".into()));
+                                }
                             }
                         }
+                    });
+                });
+                return;
+            }
+
+            // Live Mode Card: Plain-language Live Exchange API Setup & Dry-Run Check
+            Self::show_full_width_subcard(ui, |ui| {
+                ui.label(
+                    RichText::new("实盘交易所 API 连接与免费安全测试")
+                        .size(13.0)
+                        .strong()
+                        .color(LIVE_ORANGE),
+                );
+                ui.label(
+                    RichText::new("是什么：用来对接你的 Binance / OKX / Gate.io 真实账户（密钥只保存在你这台电脑，不会上传）。怎么用：选交易所填入 API Key 与 Secret → 先点「保存并测试连接/查余额」确认账号联通 → 下方下单前会有二次确认。")
+                        .size(11.0)
+                        .color(DIM),
+                );
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("配置交易所：").size(11.5).color(DIM));
+                    for item in ExchangeKind::ALL {
+                        let ok_mark = if self.exchange_keys.is_configured(item) {
+                            " ✓"
+                        } else {
+                            ""
+                        };
+                        if ui
+                            .selectable_label(
+                                self.order_exchange == item,
+                                format!("{}{ok_mark}", item.label()),
+                            )
+                            .clicked()
+                        {
+                            self.order_exchange = item;
+                        }
                     }
-                    if ui.small_button("Dry-Run 签名演练").clicked() {
-                        let creds = ExchangeCredentials::from_env(self.order_exchange)
-                            .unwrap_or_else(|| {
-                                ExchangeCredentials::new(
-                                    "DEMO_KEY_ENV_UNSET",
-                                    "DEMO_SECRET_ENV_UNSET",
-                                    (self.order_exchange == ExchangeKind::Okx)
-                                        .then(|| "DEMO_PASS".into()),
-                                )
-                            });
+                });
+                let ex = self.order_exchange;
+                self.render_exchange_key_fields(ui, ex);
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("保存并测试连接/查余额").clicked() {
+                        match self.exchange_keys.save_default() {
+                            Ok(()) => self.spawn_fetch_live_balance(manual_proxy.clone()),
+                            Err(e) => self.feedback = Some((false, e)),
+                        }
+                    }
+                    if ui
+                        .button("仅测下单签名（不花钱）")
+                        .on_hover_text("在本地按交易所加密规则生成一次测试报文，确认格式正确且不会真的下单")
+                        .clicked()
+                    {
+                        let creds = self.exchange_keys.credentials(ex).unwrap_or_else(|| {
+                            ExchangeCredentials::new(
+                                "DEMO_KEY",
+                                "DEMO_SECRET",
+                                (ex == ExchangeKind::Okx).then(|| "DEMO_PASS".into()),
+                            )
+                        });
                         let req = OrderRequest {
-                            exchange: self.order_exchange,
+                            exchange: ex,
                             symbol: base_sym.to_owned(),
                             side: OrderSide::Buy,
                             order_type: OrderType::Limit,
@@ -2457,70 +3833,37 @@ impl PaperSentinelPanel {
                             time_in_force: TimeInForce::Gtc,
                             reduce_only: false,
                             client_order_id: Some(format!(
-                                "vd-dry-{}",
+                                "vd-check-{}",
                                 chrono::Utc::now().timestamp()
                             )),
                         };
-                        if let Ok(signed) = build_signed_order_request(
+                        match build_signed_order_request(
                             &req,
                             &creds,
                             chrono::Utc::now().timestamp_millis(),
                             true,
                         ) {
-                            self.dry_run_preview =
-                                serde_json::to_string_pretty(&signed.redacted()).ok();
+                            Ok(signed) => {
+                                self.dry_run_preview =
+                                    serde_json::to_string_pretty(&signed.redacted()).ok();
+                                self.feedback = Some((
+                                    true,
+                                    format!("{} 下单签名测试通过（未发送实盘、未扣费）", ex.label()),
+                                ));
+                            }
+                            Err(e) => self.feedback = Some((false, e)),
                         }
                     }
                 });
-            });
 
-            if let Some(ref sum) = self.summary {
-                self.render_equity_curve(ui, sum.account.initial_capital);
-            }
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("机器人风控:").size(11.5).color(DIM));
-                ui.label("单笔风险%");
-                ui.add(
-                    egui::DragValue::new(&mut self.risk_cfg.max_risk_per_trade_pct)
-                        .speed(0.1)
-                        .range(0.1..=10.0)
-                        .suffix("%"),
-                );
-                ui.label("最大回撤%");
-                ui.add(
-                    egui::DragValue::new(&mut self.risk_cfg.max_drawdown_pct)
-                        .speed(0.5)
-                        .range(1.0..=50.0)
-                        .suffix("%"),
-                );
-                ui.label("日亏熔断%");
-                ui.add(
-                    egui::DragValue::new(&mut self.risk_cfg.daily_loss_limit_pct)
-                        .speed(0.5)
-                        .range(0.5..=30.0)
-                        .suffix("%"),
-                );
-                ui.checkbox(&mut self.risk_cfg.require_stop_loss, "机器人强制止损");
-                if ui.small_button("保存风控").clicked() {
-                    if let Ok(eng) = PaperEngine::open(&self.db_path) {
-                        if eng.save_risk_config(&self.risk_cfg).is_ok() {
-                            self.risk_cfg = self.risk_cfg.sanitized();
-                            self.feedback = Some((true, "风控参数已保存（与 CLI 哨兵共享）".into()));
-                        }
-                    }
-                }
-            });
-
-            if let Some(ref preview) = self.dry_run_preview.clone() {
-                Self::show_full_width_subcard(ui, |ui| {
+                if let Some(ref preview) = self.dry_run_preview.clone() {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("签名演练报文（仅 Dry-Run，不发实盘）")
-                                .size(11.0)
+                            RichText::new("安全测试结果（密钥已打码，未发往交易所）")
+                                .size(10.5)
                                 .color(ACCENT_LAVENDER),
                         );
-                        if ui.small_button("关闭").clicked() {
+                        if ui.small_button("收起").clicked() {
                             self.dry_run_preview = None;
                         }
                     });
@@ -2531,13 +3874,13 @@ impl PaperSentinelPanel {
                             .desired_width(f32::INFINITY)
                             .interactive(false),
                     );
-                });
-            }
+                }
+            });
         });
     }
 
     fn render_equity_curve(&self, ui: &mut egui::Ui, initial_capital: f64) {
-        let desired = Vec2::new(ui.available_width(), 82.0);
+        let desired = Vec2::new(ui.available_width(), 76.0);
         let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
         let painter = ui.painter_at(rect);
         painter.rect(
@@ -2553,7 +3896,7 @@ impl PaperSentinelPanel {
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "模拟资金曲线（首次成交后自动绘制）",
+                "完成首笔模拟成交后，这里会自动画出你的收益曲线",
                 egui::FontId::proportional(11.0),
                 MUTED,
             );
@@ -2601,7 +3944,7 @@ impl PaperSentinelPanel {
         painter.text(
             egui::pos2(inner.left() + 2.0, rect.top() + 3.0),
             egui::Align2::LEFT_TOP,
-            format!("峰值 ${max_eq:.2} · 谷值 ${min_eq:.2}"),
+            format!("最高 ${max_eq:.2} · 最低 ${min_eq:.2}"),
             egui::FontId::proportional(10.0),
             DIM,
         );
@@ -2609,10 +3952,9 @@ impl PaperSentinelPanel {
 }
 
 /// Renders the Binance-style 5-diamond slider (`0%`, `25%`, `50%`, `75%`, `100%`).
-/// Returns `true` when the user drags or clicks a node.
 fn diamond_pct_slider(ui: &mut egui::Ui, pct: &mut f32) -> bool {
     let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), egui::Sense::click_and_drag());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), egui::Sense::click_and_drag());
     let pad = 9.0;
     let left = rect.left() + pad;
     let right = (rect.right() - pad).max(left + 10.0);
@@ -2622,7 +3964,6 @@ fn diamond_pct_slider(ui: &mut egui::Ui, pct: &mut f32) -> bool {
     if (resp.clicked() || resp.dragged()) && resp.interact_pointer_pos().is_some() {
         let px = resp.interact_pointer_pos().unwrap().x;
         let mut next = ((px - left) / (right - left)).clamp(0.0, 1.0);
-        // Gentle magnetic snap to 0%, 25%, 50%, 75%, 100%
         for snap in [0.0_f32, 0.25, 0.50, 0.75, 1.0] {
             if (next - snap).abs() < 0.045 {
                 next = snap;
@@ -2637,22 +3978,19 @@ fn diamond_pct_slider(ui: &mut egui::Ui, pct: &mut f32) -> bool {
 
     let painter = ui.painter();
     let knob_x = left + (right - left) * pct.clamp(0.0, 1.0);
-    // Track background
     painter.line_segment(
         [egui::pos2(left, cy), egui::pos2(right, cy)],
         Stroke::new(2.0_f32, Color32::from_rgb(66, 62, 82)),
     );
-    // Active filled track
     painter.line_segment(
         [egui::pos2(left, cy), egui::pos2(knob_x, cy)],
         Stroke::new(2.2_f32, INK),
     );
 
-    // 5 diamond stop nodes
     for step in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
         let x = left + (right - left) * step;
         let passed = *pct + 0.001 >= step;
-        let r = 4.2;
+        let r = 4.0;
         let pts = vec![
             egui::pos2(x, cy - r),
             egui::pos2(x + r, cy),
@@ -2673,8 +4011,7 @@ fn diamond_pct_slider(ui: &mut egui::Ui, pct: &mut f32) -> bool {
         ));
     }
 
-    // Active larger diamond handle
-    let hr = 6.2;
+    let hr = 5.8;
     let handle_pts = vec![
         egui::pos2(knob_x, cy - hr),
         egui::pos2(knob_x + hr, cy),
@@ -2687,7 +4024,6 @@ fn diamond_pct_slider(ui: &mut egui::Ui, pct: &mut f32) -> bool {
         Stroke::new(2.0_f32, INK),
     ));
 
-    // Tiny % labels at ends & active
     painter.text(
         egui::pos2(left, rect.bottom() - 1.0),
         egui::Align2::LEFT_BOTTOM,
@@ -2940,12 +4276,12 @@ fn describe_tick_event(ev: &TickEvent) -> (bool, String, PaperNotification) {
             )
         }
         TickEvent::CircuitBreakerTripped { reason } => {
-            let msg = format!("风控熔断已触发：{reason}");
+            let msg = format!("保护伞已触发停手：{reason}");
             (
                 false,
                 msg.clone(),
                 PaperNotification {
-                    title: "虚拟日记 · 模拟盘熔断".into(),
+                    title: "虚拟日记 · 机器人保护伞触发".into(),
                     subtitle: "已暂停自动开仓".into(),
                     body: msg,
                     sound: true,
@@ -2960,6 +4296,16 @@ fn beijing_hms(stamp_ms: i64) -> String {
         .map(|t| {
             t.with_timezone(&FixedOffset::east_opt(28_800).unwrap())
                 .format("%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+fn beijing_hm(stamp_ms: i64) -> String {
+    DateTime::from_timestamp_millis(stamp_ms)
+        .map(|t| {
+            t.with_timezone(&FixedOffset::east_opt(28_800).unwrap())
+                .format("%m-%d %H:%M")
                 .to_string()
         })
         .unwrap_or_default()

@@ -387,6 +387,124 @@ impl ExchangeCredentials {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ExchangeKeyEntry {
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub api_secret: String,
+    #[serde(default)]
+    pub passphrase: String,
+}
+
+impl Drop for ExchangeKeyEntry {
+    fn drop(&mut self) {
+        self.api_key.clear();
+        self.api_secret.clear();
+        self.passphrase.clear();
+    }
+}
+
+/// Local exchange API credentials store saved under `default_exchange_keys_path()` (0600 on Unix).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ExchangeKeyStore {
+    #[serde(default)]
+    pub binance: ExchangeKeyEntry,
+    #[serde(default)]
+    pub okx: ExchangeKeyEntry,
+    #[serde(default)]
+    pub gate: ExchangeKeyEntry,
+}
+
+impl ExchangeKeyStore {
+    pub fn load_default() -> Self {
+        let path = crate::default_exchange_keys_path();
+        let mut store: Self = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        // Fall back to environment variables for any exchange not yet saved locally.
+        for ex in ExchangeKind::ALL {
+            let entry = store.entry_mut(ex);
+            if entry.api_key.trim().is_empty() || entry.api_secret.trim().is_empty() {
+                if let Some(env_c) = ExchangeCredentials::from_env(ex) {
+                    entry.api_key = env_c.api_key.clone();
+                    entry.api_secret = env_c.api_secret.clone();
+                    entry.passphrase = env_c.passphrase.clone().unwrap_or_default();
+                }
+            }
+        }
+        store
+    }
+
+    pub fn save_default(&self) -> Result<(), String> {
+        let path = crate::default_exchange_keys_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建密钥目录失败: {e}"))?;
+        }
+        let body = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(&path, body).map_err(|e| format!("保存交易所 API 密钥失败: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    pub fn entry(&self, exchange: ExchangeKind) -> &ExchangeKeyEntry {
+        match exchange {
+            ExchangeKind::Binance => &self.binance,
+            ExchangeKind::Okx => &self.okx,
+            ExchangeKind::Gate => &self.gate,
+        }
+    }
+
+    pub fn entry_mut(&mut self, exchange: ExchangeKind) -> &mut ExchangeKeyEntry {
+        match exchange {
+            ExchangeKind::Binance => &mut self.binance,
+            ExchangeKind::Okx => &mut self.okx,
+            ExchangeKind::Gate => &mut self.gate,
+        }
+    }
+
+    pub fn credentials(&self, exchange: ExchangeKind) -> Option<ExchangeCredentials> {
+        let e = self.entry(exchange);
+        let c = ExchangeCredentials::new(
+            &e.api_key,
+            &e.api_secret,
+            (!e.passphrase.trim().is_empty()).then(|| e.passphrase.clone()),
+        );
+        c.is_valid(exchange).then_some(c)
+    }
+
+    pub fn is_configured(&self, exchange: ExchangeKind) -> bool {
+        self.credentials(exchange).is_some()
+    }
+}
+
+/// Real-time spot account balance snapshot returned by the exchange private API.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveBalance {
+    pub exchange: ExchangeKind,
+    pub base_symbol: String,
+    pub usdt_available: f64,
+    pub base_available: f64,
+    pub updated_ms: i64,
+}
+
+/// Parsed receipt returned after submitting a real order to Binance / OKX / Gate.io.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveOrderReceipt {
+    pub exchange: ExchangeKind,
+    pub order_id: String,
+    pub status: String,
+    pub symbol: String,
+    pub side: OrderSide,
+    pub summary: String,
+    pub raw_body: Value,
+}
+
 /// Complete HTTP request with cryptographic exchange signature attached.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedRequest {
@@ -624,6 +742,8 @@ fn sign_okx_order(
     });
     if req.order_type == OrderType::Limit {
         payload["px"] = json!(fmt_decimal(req.price.unwrap_or(0.0)));
+    } else {
+        payload["tgtCcy"] = json!("base_ccy");
     }
     if req.reduce_only {
         payload["reduceOnly"] = json!(true);
@@ -670,6 +790,17 @@ fn sign_gate_order(
     let ts_sec = (timestamp_ms / 1000).to_string();
     let full_path = "/api/v4/spot/orders";
 
+    // Gate.io spot market BUY requires `amount` in quote currency (USDT),
+    // while market SELL and limit orders take base currency quantity.
+    let gate_amount = if req.order_type == OrderType::Market && req.side == OrderSide::Buy {
+        req.price
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .map(|p| req.quantity * p)
+            .unwrap_or(req.quantity)
+    } else {
+        req.quantity
+    };
+
     let mut payload = json!({
         "currency_pair": currency_pair,
         "type": match req.order_type {
@@ -678,7 +809,7 @@ fn sign_gate_order(
         },
         "account": "spot",
         "side": req.side.as_lower(),
-        "amount": fmt_decimal(req.quantity),
+        "amount": fmt_decimal(gate_amount),
         "time_in_force": match req.order_type {
             OrderType::Market => "ioc",
             OrderType::Limit => req.time_in_force.as_lower(),
@@ -970,6 +1101,302 @@ impl ExchangeClient {
                 ))
             }
             Err(e) => Err(format!("{} 实盘下单网络异常: {e}", signed.exchange.label())),
+        }
+    }
+
+    /// Sends a real exchange order after explicit interactive confirmation in the desktop UI.
+    /// When `user_confirmed_live == false`, returns a Dry-Run signed preview without sending.
+    pub fn place_order_confirmed(
+        &self,
+        req: &OrderRequest,
+        creds: &ExchangeCredentials,
+        user_confirmed_live: bool,
+    ) -> Result<LiveOrderReceipt, String> {
+        let now_ms = Utc::now().timestamp_millis();
+        if !user_confirmed_live {
+            let signed = build_signed_order_request(req, creds, now_ms, true)?;
+            return Ok(LiveOrderReceipt {
+                exchange: signed.exchange,
+                order_id: "DRY-RUN".into(),
+                status: "DRY_RUN".into(),
+                symbol: normalize_pair(&req.symbol).0,
+                side: req.side,
+                summary: format!("{} 签名校验通过（未发送实盘）", signed.exchange.label()),
+                raw_body: serde_json::to_value(signed.redacted()).unwrap_or_else(|_| json!({})),
+            });
+        }
+        let signed = build_signed_order_request(req, creds, now_ms, false)?;
+        let (status, body) = self.execute_signed(&signed)?;
+        parse_live_order_receipt(signed.exchange, req, status, body)
+    }
+
+    /// Queries the user's real available USDT and target base asset balances on the exchange.
+    /// Also acts as a live API connectivity & signature health check.
+    pub fn fetch_live_balance(
+        &self,
+        exchange: ExchangeKind,
+        symbol: &str,
+        creds: &ExchangeCredentials,
+    ) -> Result<LiveBalance, String> {
+        if !creds.is_valid(exchange) {
+            return Err(format!(
+                "{} API 凭证不完整，请先填写 API Key / Secret{}",
+                exchange.label(),
+                if exchange == ExchangeKind::Okx {
+                    " / Passphrase"
+                } else {
+                    ""
+                }
+            ));
+        }
+        let base = normalize_pair(symbol).0;
+        let now_ms = Utc::now().timestamp_millis();
+        let signed = match exchange {
+            ExchangeKind::Binance => {
+                let query = format!("recvWindow=5000&timestamp={now_ms}");
+                let sig = hex::encode(hmac_sha256_bytes(&creds.api_secret, &query));
+                let mut headers = BTreeMap::new();
+                headers.insert("X-MBX-APIKEY".into(), creds.api_key.clone());
+                SignedRequest {
+                    exchange,
+                    method: "GET".into(),
+                    url: format!("{BINANCE_TRADE_HOST}/api/v3/account?{query}&signature={sig}"),
+                    headers,
+                    body: String::new(),
+                    dry_run: false,
+                }
+            }
+            ExchangeKind::Okx => {
+                let ts_iso = DateTime::<Utc>::from_timestamp_millis(now_ms)
+                    .unwrap_or_else(Utc::now)
+                    .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                    .to_string();
+                let path = "/api/v5/account/balance";
+                let prehash = format!("{ts_iso}GET{path}");
+                let sign = BASE64.encode(hmac_sha256_bytes(&creds.api_secret, &prehash));
+                let mut headers = BTreeMap::new();
+                headers.insert("OK-ACCESS-KEY".into(), creds.api_key.clone());
+                headers.insert("OK-ACCESS-SIGN".into(), sign);
+                headers.insert("OK-ACCESS-TIMESTAMP".into(), ts_iso);
+                headers.insert(
+                    "OK-ACCESS-PASSPHRASE".into(),
+                    creds.passphrase.clone().unwrap_or_default(),
+                );
+                SignedRequest {
+                    exchange,
+                    method: "GET".into(),
+                    url: format!("{}{path}", OKX_HOSTS[0]),
+                    headers,
+                    body: String::new(),
+                    dry_run: false,
+                }
+            }
+            ExchangeKind::Gate => {
+                let ts_sec = (now_ms / 1000).to_string();
+                let full_path = "/api/v4/spot/accounts";
+                let empty_hash = sha512_hex("");
+                let sign_payload = format!("GET\n{full_path}\n\n{empty_hash}\n{ts_sec}");
+                let sign = hmac_sha512_hex(&creds.api_secret, &sign_payload);
+                let mut headers = BTreeMap::new();
+                headers.insert("KEY".into(), creds.api_key.clone());
+                headers.insert("Timestamp".into(), ts_sec);
+                headers.insert("SIGN".into(), sign);
+                headers.insert("Accept".into(), "application/json".into());
+                SignedRequest {
+                    exchange,
+                    method: "GET".into(),
+                    url: format!("{GATE_HOST}{full_path}"),
+                    headers,
+                    body: String::new(),
+                    dry_run: false,
+                }
+            }
+        };
+        let (_, body) = self.execute_signed(&signed)?;
+        let (usdt_available, base_available) = match exchange {
+            ExchangeKind::Binance => parse_binance_balance(&body, &base)?,
+            ExchangeKind::Okx => parse_okx_balance(&body, &base)?,
+            ExchangeKind::Gate => parse_gate_balance(&body, &base)?,
+        };
+        Ok(LiveBalance {
+            exchange,
+            base_symbol: base,
+            usdt_available,
+            base_available,
+            updated_ms: now_ms,
+        })
+    }
+
+    fn execute_signed(&self, signed: &SignedRequest) -> Result<(u16, Value), String> {
+        let mut http_req = self.agent.request(&signed.method, &signed.url);
+        for (k, v) in &signed.headers {
+            http_req = http_req.set(k, v);
+        }
+        let response = if signed.body.is_empty() {
+            http_req.call()
+        } else {
+            http_req.send_string(&signed.body)
+        };
+        match response {
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.into_json::<Value>().unwrap_or_else(|_| json!({}));
+                Ok((status, body))
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let text = resp.into_string().unwrap_or_default();
+                let short: String = text.chars().take(240).collect();
+                Err(format!(
+                    "{} API 返回错误 (HTTP {code}): {short}",
+                    signed.exchange.label()
+                ))
+            }
+            Err(e) => Err(format!("{} API 网络请求失败: {e}", signed.exchange.label())),
+        }
+    }
+}
+
+pub fn parse_binance_balance(val: &Value, base_symbol: &str) -> Result<(f64, f64), String> {
+    let balances = val["balances"]
+        .as_array()
+        .ok_or_else(|| "Binance 账户响应缺少 balances（请确认 API 权限与服务器时间）".to_owned())?;
+    let mut usdt = 0.0;
+    let mut base = 0.0;
+    for row in balances {
+        let asset = row["asset"].as_str().unwrap_or_default();
+        let free = parse_num(&row["free"]).unwrap_or(0.0);
+        if asset.eq_ignore_ascii_case("USDT") {
+            usdt = free;
+        } else if asset.eq_ignore_ascii_case(base_symbol) {
+            base = free;
+        }
+    }
+    Ok((usdt, base))
+}
+
+pub fn parse_okx_balance(val: &Value, base_symbol: &str) -> Result<(f64, f64), String> {
+    if let Some(code) = val["code"].as_str() {
+        if code != "0" {
+            let msg = val["msg"].as_str().unwrap_or("未知错误");
+            return Err(format!("OKX API 拒绝 (code={code}): {msg}"));
+        }
+    }
+    let details = val["data"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|row| row["details"].as_array())
+        .ok_or_else(|| "OKX 账户响应缺少 details 数组".to_owned())?;
+    let mut usdt = 0.0;
+    let mut base = 0.0;
+    for row in details {
+        let ccy = row["ccy"].as_str().unwrap_or_default();
+        let avail = parse_num(&row["availBal"])
+            .or_else(|| parse_num(&row["cashBal"]))
+            .unwrap_or(0.0);
+        if ccy.eq_ignore_ascii_case("USDT") {
+            usdt = avail;
+        } else if ccy.eq_ignore_ascii_case(base_symbol) {
+            base = avail;
+        }
+    }
+    Ok((usdt, base))
+}
+
+pub fn parse_gate_balance(val: &Value, base_symbol: &str) -> Result<(f64, f64), String> {
+    let rows = val
+        .as_array()
+        .ok_or_else(|| "Gate.io 账户响应不是数组（请检查 API Key 现货只读/交易权限）".to_owned())?;
+    let mut usdt = 0.0;
+    let mut base = 0.0;
+    for row in rows {
+        let ccy = row["currency"].as_str().unwrap_or_default();
+        let avail = parse_num(&row["available"]).unwrap_or(0.0);
+        if ccy.eq_ignore_ascii_case("USDT") {
+            usdt = avail;
+        } else if ccy.eq_ignore_ascii_case(base_symbol) {
+            base = avail;
+        }
+    }
+    Ok((usdt, base))
+}
+
+fn parse_live_order_receipt(
+    exchange: ExchangeKind,
+    req: &OrderRequest,
+    http_status: u16,
+    body: Value,
+) -> Result<LiveOrderReceipt, String> {
+    let base = normalize_pair(&req.symbol).0;
+    match exchange {
+        ExchangeKind::Binance => {
+            if let Some(msg) = body["msg"].as_str() {
+                return Err(format!("Binance 实盘下单被拒: {msg}"));
+            }
+            let order_id = body["orderId"]
+                .as_i64()
+                .map(|v| v.to_string())
+                .or_else(|| body["orderId"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| format!("HTTP-{http_status}"));
+            let status = body["status"].as_str().unwrap_or("SUBMITTED").to_owned();
+            let side_zh = if req.side == OrderSide::Buy { "买入" } else { "卖出" };
+            Ok(LiveOrderReceipt {
+                exchange,
+                order_id: order_id.clone(),
+                status: status.clone(),
+                symbol: base.clone(),
+                side: req.side,
+                summary: format!("Binance 实盘{side_zh} {base} 成功 | 订单号 #{order_id} | 状态 {status}"),
+                raw_body: body,
+            })
+        }
+        ExchangeKind::Okx => {
+            let code = body["code"].as_str().unwrap_or("");
+            let first = body["data"].as_array().and_then(|a| a.first());
+            let s_code = first.and_then(|r| r["sCode"].as_str()).unwrap_or(code);
+            if code != "0" || (s_code != "0" && !s_code.is_empty()) {
+                let s_msg = first
+                    .and_then(|r| r["sMsg"].as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| body["msg"].as_str())
+                    .unwrap_or("未知错误");
+                return Err(format!("OKX 实盘下单被拒 (code={s_code}): {s_msg}"));
+            }
+            let order_id = first
+                .and_then(|r| r["ordId"].as_str())
+                .unwrap_or("OK")
+                .to_owned();
+            let side_zh = if req.side == OrderSide::Buy { "买入" } else { "卖出" };
+            Ok(LiveOrderReceipt {
+                exchange,
+                order_id: order_id.clone(),
+                status: "SUBMITTED".into(),
+                symbol: base.clone(),
+                side: req.side,
+                summary: format!("OKX 实盘{side_zh} {base} 成功 | 订单号 #{order_id}"),
+                raw_body: body,
+            })
+        }
+        ExchangeKind::Gate => {
+            if let Some(label) = body["label"].as_str() {
+                let msg = body["message"].as_str().unwrap_or(label);
+                return Err(format!("Gate.io 实盘下单被拒: {msg}"));
+            }
+            let order_id = body["id"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| body["id"].as_i64().map(|v| v.to_string()))
+                .unwrap_or_else(|| format!("HTTP-{http_status}"));
+            let status = body["status"].as_str().unwrap_or("SUBMITTED").to_owned();
+            let side_zh = if req.side == OrderSide::Buy { "买入" } else { "卖出" };
+            Ok(LiveOrderReceipt {
+                exchange,
+                order_id: order_id.clone(),
+                status: status.clone(),
+                symbol: base.clone(),
+                side: req.side,
+                summary: format!("Gate.io 实盘{side_zh} {base} 成功 | 订单号 #{order_id} | 状态 {status}"),
+                raw_body: body,
+            })
         }
     }
 }
@@ -1335,5 +1762,33 @@ mod tests {
         if !live_execution_unlocked() {
             assert!(client.place_order(&req, &creds, true).is_err());
         }
+    }
+
+    #[test]
+    fn parses_live_balances_for_all_three_exchanges() {
+        let binance = json!({
+            "balances": [
+                {"asset": "USDT", "free": "1234.56", "locked": "0"},
+                {"asset": "BTC", "free": "0.025", "locked": "0"}
+            ]
+        });
+        assert_eq!(parse_binance_balance(&binance, "BTC").unwrap(), (1234.56, 0.025));
+
+        let okx = json!({
+            "code": "0",
+            "data": [{
+                "details": [
+                    {"ccy": "USDT", "availBal": "888.5"},
+                    {"ccy": "ETH", "availBal": "1.25"}
+                ]
+            }]
+        });
+        assert_eq!(parse_okx_balance(&okx, "ETH").unwrap(), (888.5, 1.25));
+
+        let gate = json!([
+            {"currency": "USDT", "available": "500.25"},
+            {"currency": "SOL", "available": "12.5"}
+        ]);
+        assert_eq!(parse_gate_balance(&gate, "SOL").unwrap(), (500.25, 12.5));
     }
 }

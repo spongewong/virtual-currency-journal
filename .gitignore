@@ -10,4 +10,5 @@ Thumbs.db
 *.db-wal
 *.db-shm
 ai_keys.json
+exchange_keys.json
 

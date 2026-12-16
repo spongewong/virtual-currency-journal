@@ -36,6 +36,11 @@ pub fn default_ai_keys_path() -> PathBuf {
     default_data_dir().join("ai_keys.json")
 }
 
+/// Default local exchange API keys file (never committed to Git).
+pub fn default_exchange_keys_path() -> PathBuf {
+    default_data_dir().join("exchange_keys.json")
+}
+
 /// Normalizes a manual or environment HTTP/HTTPS proxy URL string.
 pub fn normalize_proxy_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_matches('"');
