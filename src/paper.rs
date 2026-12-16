@@ -362,6 +362,12 @@ impl PaperEngine {
                     updated_ms INTEGER NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS paper_kv_meta (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_ms INTEGER NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_orders_status ON paper_orders(status, symbol);
                 CREATE INDEX IF NOT EXISTS idx_trades_time ON paper_trades(executed_ms DESC);
                 CREATE INDEX IF NOT EXISTS idx_curve_time ON paper_equity_curve(timestamp_ms DESC);
@@ -425,6 +431,33 @@ impl PaperEngine {
                 params![json, now],
             )
             .map_err(|e| format!("保存风控配置失败: {e}"))?;
+        Ok(())
+    }
+
+    pub fn load_kv<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value_json FROM paper_kv_meta WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        json.and_then(|s| serde_json::from_str::<T>(&s).ok())
+    }
+
+    pub fn save_kv<T: Serialize>(&self, key: &str, value: &T) -> Result<(), String> {
+        let json = serde_json::to_string(value).map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp_millis();
+        self.conn
+            .execute(
+                "INSERT INTO paper_kv_meta (key, value_json, updated_ms) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_ms = excluded.updated_ms",
+                params![key, json, now],
+            )
+            .map_err(|e| format!("保存配置 {key} 失败: {e}"))?;
         Ok(())
     }
 
@@ -829,20 +862,21 @@ impl PaperEngine {
             0.0
         };
 
+        let clean = |v: f64| if !v.is_finite() || v.abs() < 1e-9 { 0.0 } else { v };
         Ok(AccountSummary {
             account: acct,
-            margin_in_use,
-            unrealized_pnl,
-            realized_pnl_total,
-            equity,
-            total_return_pct,
-            drawdown_pct,
-            daily_loss_pct,
-            gross_exposure_notional,
+            margin_in_use: clean(margin_in_use),
+            unrealized_pnl: clean(unrealized_pnl),
+            realized_pnl_total: clean(realized_pnl_total),
+            equity: clean(equity),
+            total_return_pct: clean(total_return_pct),
+            drawdown_pct: clean(drawdown_pct),
+            daily_loss_pct: clean(daily_loss_pct),
+            gross_exposure_notional: clean(gross_exposure_notional),
             open_position_count: positions.len(),
             open_order_count: open_orders.len(),
             total_trades: total_trades as usize,
-            win_rate_pct,
+            win_rate_pct: clean(win_rate_pct),
         })
     }
 
@@ -1763,5 +1797,19 @@ mod tests {
         assert!(ev2.iter().any(|e| matches!(e, TickEvent::StopLossTriggered { .. })));
         assert!(ev2.iter().any(|e| matches!(e, TickEvent::CircuitBreakerTripped { .. })));
         assert!(engine.account().unwrap().circuit_breaker_tripped);
+    }
+
+    #[test]
+    fn persists_kv_meta_and_cleans_zero_summary() {
+        let engine = PaperEngine::open_in_memory(10_000.0).unwrap();
+        let saved = serde_json::json!({"symbols": "BTC,ETH,SOL", "poll_secs": 45});
+        engine.save_kv("sentinel_prefs", &saved).unwrap();
+        let loaded: serde_json::Value = engine.load_kv("sentinel_prefs").unwrap();
+        assert_eq!(loaded, saved);
+
+        let sum = engine.account_summary(&HashMap::new()).unwrap();
+        assert!(!sum.margin_in_use.is_sign_negative());
+        assert!(!sum.unrealized_pnl.is_sign_negative());
+        assert!(!sum.total_return_pct.is_sign_negative());
     }
 }

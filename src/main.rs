@@ -1349,6 +1349,11 @@ impl Diary {
                 "/System/Library/Fonts/PingFang.ttc",
                 "/System/Library/Fonts/LanguageSupport/PingFang.ttc",
                 "/System/Library/Fonts/STHeiti Medium.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
             ];
             if let Some(data) = system_fonts
                 .into_iter()
@@ -1441,10 +1446,18 @@ impl Diary {
                 ]))
             })
             .unwrap_or_default();
+        let mut paper_ui = paper_ui::PaperSentinelPanel::default();
+        let mut initial_assets = assets;
+        for sym in paper_ui.tracked_symbols() {
+            if !initial_assets.iter().any(|a| a.eq_ignore_ascii_case(&sym)) {
+                initial_assets.push(sym);
+            }
+        }
+        let _ = paper_ui.take_tracked_symbols_dirty();
         let selection = Arc::new(Mutex::new(Selection {
             preferred: preferred.clone(),
             actual: String::new(),
-            assets,
+            assets: initial_assets,
             chart_asset: chart_asset.clone(),
             chart_revision: 0,
             chart_period,
@@ -1535,7 +1548,7 @@ impl Diary {
             supplemental: HashMap::new(),
             chart: chart::Chart::default(),
             analysis: analysis_panel,
-            paper_ui: paper_ui::PaperSentinelPanel::default(),
+            paper_ui,
             chart_input: chart_asset.clone(),
             chart_asset,
             chart_period,
@@ -1798,6 +1811,16 @@ impl Diary {
     fn set_config(&mut self, next: Value) {
         self.config = next;
         self.cache.rebuild(&self.config);
+    }
+
+    fn sync_market_assets(&self) {
+        let mut merged = self.cache.assets.clone();
+        for sym in self.paper_ui.tracked_symbols() {
+            if !merged.iter().any(|a| a.eq_ignore_ascii_case(&sym)) {
+                merged.push(sym);
+            }
+        }
+        lock_mut(&self.selection).assets = merged;
     }
 
     fn scoped_assets(&self) -> Vec<String> {
@@ -2692,6 +2715,7 @@ impl Diary {
         canvas.recessed(16.0, strip_y, strip_w, 29.0, 9.0);
         let toggle_w = 78.0;
         let cal_btn_w = 46.0;
+        let paper_btn_w = 60.0;
         let toggle_rect = egui::Rect::from_min_size(
             egui::pos2(strip_rect.right() - toggle_w - 6.0, strip_rect.top() + 4.0),
             Vec2::new(toggle_w, 21.0),
@@ -2699,6 +2723,10 @@ impl Diary {
         let cal_btn_rect = egui::Rect::from_min_size(
             egui::pos2(toggle_rect.left() - cal_btn_w - 5.0, strip_rect.top() + 4.0),
             Vec2::new(cal_btn_w, 21.0),
+        );
+        let paper_btn_rect = egui::Rect::from_min_size(
+            egui::pos2(cal_btn_rect.left() - paper_btn_w - 5.0, strip_rect.top() + 4.0),
+            Vec2::new(paper_btn_w, 21.0),
         );
         if let Some(ref tp) = active_tp {
             use resonance::SpotMode;
@@ -2783,13 +2811,30 @@ impl Diary {
                     chart::price(tp.confirm_entry),
                 ),
             };
-            let max_text_w = (cal_btn_rect.left() - sx - 8.0).max(60.0);
+            let max_text_w = (paper_btn_rect.left() - sx - 8.0).max(60.0);
             canvas.detail_at(
                 egui::pos2(sx, strip_rect.top() + 7.5),
                 &summary_line,
                 INK,
                 max_text_w,
             );
+            let paper_resp = ui
+                .put(paper_btn_rect, action("模拟下单"))
+                .on_hover_text("将当前交易计划的币种、方向、入场位、止损与止盈一键带入模拟盘下单表单");
+            if paper_resp.clicked() {
+                let sym = self.chart_asset.clone();
+                let note = format!("{}·{}", period.label(), tp.mode.label());
+                self.paper_ui.prefill_from_plan(
+                    &sym,
+                    tp.is_short(),
+                    Some(tp.ambush_entry),
+                    tp.stop_loss,
+                    tp.take_profit_1,
+                    &note,
+                );
+                self.sync_market_assets();
+                self.dashboard_tab = DashboardTab::Paper;
+            }
             let slot_lbl = calibration::period_slot_label(period);
             let cal_active = self.ledger.active_profile(&self.chart_asset, slot_lbl).is_some();
             let surv_lbl = match self.ledger.survival.state() {
@@ -2826,14 +2871,14 @@ impl Diary {
             let btn_resp = ui
                 .put(toggle_rect, btn)
                 .on_hover_text("在当前周期 K 线图上直接显示或隐藏现货分批挂单点位计划");
-            let toggle_hovered = btn_resp.hovered() || cal_resp.hovered();
+            let toggle_hovered = btn_resp.hovered() || cal_resp.hovered() || paper_resp.hovered();
             if btn_resp.clicked() {
                 self.structure_layers.trade_plan = !self.structure_layers.trade_plan;
             }
             if !toggle_hovered {
                 let info_rect = egui::Rect::from_min_max(
                     strip_rect.min,
-                    egui::pos2(cal_btn_rect.left() - 2.0, strip_rect.bottom()),
+                    egui::pos2(paper_btn_rect.left() - 2.0, strip_rect.bottom()),
                 );
                 ui.interact(
                     info_rect,
@@ -5612,6 +5657,7 @@ impl Diary {
         canvas.text(56.0, 24.0, "日记", 16.5, INK);
         canvas.text(22.0, 45.0, "SPOT LEDGER", 8.5, MUTED);
         canvas.line(&[(20.0, 61.0), (110.0, 61.0)], GRID_LINE, 1.0);
+        let paper_status = self.paper_ui.sidebar_status();
         for (index, (tab, label)) in [
             (DashboardTab::Holdings, "持仓"),
             (DashboardTab::Chart, "K 线行情"),
@@ -5623,10 +5669,26 @@ impl Diary {
         {
             let active = self.dashboard_tab == tab;
             let y = 71.0 + index as f32 * (ROW_HEIGHT + 8.0);
-            if ui
-                .put(canvas.rect(18.0, y, 94.0, ROW_HEIGHT), seg_button(label, active))
-                .clicked()
-            {
+            let btn_rect = canvas.rect(18.0, y, 94.0, ROW_HEIGHT);
+            let mut resp = ui.put(btn_rect, seg_button(label, active));
+            if tab == DashboardTab::Paper {
+                let status_tip = format!(
+                    "模拟持仓 {} · 挂单 {} · 哨兵{}",
+                    paper_status.open_positions,
+                    paper_status.open_orders,
+                    if paper_status.breaker_tripped {
+                        "已熔断"
+                    } else if paper_status.sentinel_running {
+                        "24/7 运行中"
+                    } else if paper_status.sentinel_busy {
+                        "执行中"
+                    } else {
+                        "待机"
+                    }
+                );
+                resp = resp.on_hover_text(status_tip);
+            }
+            if resp.clicked() {
                 self.dashboard_tab = tab;
             }
             if active {
@@ -5635,6 +5697,26 @@ impl Diary {
                     Vec2::new(2.8, ROW_HEIGHT - 15.0),
                 );
                 canvas.painter.rect_filled(bar, 2.0, ACCENT_LAVENDER);
+            }
+            if tab == DashboardTab::Paper {
+                let dot_color = if paper_status.breaker_tripped {
+                    Some(ALERT)
+                } else if paper_status.sentinel_running {
+                    Some(GAIN)
+                } else if paper_status.sentinel_busy {
+                    Some(ACCENT_AMBER)
+                } else if paper_status.open_positions > 0 || paper_status.open_orders > 0 {
+                    Some(ACCENT_CYAN)
+                } else {
+                    None
+                };
+                if let Some(col) = dot_color {
+                    canvas.painter.circle_filled(
+                        egui::pos2(btn_rect.right() - 8.5, btn_rect.center().y),
+                        3.0,
+                        col,
+                    );
+                }
             }
         }
         let best_opp = self.best_entry_opportunity();
@@ -5757,14 +5839,27 @@ impl Diary {
                         }
                         let proxy = analysis::detected_proxy_url(&self.ai_proxy_override);
                         let panel_w = 708.0 * content_scale_x;
+                        let chart_asset_ref = self.chart_asset.clone();
+                        let mut paper_action = None;
                         ui.allocate_ui_with_layout(
                             Vec2::new(panel_w, 0.0),
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 ui.set_width(panel_w);
-                                self.paper_ui.show(ui, ctx, &self.quotes, ai_creds, proxy);
+                                paper_action = self.paper_ui.show(
+                                    ui,
+                                    ctx,
+                                    &self.quotes,
+                                    &chart_asset_ref,
+                                    ai_creds,
+                                    proxy,
+                                );
                             },
                         );
+                        if let Some(paper_ui::PaperUiAction::OpenChart(sym)) = paper_action {
+                            self.select_chart_asset(&sym);
+                            self.dashboard_tab = DashboardTab::Chart;
+                        }
                     }
                 });
         });
@@ -9049,7 +9144,7 @@ impl Diary {
             match result {
                 Ok((asset, notice)) => {
                     self.set_config(next);
-                    lock_mut(&self.selection).assets = self.cache.assets.clone();
+                    self.sync_market_assets();
                     if !self.view.is_empty() && self.view != draft.account {
                         self.view.clear();
                     }
@@ -9279,13 +9374,12 @@ impl Diary {
             {
                 Ok(value) => {
                     self.set_config(value);
-                    let assets = self.cache.assets.clone();
                     if self.chart_asset.is_empty() {
-                        if let Some(first) = assets.first() {
-                            self.select_chart_asset(first);
+                        if let Some(first) = self.cache.assets.first().cloned() {
+                            self.select_chart_asset(&first);
                         }
                     }
-                    lock_mut(&self.selection).assets = assets;
+                    self.sync_market_assets();
                     self.page = 0;
                     return;
                 }
@@ -9368,7 +9462,15 @@ impl eframe::App for Diary {
         }
     }
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.paper_ui.poll_background();
+        let paper_notes = self.paper_ui.poll_background(&self.quotes);
+        for note in paper_notes {
+            if self.alert_notify {
+                notify::send(&note.title, &note.subtitle, &note.body, note.sound);
+            }
+        }
+        if self.paper_ui.take_tracked_symbols_dirty() {
+            self.sync_market_assets();
+        }
         if !self.window_blur_applied {
             self.window_blur_applied = glass::enable_window_blur(42);
         }

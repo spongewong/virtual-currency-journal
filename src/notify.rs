@@ -73,7 +73,20 @@ fn send_platform(title: &str, subtitle: &str, body: &str, sound: bool) {
         .status();
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+fn send_platform(title: &str, subtitle: &str, body: &str, _sound: bool) {
+    let summary = if subtitle.is_empty() {
+        title.to_owned()
+    } else {
+        format!("{title} · {subtitle}")
+    };
+    let _ = std::process::Command::new("notify-send")
+        .arg(&summary)
+        .arg(body)
+        .status();
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn send_platform(_title: &str, _subtitle: &str, _body: &str, _sound: bool) {}
 
 #[cfg(test)]

@@ -22,7 +22,7 @@ default = ["gui"]
 gui = ["dep:eframe", "dep:image", "dep:tempfile"]
 
 [dependencies]
-eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts"], optional = true }
+eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts", "x11"], optional = true }
 image = { version = "0.25", default-features = false, features = ["png"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
