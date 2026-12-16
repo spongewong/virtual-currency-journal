@@ -1141,7 +1141,7 @@ impl DashboardTab {
             Self::Holdings => "多账户持仓",
             Self::Rebuy => "卖出回买测算",
             Self::Chart => "K 线与技术分析",
-            Self::Paper => "模拟盘 / 哨兵",
+            Self::Paper => "模拟交易",
         }
     }
 }
@@ -5662,7 +5662,7 @@ impl Diary {
             (DashboardTab::Holdings, "持仓"),
             (DashboardTab::Chart, "K 线行情"),
             (DashboardTab::Rebuy, "回买测算"),
-            (DashboardTab::Paper, "模拟哨兵"),
+            (DashboardTab::Paper, "模拟交易"),
         ]
         .into_iter()
         .enumerate()
@@ -5772,6 +5772,49 @@ impl Diary {
                 .max_height(area.height())
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    if self.dashboard_tab == DashboardTab::Paper {
+                        let mut ai_creds = virtual_diary::sentinel::AiCredentials::load_default();
+                        if !self.analysis.key_for(analysis::Provider::Gemini).trim().is_empty() {
+                            ai_creds.gemini_key =
+                                self.analysis.key_for(analysis::Provider::Gemini).trim().to_owned();
+                        }
+                        if !self.analysis.key_for(analysis::Provider::DeepSeek).trim().is_empty() {
+                            ai_creds.deepseek_key = self
+                                .analysis
+                                .key_for(analysis::Provider::DeepSeek)
+                                .trim()
+                                .to_owned();
+                        }
+                        if !self.analysis.key_for(analysis::Provider::OpenAI).trim().is_empty() {
+                            ai_creds.openai_key =
+                                self.analysis.key_for(analysis::Provider::OpenAI).trim().to_owned();
+                        }
+                        let proxy = analysis::detected_proxy_url(&self.ai_proxy_override);
+                        let panel_w = 708.0 * content_scale_x;
+                        let chart_asset_ref = self.chart_asset.clone();
+                        let mut paper_action = None;
+                        ui.add_space(4.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(panel_w, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(panel_w);
+                                paper_action = self.paper_ui.show(
+                                    ui,
+                                    ctx,
+                                    &self.quotes,
+                                    &chart_asset_ref,
+                                    ai_creds,
+                                    proxy,
+                                );
+                            },
+                        );
+                        if let Some(paper_ui::PaperUiAction::OpenChart(sym)) = paper_action {
+                            self.select_chart_asset(&sym);
+                            self.dashboard_tab = DashboardTab::Chart;
+                        }
+                        return;
+                    }
                     let content_height = match self.dashboard_tab {
                         DashboardTab::Chart => chart_start + chart_height + 10.0,
                         DashboardTab::Holdings => {
@@ -5780,7 +5823,7 @@ impl Diary {
                                 + if pages > 1 { 40.0 } else { SECTION_GAP }
                         }
                         DashboardTab::Rebuy => DASHBOARD_BODY_HEIGHT + extra_h,
-                        DashboardTab::Paper => chart_start,
+                        DashboardTab::Paper => 0.0,
                     };
                     let (content, _) = ui.allocate_exact_size(
                         Vec2::new(710.0 * content_scale_x, content_height),
@@ -5821,44 +5864,6 @@ impl Diary {
                         {
                             ui.advance_cursor_after_rect(content);
                             self.holding_details(ui, &asset);
-                        }
-                    } else if self.dashboard_tab == DashboardTab::Paper {
-                        ui.advance_cursor_after_rect(content);
-                        let mut ai_creds = virtual_diary::sentinel::AiCredentials::load_default();
-                        if !self.analysis.key_for(analysis::Provider::Gemini).trim().is_empty() {
-                            ai_creds.gemini_key =
-                                self.analysis.key_for(analysis::Provider::Gemini).trim().to_owned();
-                        }
-                        if !self.analysis.key_for(analysis::Provider::DeepSeek).trim().is_empty() {
-                            ai_creds.deepseek_key =
-                                self.analysis.key_for(analysis::Provider::DeepSeek).trim().to_owned();
-                        }
-                        if !self.analysis.key_for(analysis::Provider::OpenAI).trim().is_empty() {
-                            ai_creds.openai_key =
-                                self.analysis.key_for(analysis::Provider::OpenAI).trim().to_owned();
-                        }
-                        let proxy = analysis::detected_proxy_url(&self.ai_proxy_override);
-                        let panel_w = 708.0 * content_scale_x;
-                        let chart_asset_ref = self.chart_asset.clone();
-                        let mut paper_action = None;
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(panel_w, 0.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_width(panel_w);
-                                paper_action = self.paper_ui.show(
-                                    ui,
-                                    ctx,
-                                    &self.quotes,
-                                    &chart_asset_ref,
-                                    ai_creds,
-                                    proxy,
-                                );
-                            },
-                        );
-                        if let Some(paper_ui::PaperUiAction::OpenChart(sym)) = paper_action {
-                            self.select_chart_asset(&sym);
-                            self.dashboard_tab = DashboardTab::Chart;
                         }
                     }
                 });
