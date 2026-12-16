@@ -300,6 +300,7 @@ fn cmd_dry_run_sign(args: &[String]) -> Result<(), String> {
     });
     let req = OrderRequest {
         exchange,
+        market_kind: virtual_diary::exchange::MarketKind::Spot,
         symbol,
         side,
         order_type: if price.is_some() {
@@ -311,6 +312,8 @@ fn cmd_dry_run_sign(args: &[String]) -> Result<(), String> {
         price,
         time_in_force: TimeInForce::Gtc,
         reduce_only: false,
+        margin_mode: virtual_diary::exchange::MarginMode::Isolated,
+        leverage: None,
         client_order_id: Some(format!("vd-dry-{}", Utc::now().timestamp())),
     };
     let signed = build_signed_order_request(&req, &creds, Utc::now().timestamp_millis(), true)?;

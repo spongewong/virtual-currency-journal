@@ -1317,6 +1317,7 @@ impl SentinelRunner {
                         if let Some(ex_creds) = ExchangeCredentials::from_env(ctx.exchange) {
                             let ex_req = OrderRequest {
                                 exchange: ctx.exchange,
+                                market_kind: crate::exchange::MarketKind::Spot,
                                 symbol: ctx.symbol.clone(),
                                 side: match pos_side {
                                     PositionSide::Long => OrderSide::Buy,
@@ -1327,6 +1328,8 @@ impl SentinelRunner {
                                 price: None,
                                 time_in_force: TimeInForce::Ioc,
                                 reduce_only: false,
+                                margin_mode: crate::exchange::MarginMode::Isolated,
+                                leverage: None,
                                 client_order_id: Some(res.order.client_order_id.clone()),
                             };
                             match self.client.place_order(

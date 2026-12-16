@@ -1538,6 +1538,7 @@ pub fn start(
             let mut retry = Instant::now();
             let mut probe: Option<mpsc::Receiver<(String, Quotes)>> = None;
             let mut supplement_at = Instant::now();
+            let mut last_missing: Vec<String> = Vec::new();
             while !stop.load(Ordering::Relaxed) {
                 let start = Instant::now();
                 let request = lock_mut(&selection).clone();
@@ -1651,8 +1652,10 @@ pub fn start(
                 if !emit(&tx, &ctx, event) {
                     break;
                 }
-                if !missing.is_empty() && Instant::now() >= supplement_at {
-                    supplement_at = Instant::now() + Duration::from_secs(25);
+                let missing_changed = missing != last_missing;
+                if !missing.is_empty() && (missing_changed || Instant::now() >= supplement_at) {
+                    last_missing = missing.clone();
+                    supplement_at = Instant::now() + Duration::from_secs(3);
                     let (tx, ctx, agent, actual) =
                         (tx.clone(), ctx.clone(), agent.clone(), actual.clone());
                     thread::spawn(move || {
@@ -1668,8 +1671,12 @@ pub fn start(
                             }
                             result.extend(quotes(&agent, source, &remaining, rate));
                         }
-                        emit(&tx, &ctx, Event::Supplement(result));
+                        if !result.is_empty() {
+                            emit(&tx, &ctx, Event::Supplement(result));
+                        }
                     });
+                } else if missing.is_empty() {
+                    last_missing.clear();
                 }
                 thread::sleep(Duration::from_secs(1).saturating_sub(start.elapsed()));
             }

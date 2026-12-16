@@ -25,11 +25,60 @@ const BINANCE_DATA_HOSTS: [&str; 2] = [
     "https://api.binance.com",
 ];
 const BINANCE_TRADE_HOST: &str = "https://api.binance.com";
+const BINANCE_FUTURES_HOST: &str = "https://fapi.binance.com";
 const OKX_HOSTS: [&str; 2] = ["https://www.okx.com", "https://openapi.okx.com"];
 const GATE_HOST: &str = "https://api.gateio.ws";
 
 /// Environment flag required in addition to `live_enabled == true` before any real order is sent.
 pub const LIVE_UNLOCK_ENV: &str = "VIRTUAL_DIARY_ALLOW_LIVE";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MarketKind {
+    #[default]
+    Spot,
+    Perpetual,
+}
+
+impl MarketKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Spot => "现货",
+            Self::Perpetual => "永续合约",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MarginMode {
+    #[default]
+    Isolated,
+    Cross,
+}
+
+impl MarginMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Isolated => "逐仓",
+            Self::Cross => "全仓",
+        }
+    }
+
+    pub fn binance_code(self) -> &'static str {
+        match self {
+            Self::Isolated => "ISOLATED",
+            Self::Cross => "CROSSED",
+        }
+    }
+
+    pub fn okx_code(self) -> &'static str {
+        match self {
+            Self::Isolated => "isolated",
+            Self::Cross => "cross",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -314,14 +363,21 @@ impl TimeInForce {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OrderRequest {
     pub exchange: ExchangeKind,
+    #[serde(default)]
+    pub market_kind: MarketKind,
     /// Normalized asset or pair, e.g. `"BTC"`, `"BTC/USDT"`, `"BTCUSDT"`.
     pub symbol: String,
     pub side: OrderSide,
     pub order_type: OrderType,
+    /// Base coin quantity (Spot & Binance Futures) or contract count (OKX SWAP & Gate USDT Futures).
     pub quantity: f64,
     pub price: Option<f64>,
     pub time_in_force: TimeInForce,
     pub reduce_only: bool,
+    #[serde(default)]
+    pub margin_mode: MarginMode,
+    #[serde(default)]
+    pub leverage: Option<f64>,
     pub client_order_id: Option<String>,
 }
 
@@ -483,13 +539,57 @@ impl ExchangeKeyStore {
     }
 }
 
-/// Real-time spot account balance snapshot returned by the exchange private API.
+/// Live perpetual contract specification (base coin value per 1 contract).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ContractSpec {
+    /// Amount of base asset represented by 1 exchange contract (1.0 for Binance USD-M).
+    pub ct_val: f64,
+    /// Minimum order quantity in exchange units (contracts for OKX/Gate, base for Binance).
+    pub min_size: f64,
+    /// True when the exchange requires integer contract counts (Gate.io USDT perpetual).
+    pub integer_contracts: bool,
+}
+
+impl Default for ContractSpec {
+    fn default() -> Self {
+        Self {
+            ct_val: 1.0,
+            min_size: 0.001,
+            integer_contracts: false,
+        }
+    }
+}
+
+/// Active live perpetual futures position returned by Binance / OKX / Gate.io private API.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LivePerpPosition {
+    pub exchange: ExchangeKind,
+    pub symbol: String,
+    /// True for Long, false for Short.
+    pub is_long: bool,
+    /// Absolute size in exchange units (base coins on Binance, contracts on OKX/Gate).
+    pub size: f64,
+    pub entry_price: f64,
+    pub mark_price: f64,
+    pub unrealized_pnl: f64,
+    pub leverage: f64,
+    pub liquidation_price: Option<f64>,
+    pub margin_mode: MarginMode,
+}
+
+/// Real-time spot or perpetual account balance snapshot returned by the exchange private API.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LiveBalance {
     pub exchange: ExchangeKind,
+    #[serde(default)]
+    pub market_kind: MarketKind,
     pub base_symbol: String,
     pub usdt_available: f64,
     pub base_available: f64,
+    #[serde(default)]
+    pub positions: Vec<LivePerpPosition>,
+    #[serde(default)]
+    pub contract_spec: ContractSpec,
     pub updated_ms: i64,
 }
 
@@ -584,6 +684,15 @@ pub fn format_symbol(exchange: ExchangeKind, symbol: &str) -> String {
     }
 }
 
+pub fn format_perpetual_symbol(exchange: ExchangeKind, symbol: &str) -> String {
+    let (base, quote) = normalize_pair(symbol);
+    match exchange {
+        ExchangeKind::Binance => format!("{base}{quote}"),
+        ExchangeKind::Okx => format!("{base}-{quote}-SWAP"),
+        ExchangeKind::Gate => format!("{base}_{quote}"),
+    }
+}
+
 pub fn fmt_decimal(value: f64) -> String {
     let s = format!("{value:.8}");
     let trimmed = s.trim_end_matches('0').trim_end_matches('.');
@@ -658,7 +767,12 @@ fn sign_binance_order(
     timestamp_ms: i64,
     dry_run: bool,
 ) -> Result<SignedRequest, String> {
-    let symbol = format_symbol(ExchangeKind::Binance, &req.symbol);
+    let is_perp = req.market_kind == MarketKind::Perpetual;
+    let symbol = if is_perp {
+        format_perpetual_symbol(ExchangeKind::Binance, &req.symbol)
+    } else {
+        format_symbol(ExchangeKind::Binance, &req.symbol)
+    };
     let mut params = vec![
         ("symbol", symbol),
         ("side", req.side.as_upper().to_owned()),
@@ -674,6 +788,9 @@ fn sign_binance_order(
     if req.order_type == OrderType::Limit {
         params.push(("timeInForce", req.time_in_force.as_upper().to_owned()));
         params.push(("price", fmt_decimal(req.price.unwrap_or(0.0))));
+    }
+    if is_perp && req.reduce_only {
+        params.push(("reduceOnly", "true".to_owned()));
     }
     if let Some(ref cid) = req.client_order_id {
         if !cid.trim().is_empty() {
@@ -691,10 +808,24 @@ fn sign_binance_order(
     let signature = hex::encode(hmac_sha256_bytes(&creds.api_secret, &query));
     let signed_query = format!("{query}&signature={signature}");
 
-    let path = if dry_run {
-        "/api/v3/order/test"
+    let (host, path) = if is_perp {
+        (
+            BINANCE_FUTURES_HOST,
+            if dry_run {
+                "/fapi/v1/order/test"
+            } else {
+                "/fapi/v1/order"
+            },
+        )
     } else {
-        "/api/v3/order"
+        (
+            BINANCE_TRADE_HOST,
+            if dry_run {
+                "/api/v3/order/test"
+            } else {
+                "/api/v3/order"
+            },
+        )
     };
     let mut headers = BTreeMap::new();
     headers.insert("X-MBX-APIKEY".into(), creds.api_key.clone());
@@ -706,7 +837,7 @@ fn sign_binance_order(
     Ok(SignedRequest {
         exchange: ExchangeKind::Binance,
         method: "POST".into(),
-        url: format!("{BINANCE_TRADE_HOST}{path}?{signed_query}"),
+        url: format!("{host}{path}?{signed_query}"),
         headers,
         body: String::new(),
         dry_run,
@@ -719,7 +850,17 @@ fn sign_okx_order(
     timestamp_ms: i64,
     dry_run: bool,
 ) -> Result<SignedRequest, String> {
-    let inst_id = format_symbol(ExchangeKind::Okx, &req.symbol);
+    let is_perp = req.market_kind == MarketKind::Perpetual;
+    let inst_id = if is_perp {
+        format_perpetual_symbol(ExchangeKind::Okx, &req.symbol)
+    } else {
+        format_symbol(ExchangeKind::Okx, &req.symbol)
+    };
+    let td_mode = if is_perp {
+        req.margin_mode.okx_code()
+    } else {
+        "cash"
+    };
     let ts_iso = DateTime::<Utc>::from_timestamp_millis(timestamp_ms)
         .unwrap_or_else(Utc::now)
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
@@ -728,7 +869,7 @@ fn sign_okx_order(
 
     let mut payload = json!({
         "instId": inst_id,
-        "tdMode": "cash",
+        "tdMode": td_mode,
         "side": req.side.as_lower(),
         "ordType": match req.order_type {
             OrderType::Market => "market",
@@ -742,7 +883,7 @@ fn sign_okx_order(
     });
     if req.order_type == OrderType::Limit {
         payload["px"] = json!(fmt_decimal(req.price.unwrap_or(0.0)));
-    } else {
+    } else if !is_perp {
         payload["tgtCcy"] = json!("base_ccy");
     }
     if req.reduce_only {
@@ -786,38 +927,62 @@ fn sign_gate_order(
     timestamp_ms: i64,
     dry_run: bool,
 ) -> Result<SignedRequest, String> {
-    let currency_pair = format_symbol(ExchangeKind::Gate, &req.symbol);
     let ts_sec = (timestamp_ms / 1000).to_string();
-    let full_path = "/api/v4/spot/orders";
-
-    // Gate.io spot market BUY requires `amount` in quote currency (USDT),
-    // while market SELL and limit orders take base currency quantity.
-    let gate_amount = if req.order_type == OrderType::Market && req.side == OrderSide::Buy {
-        req.price
-            .filter(|p| p.is_finite() && *p > 0.0)
-            .map(|p| req.quantity * p)
-            .unwrap_or(req.quantity)
+    let is_perp = req.market_kind == MarketKind::Perpetual;
+    let (full_path, mut payload) = if is_perp {
+        let contract = format_perpetual_symbol(ExchangeKind::Gate, &req.symbol);
+        let contracts = req.quantity.round().max(1.0) as i64;
+        let signed_size = match req.side {
+            OrderSide::Buy => contracts,
+            OrderSide::Sell => -contracts,
+        };
+        let mut p = json!({
+            "contract": contract,
+            "size": signed_size,
+            "price": match req.order_type {
+                OrderType::Market => "0".to_owned(),
+                OrderType::Limit => fmt_decimal(req.price.unwrap_or(0.0)),
+            },
+            "tif": match req.order_type {
+                OrderType::Market => "ioc",
+                OrderType::Limit => req.time_in_force.as_lower(),
+            },
+        });
+        if req.reduce_only {
+            p["reduce_only"] = json!(true);
+        }
+        ("/api/v4/futures/usdt/orders", p)
     } else {
-        req.quantity
+        let currency_pair = format_symbol(ExchangeKind::Gate, &req.symbol);
+        // Gate.io spot market BUY requires `amount` in quote currency (USDT),
+        // while market SELL and limit orders take base currency quantity.
+        let gate_amount = if req.order_type == OrderType::Market && req.side == OrderSide::Buy {
+            req.price
+                .filter(|p| p.is_finite() && *p > 0.0)
+                .map(|p| req.quantity * p)
+                .unwrap_or(req.quantity)
+        } else {
+            req.quantity
+        };
+        let mut p = json!({
+            "currency_pair": currency_pair,
+            "type": match req.order_type {
+                OrderType::Market => "market",
+                OrderType::Limit => "limit",
+            },
+            "account": "spot",
+            "side": req.side.as_lower(),
+            "amount": fmt_decimal(gate_amount),
+            "time_in_force": match req.order_type {
+                OrderType::Market => "ioc",
+                OrderType::Limit => req.time_in_force.as_lower(),
+            },
+        });
+        if req.order_type == OrderType::Limit {
+            p["price"] = json!(fmt_decimal(req.price.unwrap_or(0.0)));
+        }
+        ("/api/v4/spot/orders", p)
     };
-
-    let mut payload = json!({
-        "currency_pair": currency_pair,
-        "type": match req.order_type {
-            OrderType::Market => "market",
-            OrderType::Limit => "limit",
-        },
-        "account": "spot",
-        "side": req.side.as_lower(),
-        "amount": fmt_decimal(gate_amount),
-        "time_in_force": match req.order_type {
-            OrderType::Market => "ioc",
-            OrderType::Limit => req.time_in_force.as_lower(),
-        },
-    });
-    if req.order_type == OrderType::Limit {
-        payload["price"] = json!(fmt_decimal(req.price.unwrap_or(0.0)));
-    }
     if let Some(ref cid) = req.client_order_id {
         if !cid.trim().is_empty() {
             let text = if cid.starts_with("t-") {
@@ -988,17 +1153,47 @@ impl ExchangeClient {
         symbol: &str,
         depth: usize,
     ) -> Result<OrderBook, String> {
+        self.fetch_order_book_for_market(exchange, MarketKind::Spot, symbol, depth)
+    }
+
+    /// Fetches top-N Spot or USDT Perpetual Futures order book from the requested exchange.
+    pub fn fetch_order_book_for_market(
+        &self,
+        exchange: ExchangeKind,
+        market_kind: MarketKind,
+        symbol: &str,
+        depth: usize,
+    ) -> Result<OrderBook, String> {
         let depth = depth.clamp(5, 50);
-        match exchange {
-            ExchangeKind::Binance => self.fetch_binance_book(symbol, depth),
-            ExchangeKind::Okx => self.fetch_okx_book(symbol, depth),
-            ExchangeKind::Gate => self.fetch_gate_book(symbol, depth),
+        match (exchange, market_kind) {
+            (ExchangeKind::Binance, MarketKind::Spot) => self.fetch_binance_book(symbol, depth),
+            (ExchangeKind::Okx, MarketKind::Spot) => self.fetch_okx_book(symbol, depth),
+            (ExchangeKind::Gate, MarketKind::Spot) => self.fetch_gate_book(symbol, depth),
+            (ExchangeKind::Binance, MarketKind::Perpetual) => {
+                self.fetch_binance_futures_book(symbol, depth)
+            }
+            (ExchangeKind::Okx, MarketKind::Perpetual) => {
+                self.fetch_okx_futures_book(symbol, depth)
+            }
+            (ExchangeKind::Gate, MarketKind::Perpetual) => {
+                self.fetch_gate_futures_book(symbol, depth)
+            }
         }
     }
 
     pub fn fetch_order_book_with_fallback(
         &self,
         preferred: ExchangeKind,
+        symbol: &str,
+        depth: usize,
+    ) -> Result<OrderBook, String> {
+        self.fetch_order_book_for_market_with_fallback(preferred, MarketKind::Spot, symbol, depth)
+    }
+
+    pub fn fetch_order_book_for_market_with_fallback(
+        &self,
+        preferred: ExchangeKind,
+        market_kind: MarketKind,
         symbol: &str,
         depth: usize,
     ) -> Result<OrderBook, String> {
@@ -1010,7 +1205,7 @@ impl ExchangeClient {
         }
         let mut last_err = String::new();
         for ex in order {
-            match self.fetch_order_book(ex, symbol, depth) {
+            match self.fetch_order_book_for_market(ex, market_kind, symbol, depth) {
                 Ok(book) if !book.bids.is_empty() && !book.asks.is_empty() => return Ok(book),
                 Ok(_) => last_err = format!("{} 返回空订单簿", ex.label()),
                 Err(e) => last_err = e,
@@ -1032,8 +1227,28 @@ impl ExchangeClient {
         Err(last_err)
     }
 
+    fn fetch_binance_futures_book(&self, symbol: &str, depth: usize) -> Result<OrderBook, String> {
+        let pair = format_perpetual_symbol(ExchangeKind::Binance, symbol);
+        let url = format!("{BINANCE_FUTURES_HOST}/fapi/v1/depth?symbol={pair}&limit={depth}");
+        let val = self.get_json(&url)?;
+        parse_binance_book(&val, symbol)
+    }
+
     fn fetch_okx_book(&self, symbol: &str, depth: usize) -> Result<OrderBook, String> {
         let pair = format_symbol(ExchangeKind::Okx, symbol);
+        let mut last_err = String::new();
+        for host in OKX_HOSTS {
+            let url = format!("{host}/api/v5/market/books?instId={pair}&sz={depth}");
+            match self.get_json(&url) {
+                Ok(val) => return parse_okx_book(&val, symbol),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    fn fetch_okx_futures_book(&self, symbol: &str, depth: usize) -> Result<OrderBook, String> {
+        let pair = format_perpetual_symbol(ExchangeKind::Okx, symbol);
         let mut last_err = String::new();
         for host in OKX_HOSTS {
             let url = format!("{host}/api/v5/market/books?instId={pair}&sz={depth}");
@@ -1050,6 +1265,192 @@ impl ExchangeClient {
         let url = format!("{GATE_HOST}/api/v4/spot/order_book?currency_pair={pair}&limit={depth}");
         let val = self.get_json(&url)?;
         parse_gate_book(&val, symbol)
+    }
+
+    fn fetch_gate_futures_book(&self, symbol: &str, depth: usize) -> Result<OrderBook, String> {
+        let contract = format_perpetual_symbol(ExchangeKind::Gate, symbol);
+        let url =
+            format!("{GATE_HOST}/api/v4/futures/usdt/order_book?contract={contract}&limit={depth}");
+        let val = self.get_json(&url)?;
+        parse_gate_futures_book(&val, symbol)
+    }
+
+    /// Fetches public contract multiplier spec for Perpetual Futures so base/USDT inputs map
+    /// cleanly to OKX SWAP `sz` or Gate.io integer contract `size`.
+    pub fn fetch_contract_spec(&self, exchange: ExchangeKind, symbol: &str) -> ContractSpec {
+        match exchange {
+            ExchangeKind::Binance => ContractSpec {
+                ct_val: 1.0,
+                min_size: 0.001,
+                integer_contracts: false,
+            },
+            ExchangeKind::Okx => {
+                let inst_id = format_perpetual_symbol(ExchangeKind::Okx, symbol);
+                for host in OKX_HOSTS {
+                    let url = format!(
+                        "{host}/api/v5/public/instruments?instType=SWAP&instId={inst_id}"
+                    );
+                    if let Ok(val) = self.get_json(&url) {
+                        if let Some(first) = val["data"].as_array().and_then(|a| a.first()) {
+                            let ct_val = parse_num(&first["ctVal"])
+                                .filter(|v| *v > 0.0)
+                                .unwrap_or(1.0);
+                            let min_size = parse_num(&first["minSz"])
+                                .filter(|v| *v > 0.0)
+                                .unwrap_or(1.0);
+                            return ContractSpec {
+                                ct_val,
+                                min_size,
+                                integer_contracts: false,
+                            };
+                        }
+                    }
+                }
+                ContractSpec {
+                    ct_val: 0.01,
+                    min_size: 1.0,
+                    integer_contracts: false,
+                }
+            }
+            ExchangeKind::Gate => {
+                let contract = format_perpetual_symbol(ExchangeKind::Gate, symbol);
+                let url = format!("{GATE_HOST}/api/v4/futures/usdt/contracts/{contract}");
+                if let Ok(val) = self.get_json(&url) {
+                    let ct_val = parse_num(&val["quanto_multiplier"])
+                        .filter(|v| *v > 0.0)
+                        .unwrap_or(0.0001);
+                    let min_size = parse_num(&val["order_size_min"])
+                        .filter(|v| *v > 0.0)
+                        .unwrap_or(1.0);
+                    return ContractSpec {
+                        ct_val,
+                        min_size,
+                        integer_contracts: true,
+                    };
+                }
+                ContractSpec {
+                    ct_val: 0.0001,
+                    min_size: 1.0,
+                    integer_contracts: true,
+                }
+            }
+        }
+    }
+
+    /// Best-effort leverage & margin mode sync on the exchange before submitting a live perpetual open order.
+    pub fn set_futures_leverage(
+        &self,
+        exchange: ExchangeKind,
+        symbol: &str,
+        leverage: f64,
+        margin_mode: MarginMode,
+        creds: &ExchangeCredentials,
+    ) -> Result<(), String> {
+        let lev_int = leverage.round().clamp(1.0, 125.0) as u32;
+        let now_ms = Utc::now().timestamp_millis();
+        match exchange {
+            ExchangeKind::Binance => {
+                let sym = format_perpetual_symbol(ExchangeKind::Binance, symbol);
+                // 1. Margin mode (ignore -4046 "No need to change margin type")
+                let m_query = format!(
+                    "symbol={sym}&marginType={}&recvWindow=5000&timestamp={now_ms}",
+                    margin_mode.binance_code()
+                );
+                let m_sig = hex::encode(hmac_sha256_bytes(&creds.api_secret, &m_query));
+                let mut m_headers = BTreeMap::new();
+                m_headers.insert("X-MBX-APIKEY".into(), creds.api_key.clone());
+                let m_req = SignedRequest {
+                    exchange,
+                    method: "POST".into(),
+                    url: format!(
+                        "{BINANCE_FUTURES_HOST}/fapi/v1/marginType?{m_query}&signature={m_sig}"
+                    ),
+                    headers: m_headers.clone(),
+                    body: String::new(),
+                    dry_run: false,
+                };
+                let _ = self.execute_signed(&m_req);
+
+                // 2. Leverage
+                let l_query = format!(
+                    "symbol={sym}&leverage={lev_int}&recvWindow=5000&timestamp={}",
+                    Utc::now().timestamp_millis()
+                );
+                let l_sig = hex::encode(hmac_sha256_bytes(&creds.api_secret, &l_query));
+                let l_req = SignedRequest {
+                    exchange,
+                    method: "POST".into(),
+                    url: format!(
+                        "{BINANCE_FUTURES_HOST}/fapi/v1/leverage?{l_query}&signature={l_sig}"
+                    ),
+                    headers: m_headers,
+                    body: String::new(),
+                    dry_run: false,
+                };
+                self.execute_signed(&l_req).map(|_| ())
+            }
+            ExchangeKind::Okx => {
+                let inst_id = format_perpetual_symbol(ExchangeKind::Okx, symbol);
+                let ts_iso = DateTime::<Utc>::from_timestamp_millis(now_ms)
+                    .unwrap_or_else(Utc::now)
+                    .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                    .to_string();
+                let path = "/api/v5/account/set-leverage";
+                let body = json!({
+                    "instId": inst_id,
+                    "lever": lev_int.to_string(),
+                    "mgnMode": margin_mode.okx_code(),
+                })
+                .to_string();
+                let prehash = format!("{ts_iso}POST{path}{body}");
+                let sign = BASE64.encode(hmac_sha256_bytes(&creds.api_secret, &prehash));
+                let mut headers = BTreeMap::new();
+                headers.insert("OK-ACCESS-KEY".into(), creds.api_key.clone());
+                headers.insert("OK-ACCESS-SIGN".into(), sign);
+                headers.insert("OK-ACCESS-TIMESTAMP".into(), ts_iso);
+                headers.insert(
+                    "OK-ACCESS-PASSPHRASE".into(),
+                    creds.passphrase.clone().unwrap_or_default(),
+                );
+                headers.insert("Content-Type".into(), "application/json".into());
+                let req = SignedRequest {
+                    exchange,
+                    method: "POST".into(),
+                    url: format!("{}{path}", OKX_HOSTS[0]),
+                    headers,
+                    body,
+                    dry_run: false,
+                };
+                self.execute_signed(&req).map(|_| ())
+            }
+            ExchangeKind::Gate => {
+                let contract = format_perpetual_symbol(ExchangeKind::Gate, symbol);
+                let ts_sec = (now_ms / 1000).to_string();
+                let full_path = format!("/api/v4/futures/usdt/positions/{contract}/leverage");
+                let query = if margin_mode == MarginMode::Cross {
+                    format!("leverage=0&cross_leverage_limit={lev_int}")
+                } else {
+                    format!("leverage={lev_int}")
+                };
+                let empty_hash = sha512_hex("");
+                let sign_payload = format!("POST\n{full_path}\n{query}\n{empty_hash}\n{ts_sec}");
+                let sign = hmac_sha512_hex(&creds.api_secret, &sign_payload);
+                let mut headers = BTreeMap::new();
+                headers.insert("KEY".into(), creds.api_key.clone());
+                headers.insert("Timestamp".into(), ts_sec);
+                headers.insert("SIGN".into(), sign);
+                headers.insert("Accept".into(), "application/json".into());
+                let req = SignedRequest {
+                    exchange,
+                    method: "POST".into(),
+                    url: format!("{GATE_HOST}{full_path}?{query}"),
+                    headers,
+                    body: String::new(),
+                    dry_run: false,
+                };
+                self.execute_signed(&req).map(|_| ())
+            }
+        }
     }
 
     /// Signs and optionally dispatches an exchange order.
@@ -1121,20 +1522,45 @@ impl ExchangeClient {
                 status: "DRY_RUN".into(),
                 symbol: normalize_pair(&req.symbol).0,
                 side: req.side,
-                summary: format!("{} 签名校验通过（未发送实盘）", signed.exchange.label()),
+                summary: format!(
+                    "{} {}签名校验通过（未发送实盘）",
+                    signed.exchange.label(),
+                    req.market_kind.label()
+                ),
                 raw_body: serde_json::to_value(signed.redacted()).unwrap_or_else(|_| json!({})),
             });
         }
-        let signed = build_signed_order_request(req, creds, now_ms, false)?;
+        if req.market_kind == MarketKind::Perpetual && !req.reduce_only {
+            if let Some(lev) = req.leverage {
+                let _ = self.set_futures_leverage(
+                    req.exchange,
+                    &req.symbol,
+                    lev,
+                    req.margin_mode,
+                    creds,
+                );
+            }
+        }
+        let signed = build_signed_order_request(req, creds, Utc::now().timestamp_millis(), false)?;
         let (status, body) = self.execute_signed(&signed)?;
         parse_live_order_receipt(signed.exchange, req, status, body)
     }
 
-    /// Queries the user's real available USDT and target base asset balances on the exchange.
-    /// Also acts as a live API connectivity & signature health check.
+    /// Queries the user's real available spot USDT and target base asset balances on the exchange.
     pub fn fetch_live_balance(
         &self,
         exchange: ExchangeKind,
+        symbol: &str,
+        creds: &ExchangeCredentials,
+    ) -> Result<LiveBalance, String> {
+        self.fetch_live_balance_for_market(exchange, MarketKind::Spot, symbol, creds)
+    }
+
+    /// Queries real available balance (and active perpetual positions + contract spec when `Perpetual`).
+    pub fn fetch_live_balance_for_market(
+        &self,
+        exchange: ExchangeKind,
+        market_kind: MarketKind,
         symbol: &str,
         creds: &ExchangeCredentials,
     ) -> Result<LiveBalance, String> {
@@ -1151,6 +1577,9 @@ impl ExchangeClient {
         }
         let base = normalize_pair(symbol).0;
         let now_ms = Utc::now().timestamp_millis();
+        if market_kind == MarketKind::Perpetual {
+            return self.fetch_live_perpetual_state(exchange, &base, creds, now_ms);
+        }
         let signed = match exchange {
             ExchangeKind::Binance => {
                 let query = format!("recvWindow=5000&timestamp={now_ms}");
@@ -1220,9 +1649,180 @@ impl ExchangeClient {
         };
         Ok(LiveBalance {
             exchange,
+            market_kind: MarketKind::Spot,
             base_symbol: base,
             usdt_available,
             base_available,
+            positions: Vec::new(),
+            contract_spec: ContractSpec::default(),
+            updated_ms: now_ms,
+        })
+    }
+
+    fn fetch_live_perpetual_state(
+        &self,
+        exchange: ExchangeKind,
+        base: &str,
+        creds: &ExchangeCredentials,
+        now_ms: i64,
+    ) -> Result<LiveBalance, String> {
+        let spec = self.fetch_contract_spec(exchange, base);
+        let (usdt_available, positions) = match exchange {
+            ExchangeKind::Binance => {
+                let bal_query = format!("recvWindow=5000&timestamp={now_ms}");
+                let bal_sig = hex::encode(hmac_sha256_bytes(&creds.api_secret, &bal_query));
+                let mut headers = BTreeMap::new();
+                headers.insert("X-MBX-APIKEY".into(), creds.api_key.clone());
+                let bal_req = SignedRequest {
+                    exchange,
+                    method: "GET".into(),
+                    url: format!(
+                        "{BINANCE_FUTURES_HOST}/fapi/v2/balance?{bal_query}&signature={bal_sig}"
+                    ),
+                    headers: headers.clone(),
+                    body: String::new(),
+                    dry_run: false,
+                };
+                let (_, bal_body) = self.execute_signed(&bal_req)?;
+                let usdt = parse_binance_futures_balance(&bal_body)?;
+
+                let pos_query = format!(
+                    "recvWindow=5000&timestamp={}",
+                    Utc::now().timestamp_millis()
+                );
+                let pos_sig = hex::encode(hmac_sha256_bytes(&creds.api_secret, &pos_query));
+                let pos_req = SignedRequest {
+                    exchange,
+                    method: "GET".into(),
+                    url: format!(
+                        "{BINANCE_FUTURES_HOST}/fapi/v2/positionRisk?{pos_query}&signature={pos_sig}"
+                    ),
+                    headers,
+                    body: String::new(),
+                    dry_run: false,
+                };
+                let positions = self
+                    .execute_signed(&pos_req)
+                    .ok()
+                    .and_then(|(_, b)| parse_binance_futures_positions(&b).ok())
+                    .unwrap_or_default();
+                (usdt, positions)
+            }
+            ExchangeKind::Okx => {
+                let ts_iso = DateTime::<Utc>::from_timestamp_millis(now_ms)
+                    .unwrap_or_else(Utc::now)
+                    .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                    .to_string();
+                let bal_path = "/api/v5/account/balance";
+                let bal_sign = BASE64.encode(hmac_sha256_bytes(
+                    &creds.api_secret,
+                    &format!("{ts_iso}GET{bal_path}"),
+                ));
+                let mut headers = BTreeMap::new();
+                headers.insert("OK-ACCESS-KEY".into(), creds.api_key.clone());
+                headers.insert("OK-ACCESS-SIGN".into(), bal_sign);
+                headers.insert("OK-ACCESS-TIMESTAMP".into(), ts_iso.clone());
+                headers.insert(
+                    "OK-ACCESS-PASSPHRASE".into(),
+                    creds.passphrase.clone().unwrap_or_default(),
+                );
+                let bal_req = SignedRequest {
+                    exchange,
+                    method: "GET".into(),
+                    url: format!("{}{bal_path}", OKX_HOSTS[0]),
+                    headers,
+                    body: String::new(),
+                    dry_run: false,
+                };
+                let (_, bal_body) = self.execute_signed(&bal_req)?;
+                let (usdt, _) = parse_okx_balance(&bal_body, base)?;
+
+                let pos_path = "/api/v5/account/positions?instType=SWAP";
+                let pos_sign = BASE64.encode(hmac_sha256_bytes(
+                    &creds.api_secret,
+                    &format!("{ts_iso}GET{pos_path}"),
+                ));
+                let mut pos_headers = BTreeMap::new();
+                pos_headers.insert("OK-ACCESS-KEY".into(), creds.api_key.clone());
+                pos_headers.insert("OK-ACCESS-SIGN".into(), pos_sign);
+                pos_headers.insert("OK-ACCESS-TIMESTAMP".into(), ts_iso);
+                pos_headers.insert(
+                    "OK-ACCESS-PASSPHRASE".into(),
+                    creds.passphrase.clone().unwrap_or_default(),
+                );
+                let pos_req = SignedRequest {
+                    exchange,
+                    method: "GET".into(),
+                    url: format!("{}{pos_path}", OKX_HOSTS[0]),
+                    headers: pos_headers,
+                    body: String::new(),
+                    dry_run: false,
+                };
+                let positions = self
+                    .execute_signed(&pos_req)
+                    .ok()
+                    .and_then(|(_, b)| parse_okx_swap_positions(&b).ok())
+                    .unwrap_or_default();
+                (usdt, positions)
+            }
+            ExchangeKind::Gate => {
+                let ts_sec = (now_ms / 1000).to_string();
+                let empty_hash = sha512_hex("");
+                let bal_path = "/api/v4/futures/usdt/accounts";
+                let bal_sig = hmac_sha512_hex(
+                    &creds.api_secret,
+                    &format!("GET\n{bal_path}\n\n{empty_hash}\n{ts_sec}"),
+                );
+                let mut bal_headers = BTreeMap::new();
+                bal_headers.insert("KEY".into(), creds.api_key.clone());
+                bal_headers.insert("Timestamp".into(), ts_sec.clone());
+                bal_headers.insert("SIGN".into(), bal_sig);
+                bal_headers.insert("Accept".into(), "application/json".into());
+                let bal_req = SignedRequest {
+                    exchange,
+                    method: "GET".into(),
+                    url: format!("{GATE_HOST}{bal_path}"),
+                    headers: bal_headers,
+                    body: String::new(),
+                    dry_run: false,
+                };
+                let (_, bal_body) = self.execute_signed(&bal_req)?;
+                let usdt = parse_gate_futures_balance(&bal_body)?;
+
+                let pos_path = "/api/v4/futures/usdt/positions";
+                let pos_sig = hmac_sha512_hex(
+                    &creds.api_secret,
+                    &format!("GET\n{pos_path}\n\n{empty_hash}\n{ts_sec}"),
+                );
+                let mut pos_headers = BTreeMap::new();
+                pos_headers.insert("KEY".into(), creds.api_key.clone());
+                pos_headers.insert("Timestamp".into(), ts_sec);
+                pos_headers.insert("SIGN".into(), pos_sig);
+                pos_headers.insert("Accept".into(), "application/json".into());
+                let pos_req = SignedRequest {
+                    exchange,
+                    method: "GET".into(),
+                    url: format!("{GATE_HOST}{pos_path}"),
+                    headers: pos_headers,
+                    body: String::new(),
+                    dry_run: false,
+                };
+                let positions = self
+                    .execute_signed(&pos_req)
+                    .ok()
+                    .and_then(|(_, b)| parse_gate_futures_positions(&b).ok())
+                    .unwrap_or_default();
+                (usdt, positions)
+            }
+        };
+        Ok(LiveBalance {
+            exchange,
+            market_kind: MarketKind::Perpetual,
+            base_symbol: base.to_owned(),
+            usdt_available,
+            base_available: 0.0,
+            positions,
+            contract_spec: spec,
             updated_ms: now_ms,
         })
     }
@@ -1320,6 +1920,201 @@ pub fn parse_gate_balance(val: &Value, base_symbol: &str) -> Result<(f64, f64), 
     Ok((usdt, base))
 }
 
+pub fn parse_binance_futures_balance(val: &Value) -> Result<f64, String> {
+    let rows = val
+        .as_array()
+        .ok_or_else(|| "Binance 永续合约余额响应不是数组（请确认 API 已开启「合约交易」权限）".to_owned())?;
+    for row in rows {
+        if row["asset"]
+            .as_str()
+            .unwrap_or_default()
+            .eq_ignore_ascii_case("USDT")
+        {
+            return Ok(parse_num(&row["availableBalance"])
+                .or_else(|| parse_num(&row["balance"]))
+                .unwrap_or(0.0));
+        }
+    }
+    Ok(0.0)
+}
+
+pub fn parse_binance_futures_positions(val: &Value) -> Result<Vec<LivePerpPosition>, String> {
+    let rows = val
+        .as_array()
+        .ok_or_else(|| "Binance 合约持仓响应不是数组".to_owned())?;
+    let mut out = Vec::new();
+    for row in rows {
+        let amt = parse_num(&row["positionAmt"]).unwrap_or(0.0);
+        if amt.abs() <= 1e-12 {
+            continue;
+        }
+        let raw_sym = row["symbol"].as_str().unwrap_or_default();
+        let sym = normalize_pair(raw_sym).0;
+        let margin_mode = if row["marginType"]
+            .as_str()
+            .unwrap_or_default()
+            .eq_ignore_ascii_case("cross")
+        {
+            MarginMode::Cross
+        } else {
+            MarginMode::Isolated
+        };
+        out.push(LivePerpPosition {
+            exchange: ExchangeKind::Binance,
+            symbol: sym,
+            is_long: amt > 0.0,
+            size: amt.abs(),
+            entry_price: parse_num(&row["entryPrice"]).unwrap_or(0.0),
+            mark_price: parse_num(&row["markPrice"]).unwrap_or(0.0),
+            unrealized_pnl: parse_num(&row["unRealizedProfit"]).unwrap_or(0.0),
+            leverage: parse_num(&row["leverage"]).unwrap_or(1.0).max(1.0),
+            liquidation_price: parse_num(&row["liquidationPrice"]).filter(|v| *v > 0.0),
+            margin_mode,
+        });
+    }
+    Ok(out)
+}
+
+pub fn parse_okx_swap_positions(val: &Value) -> Result<Vec<LivePerpPosition>, String> {
+    if let Some(code) = val["code"].as_str() {
+        if code != "0" {
+            let msg = val["msg"].as_str().unwrap_or("未知错误");
+            return Err(format!("OKX 合约持仓查询失败 (code={code}): {msg}"));
+        }
+    }
+    let rows = val["data"]
+        .as_array()
+        .ok_or_else(|| "OKX 合约持仓缺少 data".to_owned())?;
+    let mut out = Vec::new();
+    for row in rows {
+        let pos = parse_num(&row["pos"]).unwrap_or(0.0);
+        if pos.abs() <= 1e-12 {
+            continue;
+        }
+        let inst_id = row["instId"].as_str().unwrap_or_default();
+        let base = inst_id
+            .split('-')
+            .next()
+            .unwrap_or(inst_id)
+            .to_ascii_uppercase();
+        let pos_side = row["posSide"].as_str().unwrap_or("net");
+        let is_long = match pos_side {
+            "long" => true,
+            "short" => false,
+            _ => pos > 0.0,
+        };
+        let margin_mode = if row["mgnMode"]
+            .as_str()
+            .unwrap_or_default()
+            .eq_ignore_ascii_case("cross")
+        {
+            MarginMode::Cross
+        } else {
+            MarginMode::Isolated
+        };
+        out.push(LivePerpPosition {
+            exchange: ExchangeKind::Okx,
+            symbol: base,
+            is_long,
+            size: pos.abs(),
+            entry_price: parse_num(&row["avgPx"]).unwrap_or(0.0),
+            mark_price: parse_num(&row["markPx"]).unwrap_or(0.0),
+            unrealized_pnl: parse_num(&row["upl"]).unwrap_or(0.0),
+            leverage: parse_num(&row["lever"]).unwrap_or(1.0).max(1.0),
+            liquidation_price: parse_num(&row["liqPx"]).filter(|v| *v > 0.0),
+            margin_mode,
+        });
+    }
+    Ok(out)
+}
+
+pub fn parse_gate_futures_balance(val: &Value) -> Result<f64, String> {
+    if let Some(label) = val["label"].as_str() {
+        let msg = val["message"].as_str().unwrap_or(label);
+        return Err(format!("Gate.io 合约账户查询失败: {msg}"));
+    }
+    parse_num(&val["available"])
+        .or_else(|| parse_num(&val["total"]))
+        .ok_or_else(|| "Gate.io 永续合约余额缺少 available（请确认 API 已开启「合约」权限）".to_owned())
+}
+
+pub fn parse_gate_futures_positions(val: &Value) -> Result<Vec<LivePerpPosition>, String> {
+    let rows = val
+        .as_array()
+        .ok_or_else(|| "Gate.io 合约持仓响应不是数组".to_owned())?;
+    let mut out = Vec::new();
+    for row in rows {
+        let sz = parse_num(&row["size"]).unwrap_or(0.0);
+        if sz.abs() <= 1e-12 {
+            continue;
+        }
+        let contract = row["contract"].as_str().unwrap_or_default();
+        let sym = normalize_pair(contract).0;
+        let lev = parse_num(&row["leverage"]).unwrap_or(0.0);
+        let (margin_mode, effective_lev) = if lev <= 0.0 {
+            (
+                MarginMode::Cross,
+                parse_num(&row["cross_leverage_limit"]).unwrap_or(1.0).max(1.0),
+            )
+        } else {
+            (MarginMode::Isolated, lev)
+        };
+        out.push(LivePerpPosition {
+            exchange: ExchangeKind::Gate,
+            symbol: sym,
+            is_long: sz > 0.0,
+            size: sz.abs(),
+            entry_price: parse_num(&row["entry_price"]).unwrap_or(0.0),
+            mark_price: parse_num(&row["mark_price"]).unwrap_or(0.0),
+            unrealized_pnl: parse_num(&row["unrealised_pnl"]).unwrap_or(0.0),
+            leverage: effective_lev,
+            liquidation_price: parse_num(&row["liq_price"]).filter(|v| *v > 0.0),
+            margin_mode,
+        });
+    }
+    Ok(out)
+}
+
+pub fn parse_gate_futures_book(val: &Value, symbol: &str) -> Result<OrderBook, String> {
+    let parse_side = |arr: &Vec<Value>| -> Vec<OrderBookLevel> {
+        arr.iter()
+            .filter_map(|row| {
+                if let Some(obj) = row.as_object() {
+                    let price = obj.get("p").and_then(parse_num)?;
+                    let size = obj.get("s").and_then(parse_num)?;
+                    (price > 0.0 && size > 0.0).then_some(OrderBookLevel { price, size })
+                } else {
+                    let pair = row.as_array()?;
+                    if pair.len() < 2 {
+                        return None;
+                    }
+                    let price = parse_num(&pair[0])?;
+                    let size = parse_num(&pair[1])?;
+                    (price > 0.0 && size > 0.0).then_some(OrderBookLevel { price, size })
+                }
+            })
+            .collect()
+    };
+    let bids = parse_side(
+        val["bids"]
+            .as_array()
+            .ok_or_else(|| "Gate.io 合约订单簿缺少 bids".to_owned())?,
+    );
+    let asks = parse_side(
+        val["asks"]
+            .as_array()
+            .ok_or_else(|| "Gate.io 合约订单簿缺少 asks".to_owned())?,
+    );
+    let ts = parse_i64(&val["current"]).unwrap_or_else(|| Utc::now().timestamp_millis());
+    Ok(OrderBook {
+        exchange: ExchangeKind::Gate,
+        symbol: normalize_pair(symbol).0,
+        timestamp_ms: ts,
+        bids,
+        asks,
+    })
+}
+
 fn parse_live_order_receipt(
     exchange: ExchangeKind,
     req: &OrderRequest,
@@ -1327,10 +2122,19 @@ fn parse_live_order_receipt(
     body: Value,
 ) -> Result<LiveOrderReceipt, String> {
     let base = normalize_pair(&req.symbol).0;
+    let mkt = req.market_kind.label();
+    let side_zh = match (req.market_kind, req.reduce_only, req.side) {
+        (MarketKind::Perpetual, false, OrderSide::Buy) => "开多",
+        (MarketKind::Perpetual, false, OrderSide::Sell) => "开空",
+        (MarketKind::Perpetual, true, OrderSide::Buy) => "平空",
+        (MarketKind::Perpetual, true, OrderSide::Sell) => "平多",
+        (MarketKind::Spot, _, OrderSide::Buy) => "买入",
+        (MarketKind::Spot, _, OrderSide::Sell) => "卖出",
+    };
     match exchange {
         ExchangeKind::Binance => {
             if let Some(msg) = body["msg"].as_str() {
-                return Err(format!("Binance 实盘下单被拒: {msg}"));
+                return Err(format!("Binance {mkt}实盘下单被拒: {msg}"));
             }
             let order_id = body["orderId"]
                 .as_i64()
@@ -1338,14 +2142,15 @@ fn parse_live_order_receipt(
                 .or_else(|| body["orderId"].as_str().map(str::to_owned))
                 .unwrap_or_else(|| format!("HTTP-{http_status}"));
             let status = body["status"].as_str().unwrap_or("SUBMITTED").to_owned();
-            let side_zh = if req.side == OrderSide::Buy { "买入" } else { "卖出" };
             Ok(LiveOrderReceipt {
                 exchange,
                 order_id: order_id.clone(),
                 status: status.clone(),
                 symbol: base.clone(),
                 side: req.side,
-                summary: format!("Binance 实盘{side_zh} {base} 成功 | 订单号 #{order_id} | 状态 {status}"),
+                summary: format!(
+                    "Binance {mkt}{side_zh} {base} 成功 | 订单号 #{order_id} | 状态 {status}"
+                ),
                 raw_body: body,
             })
         }
@@ -1359,27 +2164,26 @@ fn parse_live_order_receipt(
                     .filter(|s| !s.is_empty())
                     .or_else(|| body["msg"].as_str())
                     .unwrap_or("未知错误");
-                return Err(format!("OKX 实盘下单被拒 (code={s_code}): {s_msg}"));
+                return Err(format!("OKX {mkt}实盘下单被拒 (code={s_code}): {s_msg}"));
             }
             let order_id = first
                 .and_then(|r| r["ordId"].as_str())
                 .unwrap_or("OK")
                 .to_owned();
-            let side_zh = if req.side == OrderSide::Buy { "买入" } else { "卖出" };
             Ok(LiveOrderReceipt {
                 exchange,
                 order_id: order_id.clone(),
                 status: "SUBMITTED".into(),
                 symbol: base.clone(),
                 side: req.side,
-                summary: format!("OKX 实盘{side_zh} {base} 成功 | 订单号 #{order_id}"),
+                summary: format!("OKX {mkt}{side_zh} {base} 成功 | 订单号 #{order_id}"),
                 raw_body: body,
             })
         }
         ExchangeKind::Gate => {
             if let Some(label) = body["label"].as_str() {
                 let msg = body["message"].as_str().unwrap_or(label);
-                return Err(format!("Gate.io 实盘下单被拒: {msg}"));
+                return Err(format!("Gate.io {mkt}实盘下单被拒: {msg}"));
             }
             let order_id = body["id"]
                 .as_str()
@@ -1387,14 +2191,15 @@ fn parse_live_order_receipt(
                 .or_else(|| body["id"].as_i64().map(|v| v.to_string()))
                 .unwrap_or_else(|| format!("HTTP-{http_status}"));
             let status = body["status"].as_str().unwrap_or("SUBMITTED").to_owned();
-            let side_zh = if req.side == OrderSide::Buy { "买入" } else { "卖出" };
             Ok(LiveOrderReceipt {
                 exchange,
                 order_id: order_id.clone(),
                 status: status.clone(),
                 symbol: base.clone(),
                 side: req.side,
-                summary: format!("Gate.io 实盘{side_zh} {base} 成功 | 订单号 #{order_id} | 状态 {status}"),
+                summary: format!(
+                    "Gate.io {mkt}{side_zh} {base} 成功 | 订单号 #{order_id} | 状态 {status}"
+                ),
                 raw_body: body,
             })
         }
@@ -1609,6 +2414,7 @@ mod tests {
         let creds = ExchangeCredentials::new("test_bn_key", "test_bn_secret", None);
         let req = OrderRequest {
             exchange: ExchangeKind::Binance,
+            market_kind: MarketKind::Spot,
             symbol: "BTC".into(),
             side: OrderSide::Buy,
             order_type: OrderType::Limit,
@@ -1616,6 +2422,8 @@ mod tests {
             price: Some(68500.0),
             time_in_force: TimeInForce::Gtc,
             reduce_only: false,
+            margin_mode: MarginMode::Isolated,
+            leverage: None,
             client_order_id: Some("vd-1001".into()),
         };
         let signed = build_signed_order_request(&req, &creds, 1_700_000_000_000, true).unwrap();
@@ -1641,6 +2449,7 @@ mod tests {
         let creds = ExchangeCredentials::new("okx_key", "okx_secret", Some("my_pass".into()));
         let req = OrderRequest {
             exchange: ExchangeKind::Okx,
+            market_kind: MarketKind::Spot,
             symbol: "ETH/USDT".into(),
             side: OrderSide::Sell,
             order_type: OrderType::Market,
@@ -1648,6 +2457,8 @@ mod tests {
             price: None,
             time_in_force: TimeInForce::Ioc,
             reduce_only: false,
+            margin_mode: MarginMode::Isolated,
+            leverage: None,
             client_order_id: None,
         };
         let signed = build_signed_order_request(&req, &creds, 1_700_000_000_123, true).unwrap();
@@ -1673,6 +2484,7 @@ mod tests {
         let creds = ExchangeCredentials::new("gate_key", "gate_secret", None);
         let req = OrderRequest {
             exchange: ExchangeKind::Gate,
+            market_kind: MarketKind::Spot,
             symbol: "SOL".into(),
             side: OrderSide::Buy,
             order_type: OrderType::Limit,
@@ -1680,6 +2492,8 @@ mod tests {
             price: Some(150.5),
             time_in_force: TimeInForce::Gtc,
             reduce_only: false,
+            margin_mode: MarginMode::Isolated,
+            leverage: None,
             client_order_id: Some("paper1".into()),
         };
         let signed = build_signed_order_request(&req, &creds, 1_700_000_000_000, false).unwrap();
@@ -1744,6 +2558,7 @@ mod tests {
         let creds = ExchangeCredentials::new("k", "s", None);
         let req = OrderRequest {
             exchange: ExchangeKind::Binance,
+            market_kind: MarketKind::Spot,
             symbol: "BTC".into(),
             side: OrderSide::Buy,
             order_type: OrderType::Market,
@@ -1751,6 +2566,8 @@ mod tests {
             price: None,
             time_in_force: TimeInForce::Ioc,
             reduce_only: false,
+            margin_mode: MarginMode::Isolated,
+            leverage: None,
             client_order_id: None,
         };
         // Dry-run succeeds
@@ -1790,5 +2607,117 @@ mod tests {
             {"currency": "SOL", "available": "12.5"}
         ]);
         assert_eq!(parse_gate_balance(&gate, "SOL").unwrap(), (500.25, 12.5));
+    }
+
+    #[test]
+    fn signs_perpetual_futures_orders_for_all_three_exchanges() {
+        // 1. Binance USD-M Futures
+        let bn_creds = ExchangeCredentials::new("bn_k", "bn_s", None);
+        let bn_req = OrderRequest {
+            exchange: ExchangeKind::Binance,
+            market_kind: MarketKind::Perpetual,
+            symbol: "BTC".into(),
+            side: OrderSide::Sell,
+            order_type: OrderType::Market,
+            quantity: 0.02,
+            price: None,
+            time_in_force: TimeInForce::Ioc,
+            reduce_only: true,
+            margin_mode: MarginMode::Isolated,
+            leverage: Some(5.0),
+            client_order_id: Some("perp1".into()),
+        };
+        let bn_signed = build_signed_order_request(&bn_req, &bn_creds, 1_700_000_000_000, false).unwrap();
+        assert!(bn_signed.url.starts_with("https://fapi.binance.com/fapi/v1/order?"));
+        assert!(bn_signed.url.contains("symbol=BTCUSDT&side=SELL&type=MARKET&quantity=0.02&reduceOnly=true"));
+
+        // 2. OKX USDT-SWAP
+        let okx_creds = ExchangeCredentials::new("ok_k", "ok_s", Some("ok_p".into()));
+        let okx_req = OrderRequest {
+            exchange: ExchangeKind::Okx,
+            market_kind: MarketKind::Perpetual,
+            symbol: "ETH".into(),
+            side: OrderSide::Buy,
+            order_type: OrderType::Market,
+            quantity: 3.0,
+            price: None,
+            time_in_force: TimeInForce::Ioc,
+            reduce_only: false,
+            margin_mode: MarginMode::Cross,
+            leverage: Some(10.0),
+            client_order_id: None,
+        };
+        let okx_signed = build_signed_order_request(&okx_req, &okx_creds, 1_700_000_000_000, true).unwrap();
+        assert!(okx_signed.body.contains("\"instId\":\"ETH-USDT-SWAP\""));
+        assert!(okx_signed.body.contains("\"tdMode\":\"cross\""));
+        assert!(!okx_signed.body.contains("tgtCcy"));
+
+        // 3. Gate.io USDT Perpetual (negative size for short)
+        let gt_creds = ExchangeCredentials::new("gt_k", "gt_s", None);
+        let gt_req = OrderRequest {
+            exchange: ExchangeKind::Gate,
+            market_kind: MarketKind::Perpetual,
+            symbol: "SOL".into(),
+            side: OrderSide::Sell,
+            order_type: OrderType::Market,
+            quantity: 12.0,
+            price: None,
+            time_in_force: TimeInForce::Ioc,
+            reduce_only: false,
+            margin_mode: MarginMode::Isolated,
+            leverage: Some(5.0),
+            client_order_id: Some("gperp".into()),
+        };
+        let gt_signed = build_signed_order_request(&gt_req, &gt_creds, 1_700_000_000_000, false).unwrap();
+        assert_eq!(gt_signed.url, "https://api.gateio.ws/api/v4/futures/usdt/orders");
+        assert!(gt_signed.body.contains("\"contract\":\"SOL_USDT\""));
+        assert!(gt_signed.body.contains("\"size\":-12"));
+        assert!(gt_signed.body.contains("\"price\":\"0\""));
+    }
+
+    #[test]
+    fn parses_perpetual_balances_positions_and_gate_futures_book() {
+        let bn_bal = json!([{"asset":"USDT","availableBalance":"2500.50"}]);
+        assert_eq!(parse_binance_futures_balance(&bn_bal).unwrap(), 2500.5);
+
+        let bn_pos = json!([{
+            "symbol":"BTCUSDT","positionAmt":"-0.05","entryPrice":"90000","markPrice":"89500",
+            "unRealizedProfit":"25.0","leverage":"5","liquidationPrice":"106000","marginType":"isolated"
+        }]);
+        let bp = parse_binance_futures_positions(&bn_pos).unwrap();
+        assert_eq!(bp.len(), 1);
+        assert!(!bp[0].is_long);
+        assert_eq!(bp[0].symbol, "BTC");
+        assert_eq!(bp[0].size, 0.05);
+
+        let okx_pos = json!({"code":"0","data":[{
+            "instId":"ETH-USDT-SWAP","pos":"4","posSide":"net","avgPx":"3000","markPx":"3050",
+            "upl":"20.0","lever":"10","liqPx":"2720","mgnMode":"cross"
+        }]});
+        let op = parse_okx_swap_positions(&okx_pos).unwrap();
+        assert_eq!(op.len(), 1);
+        assert!(op[0].is_long);
+        assert_eq!(op[0].margin_mode, MarginMode::Cross);
+
+        let gt_bal = json!({"available":"777.25","total":"900.0"});
+        assert_eq!(parse_gate_futures_balance(&gt_bal).unwrap(), 777.25);
+
+        let gt_pos = json!([{
+            "contract":"SOL_USDT","size":-10,"entry_price":"180","mark_price":"175",
+            "unrealised_pnl":"5.0","leverage":"5","liq_price":"210"
+        }]);
+        let gp = parse_gate_futures_positions(&gt_pos).unwrap();
+        assert_eq!(gp.len(), 1);
+        assert!(!gp[0].is_long);
+        assert_eq!(gp[0].size, 10.0);
+
+        let gt_book = json!({
+            "current": 1700000000,
+            "bids": [{"p": "175.1", "s": 200}],
+            "asks": [{"p": "175.2", "s": 150}]
+        });
+        let gb = parse_gate_futures_book(&gt_book, "SOL").unwrap();
+        assert_eq!(gb.best_bid(), Some(175.1));
+        assert_eq!(gb.best_ask(), Some(175.2));
     }
 }

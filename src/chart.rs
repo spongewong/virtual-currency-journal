@@ -164,6 +164,386 @@ pub fn draw_fullscreen_cursor(ctx: &egui::Context) {
     ctx.set_cursor_icon(egui::CursorIcon::None);
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ProjectionMode {
+    #[default]
+    Bullish,
+    Range,
+    Bearish,
+}
+
+impl ProjectionMode {
+    pub const ALL: [Self; 3] = [Self::Bullish, Self::Range, Self::Bearish];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bullish => "看涨",
+            Self::Range => "震荡",
+            Self::Bearish => "看跌",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProjectionConfig {
+    pub enabled: bool,
+    pub mode: ProjectionMode,
+    pub overlay_all: bool,
+    pub bars_ahead: usize,
+}
+
+impl Default for ProjectionConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: ProjectionMode::Bullish,
+            overlay_all: false,
+            bars_ahead: 12,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ScenarioPath {
+    pub mode: ProjectionMode,
+    pub waypoints: [(f32, f64); 5],
+    pub invalidation: f64,
+    pub retest: f64,
+    pub target1: f64,
+    pub target2: f64,
+}
+
+/// Computes causal Bullish / Range / Bearish future trajectories anchored on the latest bar's close,
+/// ATR(14) volatility, and recent swing support/resistance levels.
+pub fn compute_projection_scenarios(
+    candles: &[Candle],
+    support: Option<f64>,
+    resistance: Option<f64>,
+) -> Option<[ScenarioPath; 3]> {
+    let last = candles.last()?;
+    let last_px = last.close;
+    if !last_px.is_finite() || last_px <= 0.0 {
+        return None;
+    }
+
+    // ATR(14) over recent bars
+    let start = candles.len().saturating_sub(15);
+    let mut tr_sum = 0.0;
+    let mut tr_cnt = 0usize;
+    for i in (start + 1)..candles.len() {
+        let cur = &candles[i];
+        let prev = &candles[i - 1];
+        let tr = (cur.high - cur.low)
+            .max((cur.high - prev.close).abs())
+            .max((cur.low - prev.close).abs());
+        if tr.is_finite() && tr > 0.0 {
+            tr_sum += tr;
+            tr_cnt += 1;
+        }
+    }
+    let raw_atr = if tr_cnt > 0 {
+        tr_sum / tr_cnt as f64
+    } else {
+        (last.high - last.low).abs().max(last_px * 0.008)
+    };
+    let atr = raw_atr.clamp(last_px * 0.002, last_px * 0.12);
+
+    // Recent 30-bar swing context
+    let lookback = &candles[candles.len().saturating_sub(30)..];
+    let swing_hi = lookback.iter().map(|c| c.high).fold(last_px, f64::max);
+    let swing_lo = lookback.iter().map(|c| c.low).fold(last_px, f64::min);
+
+    let near_sup = support
+        .filter(|&s| s > 0.0 && s < last_px && last_px - s <= atr * 4.0)
+        .unwrap_or((last_px - 0.85 * atr).max(swing_lo * 0.995));
+    let near_res = resistance
+        .filter(|&r| r > last_px && r - last_px <= atr * 4.0)
+        .unwrap_or((last_px + 0.85 * atr).min(swing_hi * 1.005));
+
+    // 1. Bullish (看涨): pullback retest -> Target 1 -> continuation -> Target 2
+    let bull_retest = (last_px - 0.55 * atr)
+        .max(near_sup.min(last_px - 0.25 * atr))
+        .max(last_px * 0.2);
+    let bull_inval = (bull_retest - 0.95 * atr).max(last_px * 0.05);
+    let bull_t1 = (last_px + 1.45 * atr).max(near_res);
+    let bull_t2 = bull_t1 + 1.15 * atr;
+    let bull_mid_pb = bull_t1 - 0.55 * atr;
+    let bullish = ScenarioPath {
+        mode: ProjectionMode::Bullish,
+        waypoints: [
+            (0.0, last_px),
+            (0.24, bull_retest),
+            (0.56, bull_t1),
+            (0.76, bull_mid_pb.max(last_px + 0.2 * atr)),
+            (1.0, bull_t2),
+        ],
+        invalidation: bull_inval,
+        retest: bull_retest,
+        target1: bull_t1,
+        target2: bull_t2,
+    };
+
+    // 2. Range (震荡): oscillation between upper resistance and lower support
+    let rng_hi = (last_px + 1.05 * atr).max(near_res);
+    let rng_lo = (last_px - 1.05 * atr).min(near_sup).max(last_px * 0.1);
+    let rng_mid = (rng_hi + rng_lo) * 0.5;
+    let rng_inval = (rng_lo - 0.75 * atr).max(last_px * 0.05);
+    let range = ScenarioPath {
+        mode: ProjectionMode::Range,
+        waypoints: [
+            (0.0, last_px),
+            (0.25, rng_hi),
+            (0.55, rng_lo),
+            (0.80, rng_mid + (rng_hi - rng_lo) * 0.28),
+            (1.0, rng_mid),
+        ],
+        invalidation: rng_inval,
+        retest: rng_mid,
+        target1: rng_hi,
+        target2: rng_lo,
+    };
+
+    // 3. Bearish (看跌): counter-rally retest (反抽) -> Target 1 -> bounce -> Target 2
+    let bear_retest = (last_px + 0.55 * atr).min(near_res.max(last_px + 0.25 * atr));
+    let bear_inval = bear_retest + 0.95 * atr;
+    let bear_t1 = (last_px - 1.45 * atr).min(near_sup).max(last_px * 0.15);
+    let bear_t2 = (bear_t1 - 1.15 * atr).max(last_px * 0.05);
+    let bear_mid_bounce = (bear_t1 + 0.55 * atr).min(last_px - 0.2 * atr);
+    let bearish = ScenarioPath {
+        mode: ProjectionMode::Bearish,
+        waypoints: [
+            (0.0, last_px),
+            (0.24, bear_retest),
+            (0.56, bear_t1),
+            (0.76, bear_mid_bounce),
+            (1.0, bear_t2),
+        ],
+        invalidation: bear_inval,
+        retest: bear_retest,
+        target1: bear_t1,
+        target2: bear_t2,
+    };
+
+    Some([bullish, range, bearish])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_projection_overlay(
+    painter: &egui::Painter,
+    candle_rect: Rect,
+    plot: Rect,
+    now_x: f32,
+    scenarios: &[ScenarioPath; 3],
+    cfg: ProjectionConfig,
+    y: &dyn Fn(f64) -> f32,
+) {
+    let future_right = (plot.right() - 6.0).max(now_x + 36.0);
+    // Reserve right 108px for callout labels if wide enough, keeping trajectory crisp on the left portion.
+    let label_zone_w = ((future_right - now_x) * 0.42).clamp(64.0, 108.0);
+    let path_end_x = (future_right - label_zone_w).max(now_x + 28.0);
+
+    // 1. Vertical dashed divider right at current bar ("now")
+    painter.extend(egui::Shape::dashed_line(
+        &[pos2(now_x, candle_rect.top()), pos2(now_x, plot.bottom())],
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(180, 190, 210, 120)),
+        3.0,
+        3.5,
+    ));
+
+    let active_idx = match cfg.mode {
+        ProjectionMode::Bullish => 0,
+        ProjectionMode::Range => 1,
+        ProjectionMode::Bearish => 2,
+    };
+    let mode_color = |m: ProjectionMode| match m {
+        ProjectionMode::Bullish => Color32::from_rgb(46, 204, 148),
+        ProjectionMode::Range => Color32::from_rgb(98, 200, 245),
+        ProjectionMode::Bearish => Color32::from_rgb(242, 92, 134),
+    };
+
+    let clamp_y = |v: f64| y(v).clamp(candle_rect.top() + 8.0, candle_rect.bottom() - 8.0);
+    let to_pts = |s: &ScenarioPath| -> Vec<Pos2> {
+        s.waypoints
+            .iter()
+            .map(|(t, p)| pos2(now_x + (path_end_x - now_x) * *t, clamp_y(*p)))
+            .collect()
+    };
+
+    // 2. If overlay_all is enabled, draw the two non-active trajectories softly underneath
+    if cfg.overlay_all {
+        for (i, sc) in scenarios.iter().enumerate() {
+            if i == active_idx {
+                continue;
+            }
+            let c = mode_color(sc.mode);
+            let soft = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 95);
+            let pts = to_pts(sc);
+            painter.extend(egui::Shape::dashed_line(&pts, Stroke::new(1.1_f32, soft), 3.0, 3.0));
+            if let Some(&last_pt) = pts.last() {
+                painter.circle_filled(last_pt, 2.2, soft);
+            }
+        }
+    }
+
+    // 3. Draw active scenario zones, horizontal reference lines, trajectory, arrowhead, and callout tags
+    let active = &scenarios[active_idx];
+    let col = mode_color(active.mode);
+    let inval_col = Color32::from_rgb(246, 70, 93);
+    let retest_col = Color32::from_rgb(186, 138, 255);
+    let t1_col = if active.mode == ProjectionMode::Bearish {
+        Color32::from_rgb(104, 214, 198)
+    } else {
+        col
+    };
+    let t2_col = Color32::from_rgb(86, 224, 186);
+
+    let y_now = clamp_y(active.waypoints[0].1);
+    let y_inv = clamp_y(active.invalidation);
+    let y_ret = clamp_y(active.retest);
+    let y_t1 = clamp_y(active.target1);
+    let y_t2 = clamp_y(active.target2);
+
+    // Subtle shaded invalidation (risk) and target (reward) zones
+    let inv_rect = Rect::from_min_max(
+        pos2(now_x, y_now.min(y_inv)),
+        pos2(path_end_x, y_now.max(y_inv)),
+    );
+    painter.rect_filled(
+        inv_rect,
+        2.0,
+        Color32::from_rgba_unmultiplied(246, 70, 93, 24),
+    );
+    let tgt_y_top = y_now.min(y_t1).min(y_t2);
+    let tgt_y_bot = y_now.max(y_t1).max(y_t2);
+    let tgt_rect = Rect::from_min_max(pos2(now_x, tgt_y_top), pos2(path_end_x, tgt_y_bot));
+    painter.rect_filled(
+        tgt_rect,
+        2.0,
+        Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 20),
+    );
+
+    // Horizontal dashed levels across future projection zone
+    let levels: [(&str, f64, f32, Color32); 4] = match active.mode {
+        ProjectionMode::Bullish => [
+            ("目标 2", active.target2, y_t2, t2_col),
+            ("目标 1", active.target1, y_t1, t1_col),
+            ("回踩", active.retest, y_ret, retest_col),
+            ("失效", active.invalidation, y_inv, inval_col),
+        ],
+        ProjectionMode::Bearish => [
+            ("失效", active.invalidation, y_inv, inval_col),
+            ("反抽", active.retest, y_ret, retest_col),
+            ("目标 1", active.target1, y_t1, t1_col),
+            ("目标 2", active.target2, y_t2, t2_col),
+        ],
+        ProjectionMode::Range => [
+            ("压力", active.target1, y_t1, inval_col),
+            ("中轴", active.retest, y_ret, retest_col),
+            ("支撑", active.target2, y_t2, t2_col),
+            ("失效", active.invalidation, y_inv, Color32::from_rgb(240, 185, 11)),
+        ],
+    };
+
+    for &(_, _, ly, lc) in &levels {
+        painter.extend(egui::Shape::dashed_line(
+            &[pos2(now_x, ly), pos2(future_right, ly)],
+            Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(lc.r(), lc.g(), lc.b(), 145)),
+            3.0,
+            3.0,
+        ));
+    }
+
+    // Active scenario dashed path + hollow waypoint circles + directional arrowhead
+    let pts = to_pts(active);
+    painter.extend(egui::Shape::dashed_line(
+        &pts,
+        Stroke::new(1.8_f32, col),
+        4.0,
+        3.0,
+    ));
+    // Anchor circle at "now"
+    painter.circle(
+        pts[0],
+        3.2,
+        Color32::from_rgb(16, 18, 28),
+        Stroke::new(1.6_f32, Color32::WHITE),
+    );
+    // Intermediate pivot circles
+    for &p in &pts[1..pts.len() - 1] {
+        painter.circle(
+            p,
+            3.1,
+            Color32::from_rgb(16, 18, 28),
+            Stroke::new(1.5_f32, col),
+        );
+    }
+    // Arrowhead at final waypoint
+    if pts.len() >= 2 {
+        let p_prev = pts[pts.len() - 2];
+        let p_tip = pts[pts.len() - 1];
+        let dir = (p_tip - p_prev).normalized();
+        if dir.length_sq() > 0.01 {
+            let perp = vec2(-dir.y, dir.x);
+            let arrow_len = 8.0_f32;
+            let arrow_w = 4.2_f32;
+            let base = p_tip - dir * arrow_len;
+            painter.add(egui::Shape::convex_polygon(
+                vec![p_tip, base + perp * arrow_w, base - perp * arrow_w],
+                col,
+                Stroke::NONE,
+            ));
+        }
+    }
+
+    // Right-aligned callout tags with anti-overlap vertical layout
+    let mut sorted: Vec<(&str, f64, f32, Color32)> = levels.to_vec();
+    sorted.sort_by(|a, b| a.2.total_cmp(&b.2));
+    let tag_h = 16.0_f32;
+    let mut placed_y: Vec<f32> = Vec::with_capacity(sorted.len());
+    for &(_, _, raw_y, _) in &sorted {
+        let mut cy = raw_y.clamp(candle_rect.top() + tag_h * 0.5 + 2.0, candle_rect.bottom() - tag_h * 0.5 - 2.0);
+        if let Some(&prev) = placed_y.last() {
+            if cy < prev + tag_h + 2.0 {
+                cy = prev + tag_h + 2.0;
+            }
+        }
+        placed_y.push(cy);
+    }
+    // Pull back up from bottom if overflowed
+    let max_cy = candle_rect.bottom() - tag_h * 0.5 - 2.0;
+    for idx in (0..placed_y.len()).rev() {
+        if placed_y[idx] > max_cy {
+            placed_y[idx] = max_cy;
+        }
+        if idx > 0 && placed_y[idx - 1] > placed_y[idx] - tag_h - 2.0 {
+            placed_y[idx - 1] = (placed_y[idx] - tag_h - 2.0).max(candle_rect.top() + tag_h * 0.5 + 2.0);
+        }
+    }
+
+    for (idx, &(lbl, val, _, lc)) in sorted.iter().enumerate() {
+        let cy = placed_y[idx];
+        let txt = format!("{lbl} {}", price(val));
+        let galley = painter.layout_no_wrap(txt, FontId::proportional(9.5), lc);
+        let box_w = (galley.size().x + 10.0).min(future_right - now_x - 4.0);
+        let box_rect = Rect::from_min_size(
+            pos2(future_right - box_w, cy - tag_h * 0.5),
+            vec2(box_w, tag_h),
+        );
+        painter.rect(
+            box_rect,
+            4.0,
+            Color32::from_rgba_premultiplied(16, 15, 26, 224),
+            Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(lc.r(), lc.g(), lc.b(), 185)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(
+            pos2(box_rect.left() + 5.0, cy - galley.size().y * 0.5),
+            galley,
+            lc,
+        );
+    }
+}
+
 pub struct Chart {
     candles: Vec<Candle>,
     averages: [Vec<Option<f64>>; 4],
@@ -421,6 +801,10 @@ impl Chart {
                 .is_some_and(|stamp| stamp.elapsed().as_secs() <= 15)
     }
 
+    pub fn latest_bar_stamp(&self) -> Option<i64> {
+        self.candles.last().map(|c| c.stamp)
+    }
+
     pub fn reset_zoom(&mut self) {
         self.bars = DEFAULT_BARS;
         self.pan_offset = 0;
@@ -468,6 +852,7 @@ impl Chart {
         ema_layers: EmaLayers,
         log_scale: bool,
         trade_plan: Option<&crate::resonance::TradePlan>,
+        projection: ProjectionConfig,
     ) {
         let time_format = period.time_format();
         let font = FontId::proportional(10.0);
@@ -497,13 +882,21 @@ impl Chart {
             &[][..]
         };
 
+        let show_projection = projection.enabled && self.pan_offset == 0 && visible.len() >= 2;
+        let future_slots = if show_projection {
+            (visible.len() as f32 * 0.36).clamp(projection.bars_ahead as f32, 34.0)
+        } else {
+            0.0
+        };
+
         // Determine hovered bar index early so the top EMA legend reflects live/hovered EMA values.
         let hover_idx = pointer.and_then(|pt| {
             if visible.is_empty() || !plot.contains(pt) {
                 return None;
             }
-            let width = plot.width() / visible.len() as f32;
-            Some((((pt.x - plot.left()).max(0.0) / width) as usize).min(visible.len() - 1))
+            let width = plot.width() / (visible.len() as f32 + future_slots);
+            let idx = ((pt.x - plot.left()).max(0.0) / width) as usize;
+            (idx < visible.len()).then_some(idx)
         });
         let inspect_global = hover_idx
             .map(|i| first + i)
@@ -694,6 +1087,26 @@ impl Chart {
                 }
             }
         }
+        let projection_scenarios = if show_projection {
+            compute_projection_scenarios(visible, support, resistance)
+        } else {
+            None
+        };
+        if let Some(ref scenarios) = projection_scenarios {
+            let active_idx = match projection.mode {
+                ProjectionMode::Bullish => 0,
+                ProjectionMode::Range => 1,
+                ProjectionMode::Bearish => 2,
+            };
+            let sc = &scenarios[active_idx];
+            let vis_span = (high - low).max(high * 0.02);
+            for lv in [sc.invalidation, sc.retest, sc.target1, sc.target2] {
+                if lv > 0.0 && lv >= low - vis_span * 0.45 && lv <= high + vis_span * 0.45 {
+                    low = low.min(lv);
+                    high = high.max(lv);
+                }
+            }
+        }
         let padding = ((high - low) * 0.08).max(high * 0.00001).max(1e-12);
         let lin_low = low - padding;
         let lin_high = high + padding;
@@ -706,7 +1119,7 @@ impl Chart {
         } else {
             (0.0, 1.0)
         };
-        let width = plot.width() / visible.len() as f32;
+        let width = plot.width() / (visible.len() as f32 + future_slots);
         let x = |i: usize| plot.left() + (i as f32 + 0.5) * width;
         let y = |value: f64| {
             let ratio = if log_active {
@@ -1584,6 +1997,20 @@ impl Chart {
             }
         }
 
+        // Future Trajectory Projection ("走势推演") overlay on the right-hand forecast canvas.
+        if let Some(ref scenarios) = projection_scenarios {
+            let now_x = x(visible.len() - 1);
+            draw_projection_overlay(
+                &painter,
+                candle_rect,
+                plot,
+                now_x,
+                scenarios,
+                projection,
+                &y,
+            );
+        }
+
         // Live last-price dashed line + glowing price tag on right axis.
         if self.pan_offset == 0 {
             let last_bar = visible[visible.len() - 1];
@@ -2008,5 +2435,42 @@ mod tests {
         assert_eq!(ov1.fvgs.len(), ov2.fvgs.len());
         assert_eq!(ov1.wolfe.is_some(), ov2.wolfe.is_some());
         assert_eq!(ov1.channel.is_some(), ov2.channel.is_some());
+    }
+
+    #[test]
+    fn projection_scenarios_keep_strict_price_ordering() {
+        let bars: Vec<Candle> = (0..40)
+            .map(|i| {
+                let p = 3.70 + ((i as f64) * 0.25).sin() * 0.08;
+                Candle {
+                    stamp: 1_700_000_000_000 + i as i64 * 60_000,
+                    open: p - 0.01,
+                    high: p + 0.03,
+                    low: p - 0.03,
+                    close: p,
+                    volume: Some(1_000.0),
+                    taker_buy_volume: None,
+                }
+            })
+            .collect();
+        let last_px = bars.last().unwrap().close;
+        let [bull, rng, bear] = compute_projection_scenarios(&bars, Some(3.62), Some(3.84)).unwrap();
+
+        // Bullish: invalidation < retest < last < target1 < target2
+        assert!(bull.invalidation < bull.retest);
+        assert!(bull.retest < last_px);
+        assert!(last_px < bull.target1);
+        assert!(bull.target1 < bull.target2);
+
+        // Bearish: invalidation > retest > last > target1 > target2
+        assert!(bear.invalidation > bear.retest);
+        assert!(bear.retest > last_px);
+        assert!(last_px > bear.target1);
+        assert!(bear.target1 > bear.target2);
+
+        // Range: invalidation < support(target2) < mid(retest) < resistance(target1)
+        assert!(rng.invalidation < rng.target2);
+        assert!(rng.target2 < rng.retest);
+        assert!(rng.retest < rng.target1);
     }
 }

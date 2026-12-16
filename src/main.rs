@@ -1324,6 +1324,7 @@ struct Diary {
     glass: Arc<Mutex<glass::Glass>>,
     zoom_before_compact: bool,
     window_blur_applied: bool,
+    projection: chart::ProjectionConfig,
 }
 
 impl Diary {
@@ -1582,7 +1583,25 @@ impl Diary {
             glass: Arc::new(Mutex::new(glass::Glass::default())),
             zoom_before_compact: false,
             window_blur_applied: false,
+            projection: chart::ProjectionConfig::default(),
         }
+    }
+
+    /// Unified quote lookup combining primary exchange quotes with cross-exchange supplemental quotes
+    /// (so coins listed only on Gate/Binance/OKX such as BTW always show live prices everywhere).
+    fn quote_for(&self, asset: &str) -> Option<&Quote> {
+        self.quotes
+            .get(asset)
+            .or_else(|| self.supplemental.get(asset))
+    }
+
+    /// Returns a merged quote map (primary exchange quotes taking precedence over supplemental quotes).
+    fn merged_quotes(&self) -> HashMap<String, Quote> {
+        let mut merged = self.supplemental.clone();
+        for (k, v) in &self.quotes {
+            merged.insert(k.clone(), v.clone());
+        }
+        merged
     }
 
     fn event(&mut self, event: Event) {
@@ -1627,7 +1646,12 @@ impl Diary {
             Event::Error(preferred) if preferred == self.preferred => {
                 self.status = "报价未更新，正在重试".into()
             }
-            Event::Supplement(quotes) => self.supplemental = quotes,
+            Event::Supplement(quotes) => {
+                for (asset, quote) in quotes {
+                    self.supplemental.insert(asset, quote);
+                }
+                self.refresh_wyckoff_live();
+            }
             Event::Rate(rate) => {
                 if rate.is_some() {
                     self.rate = rate;
@@ -1649,7 +1673,7 @@ impl Diary {
                 let requested = self.wyckoff_market().to_owned();
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 if let (Some(live_price), Some(last)) = (
-                    self.quotes.get(&asset).map(|q| q.price),
+                    self.quote_for(&asset).map(|q| q.price),
                     bars.last_mut(),
                 ) {
                     last.close = live_price;
@@ -2485,7 +2509,13 @@ impl Diary {
         if zoom_in || zoom_out {
             self.chart.zoom(zoom_in);
         }
-        let plot = canvas.rect(16.0, 80.0, bounds.width() - 107.0, bounds.height() - 147.0);
+        let plot_top = if self.projection.enabled { 108.0 } else { 80.0 };
+        let plot = canvas.rect(
+            16.0,
+            plot_top,
+            bounds.width() - 107.0,
+            (bounds.height() - plot_top - 67.0).max(110.0),
+        );
         let area = ui.interact(
             plot,
             ui.id().with("candlestick plot"),
@@ -2519,9 +2549,7 @@ impl Diary {
             },
         );
         self.set_chart_period(period);
-        let quote = (self.actual == self.chart.source())
-            .then(|| self.quotes.get(&self.chart_asset))
-            .flatten();
+        let quote = self.quote_for(&self.chart_asset);
         let hist_count = self.chart.candles().len();
         let hist_note = if hist_count >= 20 {
             format!(" · 历史 {hist_count} 根")
@@ -2553,7 +2581,7 @@ impl Diary {
         let status_painter =
             canvas
                 .painter
-                .with_clip_rect(canvas.rect(17.0, 38.0, (bounds.width() - 392.0).max(80.0), 20.0));
+                .with_clip_rect(canvas.rect(17.0, 38.0, (bounds.width() - 418.0).max(60.0), 20.0));
         status_painter.text(
             canvas.pos(17.0, 41.0),
             egui::Align2::LEFT_TOP,
@@ -2563,8 +2591,8 @@ impl Diary {
         );
         let active_emas = self.ema_layers.active_count();
         let ema_label = match active_emas {
-            0 | chart::EmaLayers::TOTAL => "EMA ▾".to_owned(),
-            n => format!("EMA({n}) ▾"),
+            0 | chart::EmaLayers::TOTAL => "EMA".to_owned(),
+            n => format!("EMA({n})"),
         };
         let ema_btn = if active_emas > 0 {
             primary_action(&ema_label)
@@ -2573,7 +2601,7 @@ impl Diary {
         };
         let ema_resp = ui
             .put(
-                canvas.rect(bounds.width() - 371.0, 38.0, 60.0, 21.0),
+                canvas.rect(bounds.width() - 398.0, 38.0, 52.0, 21.0),
                 ema_btn,
             )
             .on_hover_text("独立显示或隐藏 EMA144 / EMA166 / EMA200 / EMA360 均线（隐藏后自动缩放 K 线）");
@@ -2627,7 +2655,7 @@ impl Diary {
         };
         if ui
             .put(
-                canvas.rect(bounds.width() - 306.0, 38.0, 45.0, 21.0),
+                canvas.rect(bounds.width() - 342.0, 38.0, 44.0, 21.0),
                 log_btn,
             )
             .on_hover_text("切换对数坐标 / 线性坐标（大周期通道强烈建议开启对数坐标）")
@@ -2640,8 +2668,8 @@ impl Diary {
         self.chart.ensure_overlay_scale(self.chart_log_scale);
         let active_layers = self.structure_layers.active_count();
         let struct_label = match active_layers {
-            0 | chart::StructureLayers::TOTAL => "结构线 ▾".to_owned(),
-            n => format!("结构({n}) ▾"),
+            0 | chart::StructureLayers::TOTAL => "结构线".to_owned(),
+            n => format!("结构({n})"),
         };
         let struct_btn = if active_layers > 0 {
             primary_action(&struct_label)
@@ -2650,7 +2678,7 @@ impl Diary {
         };
         let struct_resp = ui
             .put(
-                canvas.rect(bounds.width() - 256.0, 38.0, 73.0, 21.0),
+                canvas.rect(bounds.width() - 294.0, 38.0, 62.0, 21.0),
                 struct_btn,
             )
             .on_hover_text("独立控制威科夫箱体、平行通道中轴、FVG 缺口、双菲波PRZ红框、扩散楔形、沃尔夫浪(1–5)与 1-4 EPA");
@@ -2745,13 +2773,96 @@ impl Diary {
         );
         if ui
             .put(
-                canvas.rect(bounds.width() - 178.0, 38.0, 69.0, 21.0),
+                canvas.rect(bounds.width() - 228.0, 38.0, 66.0, 21.0),
                 action("行情分析"),
             )
             .clicked()
         {
             self.analysis.open = true;
         }
+        let proj_btn = if self.projection.enabled {
+            primary_action("推演")
+        } else {
+            action("推演")
+        };
+        if ui
+            .put(
+                canvas.rect(bounds.width() - 158.0, 38.0, 50.0, 21.0),
+                proj_btn,
+            )
+            .on_hover_text("开启/关闭右侧未来走势推演（看涨 / 震荡 / 看跌三情景路径、失效位与目标位）")
+            .clicked()
+        {
+            self.projection.enabled = !self.projection.enabled;
+            if self.projection.enabled {
+                self.projection.mode = match self.trade_direction {
+                    resonance::TradeDirection::Long => chart::ProjectionMode::Bullish,
+                    resonance::TradeDirection::Short => chart::ProjectionMode::Bearish,
+                };
+            }
+        }
+
+        // Compact "走势推演" Scenario Bar when projection is enabled
+        if self.projection.enabled {
+            let bar_rect = canvas.rect(16.0, 80.0, (bounds.width() - 32.0).max(200.0), 24.0);
+            canvas.recessed(16.0, 80.0, bar_rect.width(), 24.0, 7.0);
+            ui.scope_builder(
+                egui::UiBuilder::new().max_rect(bar_rect.shrink2(Vec2::new(6.0, 2.0))),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(egui::RichText::new("走势推演").size(11.0).strong().color(INK));
+                        for mode in chart::ProjectionMode::ALL {
+                            let active = self.projection.mode == mode;
+                            let accent = match mode {
+                                chart::ProjectionMode::Bullish => GAIN,
+                                chart::ProjectionMode::Range => ACCENT_CYAN,
+                                chart::ProjectionMode::Bearish => LOSS,
+                            };
+                            let btn = egui::Button::new(
+                                egui::RichText::new(mode.label())
+                                    .size(11.0)
+                                    .strong()
+                                    .color(if active { accent } else { DIM }),
+                            )
+                            .fill(if active {
+                                with_alpha(accent, 34)
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(if active {
+                                Stroke::new(1.0_f32, with_alpha(accent, 140))
+                            } else {
+                                Stroke::NONE
+                            })
+                            .corner_radius(5.0);
+                            if ui.add_sized(Vec2::new(42.0, 19.0), btn).clicked() {
+                                self.projection.mode = mode;
+                            }
+                        }
+                        ui.checkbox(
+                            &mut self.projection.overlay_all,
+                            egui::RichText::new("叠加对比").size(11.0).color(DIM),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let ahead = self.projection.bars_ahead;
+                            let span_txt = if let Some(last_ts) = self.chart.latest_bar_stamp() {
+                                let end_ts = last_ts + period.duration_ms() * ahead as i64;
+                                format!(
+                                    "{} - {} · 未来 {ahead} 根",
+                                    beijing(last_ts, "%m/%d %H:%M"),
+                                    beijing(end_ts, "%m/%d %H:%M")
+                                )
+                            } else {
+                                format!("未来 {ahead} 根")
+                            };
+                            ui.label(egui::RichText::new(span_txt).size(10.5).color(MUTED));
+                        });
+                    });
+                },
+            );
+        }
+
         self.chart.draw(
             &canvas,
             plot,
@@ -2762,6 +2873,7 @@ impl Diary {
             self.ema_layers,
             self.chart_log_scale,
             active_tp.as_ref(),
+            self.projection,
         );
 
         // Bottom Spot Strategy Strip tailored to the currently viewed K-line period (4H / 1D / 1W / 1M / etc.)
@@ -2874,22 +2986,38 @@ impl Diary {
                 INK,
                 max_text_w,
             );
+            let is_live_tab = self.dashboard_tab == DashboardTab::Live;
+            let plan_btn_lbl = if is_live_tab { "填入实盘" } else { "模拟下单" };
+            let plan_btn_tip = if is_live_tab {
+                "将当前交易计划的币种、方向与参考入场价一键带入下方实盘下单表单（仍需二次确认）"
+            } else {
+                "将当前交易计划的币种、方向、入场位、止损与止盈一键带入模拟盘下单表单"
+            };
             let paper_resp = ui
-                .put(paper_btn_rect, action("模拟下单"))
-                .on_hover_text("将当前交易计划的币种、方向、入场位、止损与止盈一键带入模拟盘下单表单");
+                .put(paper_btn_rect, action(plan_btn_lbl))
+                .on_hover_text(plan_btn_tip);
             if paper_resp.clicked() {
                 let sym = self.chart_asset.clone();
                 let note = format!("{}·{}", period.label(), tp.mode.label());
-                self.paper_ui.prefill_from_plan(
-                    &sym,
-                    tp.is_short(),
-                    Some(tp.ambush_entry),
-                    tp.stop_loss,
-                    tp.take_profit_1,
-                    &note,
-                );
-                self.sync_market_assets();
-                self.dashboard_tab = DashboardTab::Paper;
+                if is_live_tab {
+                    self.paper_ui.prefill_live_from_plan(
+                        &sym,
+                        tp.is_short(),
+                        Some(tp.ambush_entry),
+                        &note,
+                    );
+                } else {
+                    self.paper_ui.prefill_from_plan(
+                        &sym,
+                        tp.is_short(),
+                        Some(tp.ambush_entry),
+                        tp.stop_loss,
+                        tp.take_profit_1,
+                        &note,
+                    );
+                    self.sync_market_assets();
+                    self.dashboard_tab = DashboardTab::Paper;
+                }
             }
             let slot_lbl = calibration::period_slot_label(period);
             let cal_active = self.ledger.active_profile(&self.chart_asset, slot_lbl).is_some();
@@ -3419,7 +3547,7 @@ impl Diary {
             MUTED,
         );
         let position = self.record(asset);
-        let quote = self.quotes.get(asset);
+        let quote = self.quote_for(asset);
         let price = quote.map(|q| q.price);
         canvas.text_at(
             egui::pos2(r.left() + 14.0, r.top() + 43.0),
@@ -3543,7 +3671,7 @@ impl Diary {
     }
 
     fn refresh_wyckoff_live(&mut self) {
-        let Some(quote) = self.quotes.get(&self.chart_asset) else {
+        let Some(quote) = self.quote_for(&self.chart_asset) else {
             return;
         };
         let live_price = quote.price;
@@ -3844,7 +3972,7 @@ impl Diary {
         } else {
             format!("{} / {}", self.chart_asset, currency(&self.chart_asset))
         };
-        let live_price = self.quotes.get(&self.chart_asset).map(|q| q.price);
+        let live_price = self.quote_for(&self.chart_asset).map(|q| q.price);
         let chart_accent = if self.chart_asset.is_empty() {
             ACCENT_VIOLET
         } else {
@@ -5755,6 +5883,10 @@ impl Diary {
             }
             if resp.clicked() {
                 self.dashboard_tab = tab;
+                if tab == DashboardTab::Live && !self.chart_asset.is_empty() {
+                    let sym = self.chart_asset.clone();
+                    self.paper_ui.sync_symbol_from_chart(&sym);
+                }
             }
             if active {
                 let bar = egui::Rect::from_min_size(
@@ -5849,6 +5981,7 @@ impl Diary {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if matches!(self.dashboard_tab, DashboardTab::Paper | DashboardTab::Live) {
+                        let is_live_tab = self.dashboard_tab == DashboardTab::Live;
                         let mut ai_creds = virtual_diary::sentinel::AiCredentials::load_default();
                         if !self.analysis.key_for(analysis::Provider::Gemini).trim().is_empty() {
                             ai_creds.gemini_key =
@@ -5866,12 +5999,30 @@ impl Diary {
                                 self.analysis.key_for(analysis::Provider::OpenAI).trim().to_owned();
                         }
                         let proxy = analysis::detected_proxy_url(&self.ai_proxy_override);
-                        self.paper_ui
-                            .set_live_mode(self.dashboard_tab == DashboardTab::Live, proxy.clone());
+                        self.paper_ui.set_live_mode(is_live_tab, proxy.clone());
                         let panel_w = 708.0 * content_scale_x;
-                        let chart_asset_ref = self.chart_asset.clone();
+                        let merged_quotes = self.merged_quotes();
                         let mut paper_action = None;
                         ui.add_space(4.0);
+
+                        // In Live Trading tab, embed the full "K 线与技术分析" chart_panel directly above!
+                        if is_live_tab && self.paper_ui.show_chart_enabled() {
+                            let chart_h = if self.projection.enabled { 346.0 } else { 318.0 };
+                            let prev_chart_asset = self.chart_asset.clone();
+                            let (chart_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(panel_w, chart_h),
+                                egui::Sense::hover(),
+                            );
+                            self.chart_panel(ui, chart_rect);
+                            if self.chart_asset != prev_chart_asset {
+                                let new_sym = self.chart_asset.clone();
+                                self.paper_ui.sync_symbol_from_chart(&new_sym);
+                            }
+                            ui.add_space(6.0);
+                        }
+
+                        let prev_paper_sym = self.paper_ui.current_symbol();
+                        let chart_asset_ref = self.chart_asset.clone();
                         ui.allocate_ui_with_layout(
                             Vec2::new(panel_w, 0.0),
                             egui::Layout::top_down(egui::Align::Min),
@@ -5880,13 +6031,19 @@ impl Diary {
                                 paper_action = self.paper_ui.show(
                                     ui,
                                     ctx,
-                                    &self.quotes,
+                                    &merged_quotes,
                                     &chart_asset_ref,
                                     ai_creds,
                                     proxy,
                                 );
                             },
                         );
+                        if is_live_tab {
+                            let new_paper_sym = self.paper_ui.current_symbol();
+                            if new_paper_sym != prev_paper_sym && new_paper_sym != self.chart_asset {
+                                self.select_chart_asset(&new_paper_sym);
+                            }
+                        }
                         if let Some(paper_ui::PaperUiAction::OpenChart(sym)) = paper_action {
                             self.select_chart_asset(&sym);
                             self.dashboard_tab = DashboardTab::Chart;
@@ -6369,7 +6526,12 @@ impl Diary {
             .circle_filled(dot_pos, 4.8, with_alpha(live_color, 36));
         ui.painter().circle_filled(dot_pos, 2.5, live_color);
 
-        let stamp = self.quotes.values().map(|q| q.stamp).max();
+        let stamp = self
+            .quotes
+            .values()
+            .chain(self.supplemental.values())
+            .map(|q| q.stamp)
+            .max();
         let status_tip = stamp
             .map(|s| format!("更新 {}", beijing(s, "%H:%M:%S")))
             .unwrap_or_else(|| "连接中…".into());
@@ -6411,7 +6573,7 @@ impl Diary {
                         egui::StrokeKind::Inside,
                     );
                 }
-                let quote = self.quotes.get(asset);
+                let quote = self.quote_for(asset);
                 let price = quote.map(|q| q.price);
                 let row = self.record(asset);
                 let clipped = ui.painter().with_clip_rect(tile_rect);
@@ -9625,7 +9787,8 @@ impl eframe::App for Diary {
         }
     }
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        let paper_notes = self.paper_ui.poll_background(&self.quotes);
+        let merged_quotes = self.merged_quotes();
+        let paper_notes = self.paper_ui.poll_background(&merged_quotes);
         for note in paper_notes {
             if self.alert_notify {
                 notify::send(&note.title, &note.subtitle, &note.body, note.sound);
