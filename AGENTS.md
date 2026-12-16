@@ -30,7 +30,7 @@
 - `src/paper.rs`：本地 SQLite（`rusqlite` bundled）模拟盘引擎（持仓/挂单/成交/资金曲线/哨兵信号审计与订单簿 VWAP 滑点/SL/TP/强平撮合）。
 - `src/sentinel.rs` / `src/bin/sentinel.rs`：AI 决策与 24/7 无头哨兵（Playbook 结构化 Prompt、行情+资讯上下文聚合、Gemini/DeepSeek/OpenAI 与本地规则降级、风控门禁及 `virtual-diary-sentinel` CLI）。
 - `src/paper_ui.rs`：桌面端「模拟盘 / 哨兵」标签页 UI（账户总览、资金曲线绘制、实时风控预检、三所 Dry-Run 签名演练、24/7 后台哨兵控制）。
-- `packaging/macos.sh`：macOS 打包脚本（动态读取 `Cargo.toml` 版本号）。
+- `packaging/macos.sh`：macOS Universal 打包脚本（动态读取 `Cargo.toml` 版本号，同时打包 `virtual-diary` 桌面端与 `virtual-diary-sentinel` 24/7 CLI 哨兵，并在安装后自动软链到 `/usr/local/bin/virtual-diary-sentinel`）。
 
 ## 3. 构建、测试与质量门禁
 提交或推送前，务必确保以下命令全部通过（若环境变量未包含 Cargo，先执行 `export PATH="$HOME/.cargo/bin:$PATH"`）：

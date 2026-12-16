@@ -3,16 +3,21 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export MACOSX_DEPLOYMENT_TARGET=11.0
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
-cargo build --locked --release --target aarch64-apple-darwin
-cargo build --locked --release --target x86_64-apple-darwin
+cargo build --locked --release --bins --target aarch64-apple-darwin
+cargo build --locked --release --bins --target x86_64-apple-darwin
 target="${CARGO_TARGET_DIR:-$PWD/target}"
 stage="$(mktemp -d)"
+scripts="$(mktemp -d)"
 plist="$(mktemp -t virtual-diary-components).plist"
-trap 'rm -rf "$stage" "$plist"' EXIT
+trap 'rm -rf "$stage" "$scripts" "$plist"' EXIT
 app="$stage/虚拟日记.app/Contents"
 mkdir -p "$app/MacOS" "$app/Resources" dist
 lipo -create "$target/aarch64-apple-darwin/release/virtual-diary" \
     "$target/x86_64-apple-darwin/release/virtual-diary" -output "$app/MacOS/virtual-diary"
+lipo -create "$target/aarch64-apple-darwin/release/virtual-diary-sentinel" \
+    "$target/x86_64-apple-darwin/release/virtual-diary-sentinel" -output "$app/MacOS/virtual-diary-sentinel"
+chmod +x "$app/MacOS/virtual-diary" "$app/MacOS/virtual-diary-sentinel"
+codesign --force --sign - "$app/MacOS/virtual-diary-sentinel"
 for arch in arm64 x86_64; do
     xcrun swiftc -O -target "$arch-apple-macos11.0" packaging/purchase_ocr.swift \
         -o "$target/purchase-ocr-$arch"
@@ -41,7 +46,20 @@ cat > "$app/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 codesign --force --sign - "$stage/虚拟日记.app"
+cat > "$scripts/postinstall" <<'POSTINSTALL'
+#!/bin/bash
+set -euo pipefail
+BIN_TARGET="/Applications/虚拟日记.app/Contents/MacOS/virtual-diary-sentinel"
+if [ -x "$BIN_TARGET" ]; then
+    mkdir -p /usr/local/bin 2>/dev/null || true
+    if [ -d /usr/local/bin ]; then
+        ln -sfn "$BIN_TARGET" /usr/local/bin/virtual-diary-sentinel 2>/dev/null || true
+    fi
+fi
+exit 0
+POSTINSTALL
+chmod +x "$scripts/postinstall"
 pkgbuild --analyze --root "$stage" "$plist"
 /usr/libexec/PlistBuddy -c "Set :0:BundleIsRelocatable false" "$plist"
-pkgbuild --root "$stage" --component-plist "$plist" --identifier local.btc.desktop.quote --version "$VERSION" \
+pkgbuild --root "$stage" --scripts "$scripts" --component-plist "$plist" --identifier local.btc.desktop.quote --version "$VERSION" \
     --install-location /Applications "dist/虚拟日记-macOS-安装包.pkg"
