@@ -6,4 +6,8 @@ positions.json
 /assets/NotoSansSC.ttf
 .DS_Store
 Thumbs.db
+*.db
+*.db-wal
+*.db-shm
+ai_keys.json
 

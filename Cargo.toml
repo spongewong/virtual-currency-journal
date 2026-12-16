@@ -2,15 +2,39 @@
 name = "virtual-diary"
 version = "2.22.1"
 edition = "2021"
+default-run = "virtual-diary"
+
+[lib]
+name = "virtual_diary"
+path = "src/lib.rs"
+
+[[bin]]
+name = "virtual-diary"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[[bin]]
+name = "virtual-diary-sentinel"
+path = "src/bin/sentinel.rs"
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:image", "dep:tempfile"]
 
 [dependencies]
-eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts"], optional = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-tempfile = "3"
+tempfile = { version = "3", optional = true }
 ureq = { version = "2.12", features = ["json"] }
 url = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging"] }

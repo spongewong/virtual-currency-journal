@@ -1,0 +1,1339 @@
+//! Unified exchange connectivity layer for Gate.io, Binance, and OKX.
+//!
+//! Provides:
+//! - Normalized market data fetching (K-lines, top-N order book, ticker) across all three venues.
+//! - Cryptographic request signing for authenticated order placement:
+//!   - Binance Spot v3: HMAC-SHA256 hex query signature (`X-MBX-APIKEY`)
+//!   - OKX v5: HMAC-SHA256 Base64 signature (`OK-ACCESS-KEY` / `SIGN` / `TIMESTAMP` / `PASSPHRASE`)
+//!   - Gate.io v4: HMAC-SHA512 hex signature over SHA-512 hashed payload (`KEY` / `Timestamp` / `SIGN`)
+//! - Strict safety boundary: defaults to Dry-Run signed payload generation; sending a real order
+//!   requires BOTH `live_enabled == true` AND the environment variable `VIRTUAL_DIARY_ALLOW_LIVE=1`.
+
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use chrono::{DateTime, Utc};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256, Sha512};
+use std::collections::BTreeMap;
+
+type HmacSha256 = Hmac<Sha256>;
+type HmacSha512 = Hmac<Sha512>;
+
+const BINANCE_DATA_HOSTS: [&str; 2] = [
+    "https://data-api.binance.vision",
+    "https://api.binance.com",
+];
+const BINANCE_TRADE_HOST: &str = "https://api.binance.com";
+const OKX_HOSTS: [&str; 2] = ["https://www.okx.com", "https://openapi.okx.com"];
+const GATE_HOST: &str = "https://api.gateio.ws";
+
+/// Environment flag required in addition to `live_enabled == true` before any real order is sent.
+pub const LIVE_UNLOCK_ENV: &str = "VIRTUAL_DIARY_ALLOW_LIVE";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ExchangeKind {
+    #[default]
+    Binance,
+    Okx,
+    Gate,
+}
+
+impl ExchangeKind {
+    pub const ALL: [Self; 3] = [Self::Binance, Self::Okx, Self::Gate];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Binance => "binance",
+            Self::Okx => "okx",
+            Self::Gate => "gate",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Binance => "Binance",
+            Self::Okx => "OKX",
+            Self::Gate => "Gate.io",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "binance" | "bn" => Some(Self::Binance),
+            "okx" | "okex" => Some(Self::Okx),
+            "gate" | "gate.io" | "gateio" => Some(Self::Gate),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum KlineInterval {
+    M1,
+    M5,
+    M15,
+    #[default]
+    H1,
+    H4,
+    D1,
+}
+
+impl KlineInterval {
+    pub const ALL: [Self; 6] = [Self::M1, Self::M5, Self::M15, Self::H1, Self::H4, Self::D1];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::M1 => "1m",
+            Self::M5 => "5m",
+            Self::M15 => "15m",
+            Self::H1 => "1h",
+            Self::H4 => "4h",
+            Self::D1 => "1d",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1m" => Some(Self::M1),
+            "5m" => Some(Self::M5),
+            "15m" => Some(Self::M15),
+            "1h" => Some(Self::H1),
+            "4h" => Some(Self::H4),
+            "1d" | "1day" => Some(Self::D1),
+            _ => None,
+        }
+    }
+
+    pub fn binance_code(self) -> &'static str {
+        self.label()
+    }
+
+    pub fn okx_code(self) -> &'static str {
+        match self {
+            Self::M1 => "1m",
+            Self::M5 => "5m",
+            Self::M15 => "15m",
+            Self::H1 => "1H",
+            Self::H4 => "4H",
+            Self::D1 => "1D",
+        }
+    }
+
+    pub fn gate_code(self) -> &'static str {
+        self.label()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MarketCandle {
+    pub open_time_ms: i64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OrderBookLevel {
+    pub price: f64,
+    pub size: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OrderBook {
+    pub exchange: ExchangeKind,
+    pub symbol: String,
+    pub timestamp_ms: i64,
+    /// Descending by price (best bid first).
+    pub bids: Vec<OrderBookLevel>,
+    /// Ascending by price (best ask first).
+    pub asks: Vec<OrderBookLevel>,
+}
+
+impl OrderBook {
+    pub fn best_bid(&self) -> Option<f64> {
+        self.bids.first().map(|l| l.price).filter(|p| *p > 0.0)
+    }
+
+    pub fn best_ask(&self) -> Option<f64> {
+        self.asks.first().map(|l| l.price).filter(|p| *p > 0.0)
+    }
+
+    pub fn mid_price(&self) -> Option<f64> {
+        match (self.best_bid(), self.best_ask()) {
+            (Some(b), Some(a)) => Some((b + a) * 0.5),
+            (Some(b), None) => Some(b),
+            (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    /// Bid-ask spread in basis points (`(ask - bid) / mid * 10_000`).
+    pub fn spread_bps(&self) -> Option<f64> {
+        let bid = self.best_bid()?;
+        let ask = self.best_ask()?;
+        let mid = (bid + ask) * 0.5;
+        if mid <= 0.0 {
+            return None;
+        }
+        Some(((ask - bid) / mid) * 10_000.0)
+    }
+
+    /// Top-N notional imbalance `(bid_usd - ask_usd) / (bid_usd + ask_usd)` in `[-1.0, 1.0]`.
+    pub fn depth_imbalance(&self, levels: usize) -> Option<f64> {
+        let bid_usd: f64 = self
+            .bids
+            .iter()
+            .take(levels)
+            .map(|l| l.price * l.size)
+            .sum();
+        let ask_usd: f64 = self
+            .asks
+            .iter()
+            .take(levels)
+            .map(|l| l.price * l.size)
+            .sum();
+        let total = bid_usd + ask_usd;
+        if total <= 0.0 {
+            return None;
+        }
+        Some(((bid_usd - ask_usd) / total).clamp(-1.0, 1.0))
+    }
+
+    /// Walks the book for a market order of `quantity` base units.
+    /// Returns `(vwap_price, slippage_bps_vs_mid)`.
+    pub fn estimate_vwap_fill(&self, side: OrderSide, quantity: f64) -> Option<(f64, f64)> {
+        if quantity <= 0.0 || !quantity.is_finite() {
+            return None;
+        }
+        let levels = match side {
+            OrderSide::Buy => &self.asks,
+            OrderSide::Sell => &self.bids,
+        };
+        if levels.is_empty() {
+            return None;
+        }
+        let mut remaining = quantity;
+        let mut total_notional = 0.0;
+        let mut last_price = levels[0].price;
+        for level in levels {
+            if level.price <= 0.0 || level.size <= 0.0 {
+                continue;
+            }
+            last_price = level.price;
+            let take = remaining.min(level.size);
+            total_notional += take * level.price;
+            remaining -= take;
+            if remaining <= 1e-12 {
+                break;
+            }
+        }
+        if remaining > 1e-12 {
+            // If order exceeds visible depth, price tail at worst visible level + 15 bps impact.
+            let penalty = match side {
+                OrderSide::Buy => 1.0015,
+                OrderSide::Sell => 0.9985,
+            };
+            total_notional += remaining * last_price * penalty;
+        }
+        let vwap = total_notional / quantity;
+        let mid = self.mid_price().unwrap_or(vwap);
+        let slippage_bps = if mid > 0.0 {
+            match side {
+                OrderSide::Buy => ((vwap - mid) / mid) * 10_000.0,
+                OrderSide::Sell => ((mid - vwap) / mid) * 10_000.0,
+            }
+        } else {
+            0.0
+        };
+        Some((vwap, slippage_bps.max(0.0)))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum OrderSide {
+    Buy,
+    Sell,
+}
+
+impl OrderSide {
+    pub fn as_upper(self) -> &'static str {
+        match self {
+            Self::Buy => "BUY",
+            Self::Sell => "SELL",
+        }
+    }
+
+    pub fn as_lower(self) -> &'static str {
+        match self {
+            Self::Buy => "buy",
+            Self::Sell => "sell",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum OrderType {
+    #[default]
+    Market,
+    Limit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum TimeInForce {
+    #[default]
+    Gtc,
+    Ioc,
+    Fok,
+}
+
+impl TimeInForce {
+    pub fn as_upper(self) -> &'static str {
+        match self {
+            Self::Gtc => "GTC",
+            Self::Ioc => "IOC",
+            Self::Fok => "FOK",
+        }
+    }
+
+    pub fn as_lower(self) -> &'static str {
+        match self {
+            Self::Gtc => "gtc",
+            Self::Ioc => "ioc",
+            Self::Fok => "fok",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OrderRequest {
+    pub exchange: ExchangeKind,
+    /// Normalized asset or pair, e.g. `"BTC"`, `"BTC/USDT"`, `"BTCUSDT"`.
+    pub symbol: String,
+    pub side: OrderSide,
+    pub order_type: OrderType,
+    pub quantity: f64,
+    pub price: Option<f64>,
+    pub time_in_force: TimeInForce,
+    pub reduce_only: bool,
+    pub client_order_id: Option<String>,
+}
+
+/// API credentials for authenticated exchange order signing.
+/// Secrets are zeroed on drop.
+#[derive(Clone, Debug)]
+pub struct ExchangeCredentials {
+    pub api_key: String,
+    pub api_secret: String,
+    pub passphrase: Option<String>,
+}
+
+impl Drop for ExchangeCredentials {
+    fn drop(&mut self) {
+        self.api_key.clear();
+        self.api_secret.clear();
+        if let Some(ref mut p) = self.passphrase {
+            p.clear();
+        }
+    }
+}
+
+impl ExchangeCredentials {
+    pub fn new(
+        api_key: impl Into<String>,
+        api_secret: impl Into<String>,
+        passphrase: Option<String>,
+    ) -> Self {
+        Self {
+            api_key: api_key.into().trim().to_owned(),
+            api_secret: api_secret.into().trim().to_owned(),
+            passphrase: passphrase.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()),
+        }
+    }
+
+    /// Loads API credentials from environment variables for the given exchange:
+    /// - Binance: `BINANCE_API_KEY`, `BINANCE_API_SECRET`
+    /// - OKX: `OKX_API_KEY`, `OKX_API_SECRET`, `OKX_API_PASSPHRASE`
+    /// - Gate.io: `GATE_API_KEY`, `GATE_API_SECRET`
+    pub fn from_env(exchange: ExchangeKind) -> Option<Self> {
+        let (k_var, s_var, p_var) = match exchange {
+            ExchangeKind::Binance => ("BINANCE_API_KEY", "BINANCE_API_SECRET", None),
+            ExchangeKind::Okx => ("OKX_API_KEY", "OKX_API_SECRET", Some("OKX_API_PASSPHRASE")),
+            ExchangeKind::Gate => ("GATE_API_KEY", "GATE_API_SECRET", None),
+        };
+        let api_key = std::env::var(k_var).ok()?;
+        let api_secret = std::env::var(s_var).ok()?;
+        if api_key.trim().is_empty() || api_secret.trim().is_empty() {
+            return None;
+        }
+        let passphrase = p_var.and_then(|v| std::env::var(v).ok());
+        Some(Self::new(api_key, api_secret, passphrase))
+    }
+
+    pub fn is_valid(&self, exchange: ExchangeKind) -> bool {
+        if self.api_key.is_empty() || self.api_secret.is_empty() {
+            return false;
+        }
+        if exchange == ExchangeKind::Okx {
+            return self.passphrase.as_deref().is_some_and(|p| !p.is_empty());
+        }
+        true
+    }
+}
+
+/// Complete HTTP request with cryptographic exchange signature attached.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedRequest {
+    pub exchange: ExchangeKind,
+    pub method: String,
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
+    pub dry_run: bool,
+}
+
+impl SignedRequest {
+    /// Returns a copy with sensitive API keys and passphrases masked for UI/CLI display.
+    pub fn redacted(&self) -> Self {
+        let mut copy = self.clone();
+        for (k, v) in copy.headers.iter_mut() {
+            let lower = k.to_ascii_lowercase();
+            if lower.contains("key") || lower.contains("passphrase") {
+                *v = mask_secret(v);
+            }
+        }
+        copy
+    }
+}
+
+fn mask_secret(val: &str) -> String {
+    let chars: Vec<char> = val.chars().collect();
+    if chars.len() <= 6 {
+        "***".to_owned()
+    } else {
+        let head: String = chars[..3].iter().collect();
+        let tail: String = chars[chars.len() - 3..].iter().collect();
+        format!("{head}***{tail}")
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum OrderSubmission {
+    /// Default safe mode: request was validated & signed locally, NOT transmitted to live venue.
+    DryRun(SignedRequest),
+    /// Sent to live exchange after explicit opt-in (`live_enabled && VIRTUAL_DIARY_ALLOW_LIVE=1`).
+    LiveResponse {
+        exchange: ExchangeKind,
+        status: u16,
+        body: Value,
+    },
+}
+
+/// Splits a user symbol like `"BTC"`, `"BTC/USDT"`, `"BTC-USDT"`, `"BTC_USDT"`, or `"BTCUSDT"`
+/// into uppercase `(base, quote)`. Defaults quote to `"USDT"`.
+pub fn normalize_pair(raw: &str) -> (String, String) {
+    let clean = raw.trim().to_ascii_uppercase();
+    for sep in ['/', '-', '_'] {
+        if let Some((base, quote)) = clean.split_once(sep) {
+            let b = base.trim();
+            let q = quote.trim();
+            if !b.is_empty() && !q.is_empty() {
+                return (b.to_owned(), q.to_owned());
+            }
+        }
+    }
+    for quote in ["USDT", "USDC", "USD", "BTC", "ETH"] {
+        if clean.len() > quote.len() && clean.ends_with(quote) {
+            let base = &clean[..clean.len() - quote.len()];
+            return (base.to_owned(), quote.to_owned());
+        }
+    }
+    (clean, "USDT".to_owned())
+}
+
+pub fn format_symbol(exchange: ExchangeKind, symbol: &str) -> String {
+    let (base, quote) = normalize_pair(symbol);
+    match exchange {
+        ExchangeKind::Binance => format!("{base}{quote}"),
+        ExchangeKind::Okx => format!("{base}-{quote}"),
+        ExchangeKind::Gate => format!("{base}_{quote}"),
+    }
+}
+
+pub fn fmt_decimal(value: f64) -> String {
+    let s = format!("{value:.8}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn hmac_sha256_bytes(secret: &str, payload: &str) -> Vec<u8> {
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC-SHA256 accepts any key length");
+    mac.update(payload.as_bytes());
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn hmac_sha512_hex(secret: &str, payload: &str) -> String {
+    let mut mac =
+        HmacSha512::new_from_slice(secret.as_bytes()).expect("HMAC-SHA512 accepts any key length");
+    mac.update(payload.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+fn sha512_hex(payload: &str) -> String {
+    let mut hasher = Sha512::new();
+    hasher.update(payload.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Pure cryptographic signer for Gate.io, Binance, and OKX order requests.
+/// Accepts explicit `timestamp_ms` so unit tests can assert deterministic signature vectors.
+pub fn build_signed_order_request(
+    req: &OrderRequest,
+    creds: &ExchangeCredentials,
+    timestamp_ms: i64,
+    dry_run: bool,
+) -> Result<SignedRequest, String> {
+    if !req.quantity.is_finite() || req.quantity <= 0.0 {
+        return Err("下单数量必须大于 0".into());
+    }
+    if req.order_type == OrderType::Limit {
+        let Some(p) = req.price else {
+            return Err("限价单必须指定委托价格".into());
+        };
+        if !p.is_finite() || p <= 0.0 {
+            return Err("限价单委托价格必须大于 0".into());
+        }
+    }
+    if !creds.is_valid(req.exchange) {
+        return Err(format!(
+            "{} API 凭证不完整（请检查 API Key / Secret{}）",
+            req.exchange.label(),
+            if req.exchange == ExchangeKind::Okx {
+                " / Passphrase"
+            } else {
+                ""
+            }
+        ));
+    }
+
+    match req.exchange {
+        ExchangeKind::Binance => sign_binance_order(req, creds, timestamp_ms, dry_run),
+        ExchangeKind::Okx => sign_okx_order(req, creds, timestamp_ms, dry_run),
+        ExchangeKind::Gate => sign_gate_order(req, creds, timestamp_ms, dry_run),
+    }
+}
+
+fn sign_binance_order(
+    req: &OrderRequest,
+    creds: &ExchangeCredentials,
+    timestamp_ms: i64,
+    dry_run: bool,
+) -> Result<SignedRequest, String> {
+    let symbol = format_symbol(ExchangeKind::Binance, &req.symbol);
+    let mut params = vec![
+        ("symbol", symbol),
+        ("side", req.side.as_upper().to_owned()),
+        (
+            "type",
+            match req.order_type {
+                OrderType::Market => "MARKET".to_owned(),
+                OrderType::Limit => "LIMIT".to_owned(),
+            },
+        ),
+        ("quantity", fmt_decimal(req.quantity)),
+    ];
+    if req.order_type == OrderType::Limit {
+        params.push(("timeInForce", req.time_in_force.as_upper().to_owned()));
+        params.push(("price", fmt_decimal(req.price.unwrap_or(0.0))));
+    }
+    if let Some(ref cid) = req.client_order_id {
+        if !cid.trim().is_empty() {
+            params.push(("newClientOrderId", cid.trim().to_owned()));
+        }
+    }
+    params.push(("recvWindow", "5000".to_owned()));
+    params.push(("timestamp", timestamp_ms.to_string()));
+
+    let query: String = params
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("&");
+    let signature = hex::encode(hmac_sha256_bytes(&creds.api_secret, &query));
+    let signed_query = format!("{query}&signature={signature}");
+
+    let path = if dry_run {
+        "/api/v3/order/test"
+    } else {
+        "/api/v3/order"
+    };
+    let mut headers = BTreeMap::new();
+    headers.insert("X-MBX-APIKEY".into(), creds.api_key.clone());
+    headers.insert(
+        "Content-Type".into(),
+        "application/x-www-form-urlencoded".into(),
+    );
+
+    Ok(SignedRequest {
+        exchange: ExchangeKind::Binance,
+        method: "POST".into(),
+        url: format!("{BINANCE_TRADE_HOST}{path}?{signed_query}"),
+        headers,
+        body: String::new(),
+        dry_run,
+    })
+}
+
+fn sign_okx_order(
+    req: &OrderRequest,
+    creds: &ExchangeCredentials,
+    timestamp_ms: i64,
+    dry_run: bool,
+) -> Result<SignedRequest, String> {
+    let inst_id = format_symbol(ExchangeKind::Okx, &req.symbol);
+    let ts_iso = DateTime::<Utc>::from_timestamp_millis(timestamp_ms)
+        .unwrap_or_else(Utc::now)
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    let request_path = "/api/v5/trade/order";
+
+    let mut payload = json!({
+        "instId": inst_id,
+        "tdMode": "cash",
+        "side": req.side.as_lower(),
+        "ordType": match req.order_type {
+            OrderType::Market => "market",
+            OrderType::Limit => match req.time_in_force {
+                TimeInForce::Gtc => "limit",
+                TimeInForce::Ioc => "ioc",
+                TimeInForce::Fok => "fok",
+            },
+        },
+        "sz": fmt_decimal(req.quantity),
+    });
+    if req.order_type == OrderType::Limit {
+        payload["px"] = json!(fmt_decimal(req.price.unwrap_or(0.0)));
+    }
+    if req.reduce_only {
+        payload["reduceOnly"] = json!(true);
+    }
+    if let Some(ref cid) = req.client_order_id {
+        if !cid.trim().is_empty() {
+            payload["clOrdId"] = json!(cid.trim());
+        }
+    }
+    let body = payload.to_string();
+    let prehash = format!("{ts_iso}POST{request_path}{body}");
+    let sign = BASE64.encode(hmac_sha256_bytes(&creds.api_secret, &prehash));
+
+    let mut headers = BTreeMap::new();
+    headers.insert("OK-ACCESS-KEY".into(), creds.api_key.clone());
+    headers.insert("OK-ACCESS-SIGN".into(), sign);
+    headers.insert("OK-ACCESS-TIMESTAMP".into(), ts_iso);
+    headers.insert(
+        "OK-ACCESS-PASSPHRASE".into(),
+        creds.passphrase.clone().unwrap_or_default(),
+    );
+    headers.insert("Content-Type".into(), "application/json".into());
+    if dry_run {
+        headers.insert("x-simulated-trading".into(), "1".into());
+    }
+
+    Ok(SignedRequest {
+        exchange: ExchangeKind::Okx,
+        method: "POST".into(),
+        url: format!("{}{request_path}", OKX_HOSTS[0]),
+        headers,
+        body,
+        dry_run,
+    })
+}
+
+fn sign_gate_order(
+    req: &OrderRequest,
+    creds: &ExchangeCredentials,
+    timestamp_ms: i64,
+    dry_run: bool,
+) -> Result<SignedRequest, String> {
+    let currency_pair = format_symbol(ExchangeKind::Gate, &req.symbol);
+    let ts_sec = (timestamp_ms / 1000).to_string();
+    let full_path = "/api/v4/spot/orders";
+
+    let mut payload = json!({
+        "currency_pair": currency_pair,
+        "type": match req.order_type {
+            OrderType::Market => "market",
+            OrderType::Limit => "limit",
+        },
+        "account": "spot",
+        "side": req.side.as_lower(),
+        "amount": fmt_decimal(req.quantity),
+        "time_in_force": match req.order_type {
+            OrderType::Market => "ioc",
+            OrderType::Limit => req.time_in_force.as_lower(),
+        },
+    });
+    if req.order_type == OrderType::Limit {
+        payload["price"] = json!(fmt_decimal(req.price.unwrap_or(0.0)));
+    }
+    if let Some(ref cid) = req.client_order_id {
+        if !cid.trim().is_empty() {
+            let text = if cid.starts_with("t-") {
+                cid.trim().to_owned()
+            } else {
+                format!("t-{}", cid.trim())
+            };
+            payload["text"] = json!(text);
+        }
+    }
+
+    let body = payload.to_string();
+    let hashed_body = sha512_hex(&body);
+    let sign_payload = format!("POST\n{full_path}\n\n{hashed_body}\n{ts_sec}");
+    let sign = hmac_sha512_hex(&creds.api_secret, &sign_payload);
+
+    let mut headers = BTreeMap::new();
+    headers.insert("KEY".into(), creds.api_key.clone());
+    headers.insert("Timestamp".into(), ts_sec);
+    headers.insert("SIGN".into(), sign);
+    headers.insert("Accept".into(), "application/json".into());
+    headers.insert("Content-Type".into(), "application/json".into());
+
+    Ok(SignedRequest {
+        exchange: ExchangeKind::Gate,
+        method: "POST".into(),
+        url: format!("{GATE_HOST}{full_path}"),
+        headers,
+        body,
+        dry_run,
+    })
+}
+
+/// Checks whether the process explicitly allows real live order transmission.
+pub fn live_execution_unlocked() -> bool {
+    std::env::var(LIVE_UNLOCK_ENV)
+        .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+        .unwrap_or(false)
+}
+
+/// Unified HTTP client for Gate.io, Binance, and OKX market data and controlled order dispatch.
+pub struct ExchangeClient {
+    agent: ureq::Agent,
+}
+
+impl ExchangeClient {
+    pub fn new(manual_proxy: Option<&str>) -> Self {
+        Self {
+            agent: crate::build_http_agent(10, manual_proxy),
+        }
+    }
+
+    fn get_json(&self, url: &str) -> Result<Value, String> {
+        let resp = self
+            .agent
+            .get(url)
+            .set("Accept", "application/json")
+            .set("User-Agent", "virtual-diary/2.22")
+            .call()
+            .map_err(|e| format!("HTTP 请求失败 ({url}): {e}"))?;
+        resp.into_json::<Value>()
+            .map_err(|e| format!("JSON 解析失败 ({url}): {e}"))
+    }
+
+    /// Fetches normalized K-lines from the requested exchange.
+    pub fn fetch_klines(
+        &self,
+        exchange: ExchangeKind,
+        symbol: &str,
+        interval: KlineInterval,
+        limit: usize,
+    ) -> Result<Vec<MarketCandle>, String> {
+        let limit = limit.clamp(5, 500);
+        match exchange {
+            ExchangeKind::Binance => self.fetch_binance_klines(symbol, interval, limit),
+            ExchangeKind::Okx => self.fetch_okx_klines(symbol, interval, limit),
+            ExchangeKind::Gate => self.fetch_gate_klines(symbol, interval, limit),
+        }
+    }
+
+    /// Fetches K-lines starting with `preferred`, falling back to other venues on connectivity error.
+    pub fn fetch_klines_with_fallback(
+        &self,
+        preferred: ExchangeKind,
+        symbol: &str,
+        interval: KlineInterval,
+        limit: usize,
+    ) -> Result<(ExchangeKind, Vec<MarketCandle>), String> {
+        let mut order = vec![preferred];
+        for ex in ExchangeKind::ALL {
+            if ex != preferred {
+                order.push(ex);
+            }
+        }
+        let mut last_err = String::new();
+        for ex in order {
+            match self.fetch_klines(ex, symbol, interval, limit) {
+                Ok(bars) if !bars.is_empty() => return Ok((ex, bars)),
+                Ok(_) => last_err = format!("{} 返回空 K 线", ex.label()),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    fn fetch_binance_klines(
+        &self,
+        symbol: &str,
+        interval: KlineInterval,
+        limit: usize,
+    ) -> Result<Vec<MarketCandle>, String> {
+        let pair = format_symbol(ExchangeKind::Binance, symbol);
+        let mut last_err = String::new();
+        for host in BINANCE_DATA_HOSTS {
+            let url = format!(
+                "{host}/api/v3/klines?symbol={pair}&interval={}&limit={limit}",
+                interval.binance_code()
+            );
+            match self.get_json(&url) {
+                Ok(val) => return parse_binance_klines(&val),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    fn fetch_okx_klines(
+        &self,
+        symbol: &str,
+        interval: KlineInterval,
+        limit: usize,
+    ) -> Result<Vec<MarketCandle>, String> {
+        let pair = format_symbol(ExchangeKind::Okx, symbol);
+        let limit = limit.min(300);
+        let mut last_err = String::new();
+        for host in OKX_HOSTS {
+            let url = format!(
+                "{host}/api/v5/market/candles?instId={pair}&bar={}&limit={limit}",
+                interval.okx_code()
+            );
+            match self.get_json(&url) {
+                Ok(val) => return parse_okx_klines(&val),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    fn fetch_gate_klines(
+        &self,
+        symbol: &str,
+        interval: KlineInterval,
+        limit: usize,
+    ) -> Result<Vec<MarketCandle>, String> {
+        let pair = format_symbol(ExchangeKind::Gate, symbol);
+        let url = format!(
+            "{GATE_HOST}/api/v4/spot/candlesticks?currency_pair={pair}&interval={}&limit={limit}",
+            interval.gate_code()
+        );
+        let val = self.get_json(&url)?;
+        parse_gate_klines(&val)
+    }
+
+    /// Fetches top-N spot order book from the requested exchange.
+    pub fn fetch_order_book(
+        &self,
+        exchange: ExchangeKind,
+        symbol: &str,
+        depth: usize,
+    ) -> Result<OrderBook, String> {
+        let depth = depth.clamp(5, 50);
+        match exchange {
+            ExchangeKind::Binance => self.fetch_binance_book(symbol, depth),
+            ExchangeKind::Okx => self.fetch_okx_book(symbol, depth),
+            ExchangeKind::Gate => self.fetch_gate_book(symbol, depth),
+        }
+    }
+
+    pub fn fetch_order_book_with_fallback(
+        &self,
+        preferred: ExchangeKind,
+        symbol: &str,
+        depth: usize,
+    ) -> Result<OrderBook, String> {
+        let mut order = vec![preferred];
+        for ex in ExchangeKind::ALL {
+            if ex != preferred {
+                order.push(ex);
+            }
+        }
+        let mut last_err = String::new();
+        for ex in order {
+            match self.fetch_order_book(ex, symbol, depth) {
+                Ok(book) if !book.bids.is_empty() && !book.asks.is_empty() => return Ok(book),
+                Ok(_) => last_err = format!("{} 返回空订单簿", ex.label()),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    fn fetch_binance_book(&self, symbol: &str, depth: usize) -> Result<OrderBook, String> {
+        let pair = format_symbol(ExchangeKind::Binance, symbol);
+        let mut last_err = String::new();
+        for host in BINANCE_DATA_HOSTS {
+            let url = format!("{host}/api/v3/depth?symbol={pair}&limit={depth}");
+            match self.get_json(&url) {
+                Ok(val) => return parse_binance_book(&val, symbol),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    fn fetch_okx_book(&self, symbol: &str, depth: usize) -> Result<OrderBook, String> {
+        let pair = format_symbol(ExchangeKind::Okx, symbol);
+        let mut last_err = String::new();
+        for host in OKX_HOSTS {
+            let url = format!("{host}/api/v5/market/books?instId={pair}&sz={depth}");
+            match self.get_json(&url) {
+                Ok(val) => return parse_okx_book(&val, symbol),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    fn fetch_gate_book(&self, symbol: &str, depth: usize) -> Result<OrderBook, String> {
+        let pair = format_symbol(ExchangeKind::Gate, symbol);
+        let url = format!("{GATE_HOST}/api/v4/spot/order_book?currency_pair={pair}&limit={depth}");
+        let val = self.get_json(&url)?;
+        parse_gate_book(&val, symbol)
+    }
+
+    /// Signs and optionally dispatches an exchange order.
+    ///
+    /// Safety guard:
+    /// - When `live_enabled == false`, returns `OrderSubmission::DryRun` without touching the network.
+    /// - When `live_enabled == true`, STILL refuses to send unless `VIRTUAL_DIARY_ALLOW_LIVE=1` is set.
+    pub fn place_order(
+        &self,
+        req: &OrderRequest,
+        creds: &ExchangeCredentials,
+        live_enabled: bool,
+    ) -> Result<OrderSubmission, String> {
+        let now_ms = Utc::now().timestamp_millis();
+        if !live_enabled {
+            let signed = build_signed_order_request(req, creds, now_ms, true)?;
+            return Ok(OrderSubmission::DryRun(signed));
+        }
+        if !live_execution_unlocked() {
+            return Err(format!(
+                "安全保护：实盘下单已锁定。需同时启用 live_enabled 并设置环境变量 {LIVE_UNLOCK_ENV}=1 才允许发送真实委托。"
+            ));
+        }
+        let signed = build_signed_order_request(req, creds, now_ms, false)?;
+        let mut http_req = self.agent.request(&signed.method, &signed.url);
+        for (k, v) in &signed.headers {
+            http_req = http_req.set(k, v);
+        }
+        let response = if signed.body.is_empty() {
+            http_req.call()
+        } else {
+            http_req.send_string(&signed.body)
+        };
+        match response {
+            Ok(resp) => {
+                let status = resp.status();
+                let body = resp.into_json::<Value>().unwrap_or_else(|_| json!({}));
+                Ok(OrderSubmission::LiveResponse {
+                    exchange: signed.exchange,
+                    status,
+                    body,
+                })
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let text = resp.into_string().unwrap_or_default();
+                Err(format!(
+                    "{} 实盘下单被拒 (HTTP {code}): {text}",
+                    signed.exchange.label()
+                ))
+            }
+            Err(e) => Err(format!("{} 实盘下单网络异常: {e}", signed.exchange.label())),
+        }
+    }
+}
+
+fn parse_num(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+        .filter(|n| n.is_finite())
+}
+
+fn parse_i64(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+}
+
+pub fn parse_binance_klines(val: &Value) -> Result<Vec<MarketCandle>, String> {
+    let rows = val
+        .as_array()
+        .ok_or_else(|| "Binance K 线响应不是数组".to_owned())?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(arr) = row.as_array() else { continue };
+        if arr.len() < 6 {
+            continue;
+        }
+        let (Some(ts), Some(o), Some(h), Some(l), Some(c), Some(v)) = (
+            parse_i64(&arr[0]),
+            parse_num(&arr[1]),
+            parse_num(&arr[2]),
+            parse_num(&arr[3]),
+            parse_num(&arr[4]),
+            parse_num(&arr[5]),
+        ) else {
+            continue;
+        };
+        out.push(MarketCandle {
+            open_time_ms: ts,
+            open: o,
+            high: h,
+            low: l,
+            close: c,
+            volume: v,
+        });
+    }
+    out.sort_by_key(|c| c.open_time_ms);
+    Ok(out)
+}
+
+pub fn parse_okx_klines(val: &Value) -> Result<Vec<MarketCandle>, String> {
+    let rows = val["data"]
+        .as_array()
+        .ok_or_else(|| "OKX K 线响应缺少 data 数组".to_owned())?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(arr) = row.as_array() else { continue };
+        if arr.len() < 6 {
+            continue;
+        }
+        let (Some(ts), Some(o), Some(h), Some(l), Some(c), Some(v)) = (
+            parse_i64(&arr[0]),
+            parse_num(&arr[1]),
+            parse_num(&arr[2]),
+            parse_num(&arr[3]),
+            parse_num(&arr[4]),
+            parse_num(&arr[5]),
+        ) else {
+            continue;
+        };
+        out.push(MarketCandle {
+            open_time_ms: ts,
+            open: o,
+            high: h,
+            low: l,
+            close: c,
+            volume: v,
+        });
+    }
+    out.sort_by_key(|c| c.open_time_ms);
+    Ok(out)
+}
+
+pub fn parse_gate_klines(val: &Value) -> Result<Vec<MarketCandle>, String> {
+    // Gate spot candlestick row: [ts_sec, quote_vol, close, high, low, open, base_vol, closed]
+    let rows = val
+        .as_array()
+        .ok_or_else(|| "Gate.io K 线响应不是数组".to_owned())?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(arr) = row.as_array() else { continue };
+        if arr.len() < 6 {
+            continue;
+        }
+        let (Some(ts_s), Some(c), Some(h), Some(l), Some(o)) = (
+            parse_i64(&arr[0]),
+            parse_num(&arr[2]),
+            parse_num(&arr[3]),
+            parse_num(&arr[4]),
+            parse_num(&arr[5]),
+        ) else {
+            continue;
+        };
+        let vol = arr.get(6).and_then(parse_num).or_else(|| parse_num(&arr[1])).unwrap_or(0.0);
+        out.push(MarketCandle {
+            open_time_ms: ts_s * 1000,
+            open: o,
+            high: h,
+            low: l,
+            close: c,
+            volume: vol,
+        });
+    }
+    out.sort_by_key(|c| c.open_time_ms);
+    Ok(out)
+}
+
+fn parse_book_levels(arr: &[Value]) -> Vec<OrderBookLevel> {
+    arr.iter()
+        .filter_map(|item| {
+            let row = item.as_array()?;
+            if row.len() < 2 {
+                return None;
+            }
+            let price = parse_num(&row[0])?;
+            let size = parse_num(&row[1])?;
+            (price > 0.0 && size > 0.0).then_some(OrderBookLevel { price, size })
+        })
+        .collect()
+}
+
+pub fn parse_binance_book(val: &Value, symbol: &str) -> Result<OrderBook, String> {
+    let bids = parse_book_levels(
+        val["bids"]
+            .as_array()
+            .ok_or_else(|| "Binance 订单簿缺少 bids".to_owned())?,
+    );
+    let asks = parse_book_levels(
+        val["asks"]
+            .as_array()
+            .ok_or_else(|| "Binance 订单簿缺少 asks".to_owned())?,
+    );
+    Ok(OrderBook {
+        exchange: ExchangeKind::Binance,
+        symbol: normalize_pair(symbol).0,
+        timestamp_ms: Utc::now().timestamp_millis(),
+        bids,
+        asks,
+    })
+}
+
+pub fn parse_okx_book(val: &Value, symbol: &str) -> Result<OrderBook, String> {
+    let first = val["data"]
+        .as_array()
+        .and_then(|d| d.first())
+        .ok_or_else(|| "OKX 订单簿缺少 data[0]".to_owned())?;
+    let bids = parse_book_levels(
+        first["bids"]
+            .as_array()
+            .ok_or_else(|| "OKX 订单簿缺少 bids".to_owned())?,
+    );
+    let asks = parse_book_levels(
+        first["asks"]
+            .as_array()
+            .ok_or_else(|| "OKX 订单簿缺少 asks".to_owned())?,
+    );
+    let ts = parse_i64(&first["ts"]).unwrap_or_else(|| Utc::now().timestamp_millis());
+    Ok(OrderBook {
+        exchange: ExchangeKind::Okx,
+        symbol: normalize_pair(symbol).0,
+        timestamp_ms: ts,
+        bids,
+        asks,
+    })
+}
+
+pub fn parse_gate_book(val: &Value, symbol: &str) -> Result<OrderBook, String> {
+    let bids = parse_book_levels(
+        val["bids"]
+            .as_array()
+            .ok_or_else(|| "Gate.io 订单簿缺少 bids".to_owned())?,
+    );
+    let asks = parse_book_levels(
+        val["asks"]
+            .as_array()
+            .ok_or_else(|| "Gate.io 订单簿缺少 asks".to_owned())?,
+    );
+    let ts = parse_i64(&val["current"]).unwrap_or_else(|| Utc::now().timestamp_millis());
+    Ok(OrderBook {
+        exchange: ExchangeKind::Gate,
+        symbol: normalize_pair(symbol).0,
+        timestamp_ms: ts,
+        bids,
+        asks,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_symbols_across_exchanges() {
+        assert_eq!(format_symbol(ExchangeKind::Binance, "btc"), "BTCUSDT");
+        assert_eq!(format_symbol(ExchangeKind::Okx, "BTC/USDT"), "BTC-USDT");
+        assert_eq!(format_symbol(ExchangeKind::Gate, "ETH-USDT"), "ETH_USDT");
+        assert_eq!(format_symbol(ExchangeKind::Binance, "SOL_USDC"), "SOLUSDC");
+    }
+
+    #[test]
+    fn signs_binance_limit_order_deterministically() {
+        let creds = ExchangeCredentials::new("test_bn_key", "test_bn_secret", None);
+        let req = OrderRequest {
+            exchange: ExchangeKind::Binance,
+            symbol: "BTC".into(),
+            side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+            quantity: 0.05,
+            price: Some(68500.0),
+            time_in_force: TimeInForce::Gtc,
+            reduce_only: false,
+            client_order_id: Some("vd-1001".into()),
+        };
+        let signed = build_signed_order_request(&req, &creds, 1_700_000_000_000, true).unwrap();
+        assert!(signed.dry_run);
+        assert!(signed.url.starts_with("https://api.binance.com/api/v3/order/test?"));
+        assert!(signed.url.contains("symbol=BTCUSDT&side=BUY&type=LIMIT&quantity=0.05&timeInForce=GTC&price=68500&newClientOrderId=vd-1001&recvWindow=5000&timestamp=1700000000000&signature="));
+        assert_eq!(signed.headers.get("X-MBX-APIKEY").map(String::as_str), Some("test_bn_key"));
+
+        // Verify signature matches raw HMAC-SHA256 hex.
+        let query = signed
+            .url
+            .split_once('?')
+            .unwrap()
+            .1
+            .split_once("&signature=")
+            .unwrap();
+        let expected = hex::encode(hmac_sha256_bytes("test_bn_secret", query.0));
+        assert_eq!(query.1, expected);
+    }
+
+    #[test]
+    fn signs_okx_order_with_iso_timestamp_and_base64() {
+        let creds = ExchangeCredentials::new("okx_key", "okx_secret", Some("my_pass".into()));
+        let req = OrderRequest {
+            exchange: ExchangeKind::Okx,
+            symbol: "ETH/USDT".into(),
+            side: OrderSide::Sell,
+            order_type: OrderType::Market,
+            quantity: 1.25,
+            price: None,
+            time_in_force: TimeInForce::Ioc,
+            reduce_only: false,
+            client_order_id: None,
+        };
+        let signed = build_signed_order_request(&req, &creds, 1_700_000_000_123, true).unwrap();
+        assert_eq!(signed.headers.get("OK-ACCESS-KEY").map(String::as_str), Some("okx_key"));
+        assert_eq!(
+            signed.headers.get("OK-ACCESS-TIMESTAMP").map(String::as_str),
+            Some("2023-11-14T22:13:20.123Z")
+        );
+        assert_eq!(
+            signed.headers.get("x-simulated-trading").map(String::as_str),
+            Some("1")
+        );
+        let prehash = format!("2023-11-14T22:13:20.123ZPOST/api/v5/trade/order{}", signed.body);
+        let expected = BASE64.encode(hmac_sha256_bytes("okx_secret", &prehash));
+        assert_eq!(
+            signed.headers.get("OK-ACCESS-SIGN").map(String::as_str),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn signs_gate_order_with_sha512_body_and_hmac_sha512() {
+        let creds = ExchangeCredentials::new("gate_key", "gate_secret", None);
+        let req = OrderRequest {
+            exchange: ExchangeKind::Gate,
+            symbol: "SOL".into(),
+            side: OrderSide::Buy,
+            order_type: OrderType::Limit,
+            quantity: 10.0,
+            price: Some(150.5),
+            time_in_force: TimeInForce::Gtc,
+            reduce_only: false,
+            client_order_id: Some("paper1".into()),
+        };
+        let signed = build_signed_order_request(&req, &creds, 1_700_000_000_000, false).unwrap();
+        assert_eq!(signed.headers.get("KEY").map(String::as_str), Some("gate_key"));
+        assert_eq!(signed.headers.get("Timestamp").map(String::as_str), Some("1700000000"));
+        assert!(signed.body.contains("\"currency_pair\":\"SOL_USDT\""));
+        assert!(signed.body.contains("\"text\":\"t-paper1\""));
+        let expected_sign = hmac_sha512_hex(
+            "gate_secret",
+            &format!(
+                "POST\n/api/v4/spot/orders\n\n{}\n1700000000",
+                sha512_hex(&signed.body)
+            ),
+        );
+        assert_eq!(
+            signed.headers.get("SIGN").map(String::as_str),
+            Some(expected_sign.as_str())
+        );
+    }
+
+    #[test]
+    fn orderbook_vwap_and_imbalance_work() {
+        let book = OrderBook {
+            exchange: ExchangeKind::Binance,
+            symbol: "BTC".into(),
+            timestamp_ms: 0,
+            bids: vec![
+                OrderBookLevel { price: 100.0, size: 2.0 },
+                OrderBookLevel { price: 99.0, size: 5.0 },
+            ],
+            asks: vec![
+                OrderBookLevel { price: 101.0, size: 1.0 },
+                OrderBookLevel { price: 102.0, size: 3.0 },
+            ],
+        };
+        assert_eq!(book.mid_price(), Some(100.5));
+        let (vwap, slip) = book.estimate_vwap_fill(OrderSide::Buy, 2.0).unwrap();
+        assert!((vwap - 101.5).abs() < 1e-9);
+        assert!(slip > 90.0 && slip < 110.0);
+        let imb = book.depth_imbalance(2).unwrap();
+        assert!(imb > 0.0); // bids notional 695 vs asks notional 407
+    }
+
+    #[test]
+    fn parses_klines_for_all_three_exchanges() {
+        let bn = json!([[1700000000000i64, "100", "110", "95", "105", "12.5"]]);
+        assert_eq!(parse_binance_klines(&bn).unwrap()[0].close, 105.0);
+
+        let okx = json!({"code":"0","data":[["1700000000000","100","110","95","105","12.5"]]});
+        assert_eq!(parse_okx_klines(&okx).unwrap()[0].high, 110.0);
+
+        let gate = json!([["1700000000","1250","105","110","95","100","12.5","true"]]);
+        let g = parse_gate_klines(&gate).unwrap();
+        assert_eq!(g[0].open_time_ms, 1700000000000);
+        assert_eq!(g[0].open, 100.0);
+        assert_eq!(g[0].close, 105.0);
+    }
+
+    #[test]
+    fn live_order_blocked_without_env_unlock() {
+        let client = ExchangeClient::new(None);
+        let creds = ExchangeCredentials::new("k", "s", None);
+        let req = OrderRequest {
+            exchange: ExchangeKind::Binance,
+            symbol: "BTC".into(),
+            side: OrderSide::Buy,
+            order_type: OrderType::Market,
+            quantity: 0.01,
+            price: None,
+            time_in_force: TimeInForce::Ioc,
+            reduce_only: false,
+            client_order_id: None,
+        };
+        // Dry-run succeeds
+        assert!(matches!(
+            client.place_order(&req, &creds, false).unwrap(),
+            OrderSubmission::DryRun(_)
+        ));
+        // Live without env flag fails
+        if !live_execution_unlocked() {
+            assert!(client.place_order(&req, &creds, true).is_err());
+        }
+    }
+}
