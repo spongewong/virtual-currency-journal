@@ -3820,35 +3820,45 @@ impl PaperSentinelPanel {
     }
 
     fn render_exchange_key_fields(&mut self, ui: &mut egui::Ui, ex: ExchangeKind) {
+        // 输入完成（失焦/回车）即自动保存到本机，所有页面共用同一份密钥，只需填写一次。
+        let mut commit = false;
         let entry = self.exchange_keys.entry_mut(ex);
         ui.horizontal(|ui| {
             ui.label(RichText::new("API Key").size(11.0).color(DIM));
-            ui.add(
+            let r = ui.add(
                 egui::TextEdit::singleline(&mut entry.api_key)
                     .password(true)
                     .hint_text("粘贴交易所 API Key")
                     .desired_width(ui.available_width()),
             );
+            commit |= r.lost_focus();
         });
         ui.horizontal(|ui| {
             ui.label(RichText::new("Secret  ").size(11.0).color(DIM));
-            ui.add(
+            let r = ui.add(
                 egui::TextEdit::singleline(&mut entry.api_secret)
                     .password(true)
                     .hint_text("粘贴交易所 Secret Key")
                     .desired_width(ui.available_width()),
             );
+            commit |= r.lost_focus();
         });
         if ex == ExchangeKind::Okx {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("口令    ").size(11.0).color(DIM));
-                ui.add(
+                let r = ui.add(
                     egui::TextEdit::singleline(&mut entry.passphrase)
                         .password(true)
                         .hint_text("OKX API Passphrase")
                         .desired_width(ui.available_width()),
                 );
+                commit |= r.lost_focus();
             });
+        }
+        if commit {
+            if let Err(e) = self.exchange_keys.save_default() {
+                self.feedback = Some((false, e));
+            }
         }
     }
 
