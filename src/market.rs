@@ -377,29 +377,29 @@ fn provider(agent: &ureq::Agent, market: &str, symbols: &[String]) -> Option<Vec
                 .flatten()
         }),
         "Gate" => {
-            if symbols.len() == 1 {
+            let fetch_one = |sym: &str| {
                 get(
                     agent,
                     &format!("{GATE}/spot/tickers"),
-                    &[("currency_pair", &symbols[0])],
-                )?
-                .as_array()
-                .cloned()
+                    &[("currency_pair", sym)],
+                )
+                .and_then(|v| v.as_array().filter(|a| !a.is_empty()).cloned())
+                .or_else(|| {
+                    get(
+                        agent,
+                        &format!("{GATE}/futures/usdt/tickers"),
+                        &[("contract", sym)],
+                    )
+                    .and_then(|v| v.as_array().filter(|a| !a.is_empty()).cloned())
+                })
+            };
+            if symbols.len() == 1 {
+                fetch_one(&symbols[0])
             } else if symbols.len() <= 8 {
                 Some(thread::scope(|scope| {
                     let jobs: Vec<_> = symbols
                         .iter()
-                        .map(|sym| {
-                            scope.spawn(move || {
-                                get(
-                                    agent,
-                                    &format!("{GATE}/spot/tickers"),
-                                    &[("currency_pair", sym)],
-                                )?
-                                .as_array()
-                                .cloned()
-                            })
-                        })
+                        .map(|sym| scope.spawn(move || fetch_one(sym)))
                         .collect();
                     jobs.into_iter()
                         .filter_map(|j| j.join().ok().flatten())
@@ -407,9 +407,22 @@ fn provider(agent: &ureq::Agent, market: &str, symbols: &[String]) -> Option<Vec
                         .collect()
                 }))
             } else {
-                get(agent, &format!("{GATE}/spot/tickers"), &[])?
-                    .as_array()
-                    .cloned()
+                let mut rows = get(agent, &format!("{GATE}/spot/tickers"), &[])
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                let spot_pairs: std::collections::HashSet<&str> = rows
+                    .iter()
+                    .filter_map(|r| r["currency_pair"].as_str())
+                    .collect();
+                let missing_any = symbols.iter().any(|s| !spot_pairs.contains(s.as_str()));
+                if missing_any {
+                    if let Some(fut_rows) = get(agent, &format!("{GATE}/futures/usdt/tickers"), &[])
+                        .and_then(|v| v.as_array().cloned())
+                    {
+                        rows.extend(fut_rows);
+                    }
+                }
+                (!rows.is_empty()).then_some(rows)
             }
         }
         _ => {
@@ -507,7 +520,12 @@ fn quotes(agent: &ureq::Agent, market: &str, assets: &[String], fx: Option<f64>)
     let data = provider(agent, market, &symbols).unwrap_or_default();
     let indexed: HashMap<_, _> = data
         .iter()
-        .filter_map(|row| Some((row[name].as_str()?, row)))
+        .filter_map(|row| {
+            let key = row[name]
+                .as_str()
+                .or_else(|| (market == "Gate").then(|| row["contract"].as_str()).flatten())?;
+            Some((key, row))
+        })
         .collect();
     let now = Utc::now().timestamp_millis();
     assets
@@ -714,6 +732,28 @@ impl Candle {
 }
 
 fn parse_candle(row: &Value, market: &str) -> Option<Candle> {
+    if market == "Gate" && row.is_object() {
+        let stamp = (float(&row["t"])? as i64).checked_mul(1000)?;
+        let open = float(&row["o"]).filter(|value| *value > 0.0)?;
+        let high = float(&row["h"]).filter(|value| *value > 0.0)?;
+        let low = float(&row["l"]).filter(|value| *value > 0.0)?;
+        let close = float(&row["c"]).filter(|value| *value > 0.0)?;
+        let volume = float(&row["v"])
+            .or_else(|| float(&row["sum"]))
+            .filter(|v| *v >= 0.0);
+        if high < open.max(close) || low > open.min(close) {
+            return None;
+        }
+        return Some(Candle {
+            stamp,
+            open,
+            high,
+            low,
+            close,
+            volume,
+            taker_buy_volume: None,
+        });
+    }
     let (fields, time_scale) = if market == "Gate" {
         ([5, 3, 4, 2], 1000)
     } else {
@@ -756,21 +796,34 @@ fn fetch_raw_candles(
     let limit_str = limit.to_string();
     match market {
         "OKX" => {
-            let pair = symbol(asset, "-");
+            let spot_pair = symbol(asset, "-");
+            let swap_pair = format!("{spot_pair}-SWAP");
+            let mut active_pair = spot_pair.as_str();
             let mut cursor = String::new();
-            for _ in 0..pages {
-                let mut params = vec![
-                    ("instId", pair.as_str()),
-                    ("bar", interval),
-                    ("limit", limit_str.as_str()),
-                ];
-                if !cursor.is_empty() {
-                    params.push(("after", cursor.as_str()));
-                }
-                let Some(page) = OKX.into_iter().find_map(|host| {
-                    let res = get(agent, &format!("{host}/market/candles"), &params)?;
-                    res["data"].as_array().filter(|r| !r.is_empty()).cloned()
-                }) else {
+            for page_idx in 0..pages {
+                let fetch_okx = |inst_id: &str| {
+                    let mut params = vec![
+                        ("instId", inst_id),
+                        ("bar", interval),
+                        ("limit", limit_str.as_str()),
+                    ];
+                    if !cursor.is_empty() {
+                        params.push(("after", cursor.as_str()));
+                    }
+                    OKX.into_iter().find_map(|host| {
+                        let res = get(agent, &format!("{host}/market/candles"), &params)?;
+                        res["data"].as_array().filter(|r| !r.is_empty()).cloned()
+                    })
+                };
+                let page = fetch_okx(active_pair).or_else(|| {
+                    if page_idx == 0 && active_pair == spot_pair.as_str() {
+                        active_pair = swap_pair.as_str();
+                        fetch_okx(active_pair)
+                    } else {
+                        None
+                    }
+                });
+                let Some(page) = page else {
                     break;
                 };
                 let Some(oldest) = page
@@ -790,38 +843,55 @@ fn fetch_raw_candles(
         }
         "Gate" => {
             let pair = symbol(asset, "_");
-            let url = format!("{GATE}/spot/candlesticks");
+            let spot_url = format!("{GATE}/spot/candlesticks");
+            let fut_url = format!("{GATE}/futures/usdt/candlesticks");
+            let mut use_futures = false;
             let step = period.base_step_secs();
             for page_idx in 0..pages {
-                let page = if page_idx == 0 {
-                    get(
-                        agent,
-                        &url,
-                        &[
-                            ("currency_pair", pair.as_str()),
-                            ("interval", interval),
-                            ("limit", limit_str.as_str()),
-                        ],
-                    )
-                } else {
-                    let from = prev_oldest.saturating_sub(limit as i64 * step).to_string();
-                    let to = prev_oldest.saturating_sub(1).to_string();
-                    get(
-                        agent,
-                        &url,
-                        &[
-                            ("currency_pair", pair.as_str()),
-                            ("interval", interval),
-                            ("from", from.as_str()),
-                            ("to", to.as_str()),
-                        ],
-                    )
-                }
-                .and_then(|v| v.as_array().filter(|r| !r.is_empty()).cloned());
+                let fetch_gate_page = |futures: bool, oldest_ts: i64| {
+                    let url = if futures { &fut_url } else { &spot_url };
+                    let key = if futures { "contract" } else { "currency_pair" };
+                    if page_idx == 0 {
+                        get(
+                            agent,
+                            url,
+                            &[
+                                (key, pair.as_str()),
+                                ("interval", interval),
+                                ("limit", limit_str.as_str()),
+                            ],
+                        )
+                    } else {
+                        let from = oldest_ts.saturating_sub(limit as i64 * step).to_string();
+                        let to = oldest_ts.saturating_sub(1).to_string();
+                        get(
+                            agent,
+                            url,
+                            &[
+                                (key, pair.as_str()),
+                                ("interval", interval),
+                                ("from", from.as_str()),
+                                ("to", to.as_str()),
+                            ],
+                        )
+                    }
+                    .and_then(|v| v.as_array().filter(|r| !r.is_empty()).cloned())
+                };
+                let page = fetch_gate_page(use_futures, prev_oldest).or_else(|| {
+                    if page_idx == 0 && !use_futures {
+                        use_futures = true;
+                        fetch_gate_page(true, prev_oldest)
+                    } else {
+                        None
+                    }
+                });
                 let Some(page) = page else { break };
                 let Some(oldest) = page
                     .iter()
-                    .filter_map(|r| float(&r[0]).map(|v| v as i64))
+                    .filter_map(|r| {
+                        let ts_val = if r.is_object() { &r["t"] } else { &r[0] };
+                        float(ts_val).map(|v| v as i64)
+                    })
                     .min()
                 else {
                     break;
@@ -835,8 +905,9 @@ fn fetch_raw_candles(
         }
         _ => {
             let pair = symbol(asset, "");
+            let mut use_futures = false;
             let mut end = String::new();
-            for _ in 0..pages {
+            for page_idx in 0..pages {
                 let mut params = vec![
                     ("symbol", pair.as_str()),
                     ("interval", interval),
@@ -845,11 +916,30 @@ fn fetch_raw_candles(
                 if !end.is_empty() {
                     params.push(("endTime", end.as_str()));
                 }
-                let Some(page) = BINANCE.into_iter().find_map(|host| {
-                    get(agent, &format!("{host}/api/v3/klines"), &params)?
-                        .as_array()
-                        .cloned()
-                }) else {
+                let fetch_bn = |futures: bool| {
+                    if futures {
+                        get(agent, "https://fapi.binance.com/fapi/v1/klines", &params)?
+                            .as_array()
+                            .filter(|r| !r.is_empty())
+                            .cloned()
+                    } else {
+                        BINANCE.into_iter().find_map(|host| {
+                            get(agent, &format!("{host}/api/v3/klines"), &params)?
+                                .as_array()
+                                .filter(|r| !r.is_empty())
+                                .cloned()
+                        })
+                    }
+                };
+                let page = fetch_bn(use_futures).or_else(|| {
+                    if page_idx == 0 && !use_futures {
+                        use_futures = true;
+                        fetch_bn(true)
+                    } else {
+                        None
+                    }
+                });
+                let Some(page) = page else {
                     break;
                 };
                 let oldest = page.first().and_then(|r| float(&r[0])).map(|v| v as i64);

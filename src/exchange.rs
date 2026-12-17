@@ -1142,12 +1142,24 @@ impl ExchangeClient {
                 "{host}/api/v3/klines?symbol={pair}&interval={}&limit={limit}",
                 interval.binance_code()
             );
-            match self.get_json(&url) {
-                Ok(val) => return parse_binance_klines(&val),
+            match self.get_json(&url).and_then(|v| parse_binance_klines(&v)) {
+                Ok(candles) if !candles.is_empty() => return Ok(candles),
+                Ok(_) => last_err = "Binance 现货 K 线为空".to_owned(),
                 Err(e) => last_err = e,
             }
         }
-        Err(last_err)
+        let fapi_url = format!(
+            "{BINANCE_FUTURES_HOST}/fapi/v1/klines?symbol={pair}&interval={}&limit={limit}",
+            interval.binance_code()
+        );
+        match self
+            .get_json(&fapi_url)
+            .and_then(|v| parse_binance_klines(&v))
+        {
+            Ok(candles) if !candles.is_empty() => Ok(candles),
+            Ok(_) => Err(last_err),
+            Err(e) => Err(if last_err.is_empty() { e } else { last_err }),
+        }
     }
 
     fn fetch_okx_klines(
@@ -1156,17 +1168,21 @@ impl ExchangeClient {
         interval: KlineInterval,
         limit: usize,
     ) -> Result<Vec<MarketCandle>, String> {
-        let pair = format_symbol(ExchangeKind::Okx, symbol);
+        let spot_pair = format_symbol(ExchangeKind::Okx, symbol);
+        let swap_pair = format_perpetual_symbol(ExchangeKind::Okx, symbol);
         let limit = limit.min(300);
         let mut last_err = String::new();
-        for host in OKX_HOSTS {
-            let url = format!(
-                "{host}/api/v5/market/candles?instId={pair}&bar={}&limit={limit}",
-                interval.okx_code()
-            );
-            match self.get_json(&url) {
-                Ok(val) => return parse_okx_klines(&val),
-                Err(e) => last_err = e,
+        for inst_id in [spot_pair.as_str(), swap_pair.as_str()] {
+            for host in OKX_HOSTS {
+                let url = format!(
+                    "{host}/api/v5/market/candles?instId={inst_id}&bar={}&limit={limit}",
+                    interval.okx_code()
+                );
+                match self.get_json(&url).and_then(|v| parse_okx_klines(&v)) {
+                    Ok(candles) if !candles.is_empty() => return Ok(candles),
+                    Ok(_) => last_err = "OKX K 线为空".to_owned(),
+                    Err(e) => last_err = e,
+                }
             }
         }
         Err(last_err)
@@ -1179,11 +1195,20 @@ impl ExchangeClient {
         limit: usize,
     ) -> Result<Vec<MarketCandle>, String> {
         let pair = format_symbol(ExchangeKind::Gate, symbol);
-        let url = format!(
+        let spot_url = format!(
             "{GATE_HOST}/api/v4/spot/candlesticks?currency_pair={pair}&interval={}&limit={limit}",
             interval.gate_code()
         );
-        let val = self.get_json(&url)?;
+        if let Ok(candles) = self.get_json(&spot_url).and_then(|v| parse_gate_klines(&v)) {
+            if !candles.is_empty() {
+                return Ok(candles);
+            }
+        }
+        let fut_url = format!(
+            "{GATE_HOST}/api/v4/futures/usdt/candlesticks?contract={pair}&interval={}&limit={limit}",
+            interval.gate_code()
+        );
+        let val = self.get_json(&fut_url)?;
         parse_gate_klines(&val)
     }
 
@@ -2609,11 +2634,24 @@ fn gate_tpsl_mode_mismatch_target(current_dual: bool, err: &str) -> Option<bool>
     None
 }
 
+fn quantize_price_to_tick(price: f64, tick: f64) -> f64 {
+    if !price.is_finite() || price <= 0.0 || !tick.is_finite() || tick <= 0.0 {
+        return price;
+    }
+    let steps = (price / tick).round();
+    if steps <= 0.0 {
+        return price;
+    }
+    // Round to 10 significant decimal places to strip IEEE-754 noise (e.g. 43.120000000000005).
+    ((steps * tick) * 1e10).round() / 1e10
+}
+
 impl ExchangeClient {
     /// Submits real exchange-side Take-Profit / Stop-Loss trigger orders for a live perpetual
     /// position on Gate.io, Binance, or OKX. For Gate.io, queries `/futures/usdt/accounts`
-    /// (`in_dual_mode`) authoritatively first and only retries on genuine single/dual mode
-    /// mismatches so dual-mode accounts never send `close: true`.
+    /// (`in_dual_mode`) authoritatively first, aligns trigger prices to `order_price_round`, and
+    /// only retries on genuine single/dual mode mismatches so dual-mode accounts never send
+    /// `close: true`.
     pub fn place_futures_tpsl_confirmed(
         &self,
         req: &LiveTpSlRequest,
@@ -2622,8 +2660,20 @@ impl ExchangeClient {
         let mut effective_req = req.clone();
         if effective_req.exchange == ExchangeKind::Gate {
             if let Ok(bal_body) = self.gate_signed_get("/api/v4/futures/usdt/accounts", "", creds) {
-                if let Some(in_dual) = bal_body["in_dual_mode"].as_bool() {
-                    effective_req.dual_mode = in_dual;
+                if bal_body["in_dual_mode"].as_bool() == Some(true) {
+                    effective_req.dual_mode = true;
+                }
+            }
+            let contract = format_perpetual_symbol(ExchangeKind::Gate, &effective_req.symbol);
+            let contract_url = format!("{GATE_HOST}/api/v4/futures/usdt/contracts/{contract}");
+            if let Ok(c_val) = self.get_json(&contract_url) {
+                if let Some(tick) = parse_num(&c_val["order_price_round"]).filter(|t| *t > 0.0) {
+                    if let Some(tp) = effective_req.take_profit {
+                        effective_req.take_profit = Some(quantize_price_to_tick(tp, tick));
+                    }
+                    if let Some(sl) = effective_req.stop_loss {
+                        effective_req.stop_loss = Some(quantize_price_to_tick(sl, tick));
+                    }
                 }
             }
         }
@@ -3188,11 +3238,35 @@ pub fn parse_okx_klines(val: &Value) -> Result<Vec<MarketCandle>, String> {
 
 pub fn parse_gate_klines(val: &Value) -> Result<Vec<MarketCandle>, String> {
     // Gate spot candlestick row: [ts_sec, quote_vol, close, high, low, open, base_vol, closed]
+    // Gate futures candlestick row: {"t": ts_sec, "o": "...", "h": "...", "l": "...", "c": "...", "v": 123, "sum": "..."}
     let rows = val
         .as_array()
         .ok_or_else(|| "Gate.io K 线响应不是数组".to_owned())?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
+        if row.is_object() {
+            let (Some(ts_s), Some(o), Some(h), Some(l), Some(c)) = (
+                parse_i64(&row["t"]),
+                parse_num(&row["o"]),
+                parse_num(&row["h"]),
+                parse_num(&row["l"]),
+                parse_num(&row["c"]),
+            ) else {
+                continue;
+            };
+            let vol = parse_num(&row["v"])
+                .or_else(|| parse_num(&row["sum"]))
+                .unwrap_or(0.0);
+            out.push(MarketCandle {
+                open_time_ms: ts_s * 1000,
+                open: o,
+                high: h,
+                low: l,
+                close: c,
+                volume: vol,
+            });
+            continue;
+        }
         let Some(arr) = row.as_array() else { continue };
         if arr.len() < 6 {
             continue;
@@ -3206,7 +3280,11 @@ pub fn parse_gate_klines(val: &Value) -> Result<Vec<MarketCandle>, String> {
         ) else {
             continue;
         };
-        let vol = arr.get(6).and_then(parse_num).or_else(|| parse_num(&arr[1])).unwrap_or(0.0);
+        let vol = arr
+            .get(6)
+            .and_then(parse_num)
+            .or_else(|| parse_num(&arr[1]))
+            .unwrap_or(0.0);
         out.push(MarketCandle {
             open_time_ms: ts_s * 1000,
             open: o,
@@ -4543,5 +4621,20 @@ mod tests {
         assert!(okx_signed[0].1.body.contains("\"ordType\":\"oco\""));
         assert!(okx_signed[0].1.body.contains("\"tpTriggerPx\":\"210\""));
         assert!(okx_signed[0].1.body.contains("\"slTriggerPx\":\"168\""));
+
+        // Gate.io futures object candlestick parsing (e.g. CRWV_USDT perpetual-only contract)
+        let gate_fut = json!([
+            {"t": 1700000000, "o": "47.80", "h": "48.10", "l": "47.50", "c": "47.91", "v": 1234, "sum": "59100.5"}
+        ]);
+        let parsed_fut = parse_gate_klines(&gate_fut).unwrap();
+        assert_eq!(parsed_fut.len(), 1);
+        assert_eq!(parsed_fut[0].open_time_ms, 1_700_000_000_000);
+        assert!((parsed_fut[0].close - 47.91).abs() < 1e-9);
+        assert!((parsed_fut[0].volume - 1234.0).abs() < 1e-9);
+
+        // Price tick quantization for Gate.io order_price_round
+        assert_eq!(fmt_decimal(quantize_price_to_tick(43.1190, 0.01)), "43.12");
+        assert_eq!(fmt_decimal(quantize_price_to_tick(50.3055, 0.01)), "50.31");
+        assert_eq!(fmt_decimal(quantize_price_to_tick(0.123456, 0.0001)), "0.1235");
     }
 }
