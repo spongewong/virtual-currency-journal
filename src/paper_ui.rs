@@ -161,6 +161,77 @@ enum AltCapitalFilter {
     All,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FundingFilter {
+    All,
+    Restricted,
+    Floor,
+    Waiting,
+    Recovering,
+    Negative,
+    Nonnegative,
+    Eligible,
+    Missing,
+}
+
+impl FundingFilter {
+    const OPTIONS: [Self; 9] = [
+        Self::All, Self::Restricted, Self::Floor, Self::Waiting, Self::Recovering,
+        Self::Negative, Self::Nonnegative, Self::Eligible, Self::Missing,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部费率",
+            Self::Restricted => "全部禁空",
+            Self::Floor => "触线禁空 ≤ -2%",
+            Self::Waiting => "等待回升",
+            Self::Recovering => "触线后回升",
+            Self::Negative => "普通负费率",
+            Self::Nonnegative => "零或正费率",
+            Self::Eligible => "可评估做空",
+            Self::Missing => "费率缺失",
+        }
+    }
+
+    fn matches(self, item: &AltGainerTicker) -> bool {
+        if self == Self::All {
+            return true;
+        }
+        if item.market_kind != MarketKind::Perpetual {
+            return false;
+        }
+        let state = item.short_funding;
+        match self {
+            Self::All => true,
+            Self::Restricted => state.restriction().is_some(),
+            Self::Floor => state == ShortFunding::Blocked,
+            Self::Waiting => state == ShortFunding::Waiting,
+            Self::Recovering => state == ShortFunding::Recovering,
+            Self::Negative => state == ShortFunding::Normal && item.funding_rate.is_some_and(|r| r < 0.0),
+            Self::Nonnegative => item.funding_rate.is_some_and(|r| r >= 0.0),
+            Self::Eligible => state.restriction().is_none() && item.short_score > 0,
+            Self::Missing => state == ShortFunding::Missing,
+        }
+    }
+}
+
+fn funding_caption(item: &AltGainerTicker) -> String {
+    let Some(rate) = item.funding_rate else {
+        return "费率缺失".into();
+    };
+    let status = match item.short_funding {
+        ShortFunding::Recovering => "回升中",
+        ShortFunding::Blocked => "触线禁空",
+        ShortFunding::Waiting => "等待回升",
+        ShortFunding::Missing => "费率缺失",
+        ShortFunding::Normal if rate < 0.0 => "负费率",
+        ShortFunding::Normal if rate > 0.0 => "正费率",
+        ShortFunding::Normal => "零费率",
+    };
+    format!("{status} {:+.4}%", rate * 100.0)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AltSortMode {
     ShortGrade,
@@ -359,6 +430,7 @@ pub struct PaperSentinelPanel {
     // Real-time altcoin gainer scanner (separating extreme vs normal capital flows)
     alt_scanner_expanded: bool,
     alt_scanner_fullscreen: bool,
+    alt_funding_filter: FundingFilter,
     alt_breakout_filter: AltBreakoutFilter,
     alt_scanner_exchange: Option<ExchangeKind>,
     alt_capital_filter: AltCapitalFilter,
@@ -513,9 +585,10 @@ impl Default for PaperSentinelPanel {
             ai_digest_badge,
             alt_scanner_expanded: true,
             alt_scanner_fullscreen: false,
+            alt_funding_filter: FundingFilter::All,
             alt_breakout_filter: AltBreakoutFilter::All,
             alt_scanner_exchange: Some(ExchangeKind::Gate),
-            alt_capital_filter: AltCapitalFilter::Normal,
+            alt_capital_filter: AltCapitalFilter::All,
             alt_min_gain_pct: 5.0,
             alt_min_vol_m: 0.0,
             alt_sort_mode: AltSortMode::Gain,
@@ -4669,10 +4742,65 @@ impl PaperSentinelPanel {
                 }
             });
 
+            // Counts in the menu reflect every other active filter.
+            let mut rows: Vec<&AltGainerTicker> = self
+                .alt_items
+                .iter()
+                .filter(|item| {
+                    item.change_24h_pct >= self.alt_min_gain_pct
+                        && item.quote_volume_24h >= min_vol_usdt
+                        && match self.alt_capital_filter {
+                            AltCapitalFilter::Normal => {
+                                item.capital_class == AltCapitalClass::Normal
+                            }
+                            AltCapitalFilter::Extreme => {
+                                item.capital_class == AltCapitalClass::Extreme
+                            }
+                            AltCapitalFilter::All => true,
+                        }
+                        && match self.alt_breakout_filter {
+                            AltBreakoutFilter::All => true,
+                            AltBreakoutFilter::Break4h => item.broke_4h_high,
+                            AltBreakoutFilter::Break1d => item.broke_1d_high,
+                            AltBreakoutFilter::Break1w => item.broke_1w_high,
+                            AltBreakoutFilter::BreakPrevHigh => item.broke_prev_high,
+                        }
+                })
+                .collect();
+
+            let perpetual = self.alt_source.is_some_and(|(_, market)| market == MarketKind::Perpetual);
+            if perpetual {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new("资金费率").size(11.0).color(DIM));
+                    egui::ComboBox::from_id_salt("alt_funding_filter")
+                        .width(155.0)
+                        .selected_text(self.alt_funding_filter.label())
+                        .show_ui(ui, |ui| {
+                            for filter in FundingFilter::OPTIONS {
+                                let count = rows.iter().filter(|item| filter.matches(item)).count();
+                                ui.selectable_value(
+                                    &mut self.alt_funding_filter,
+                                    filter,
+                                    format!("{}  ({count})", filter.label()),
+                                );
+                            }
+                        });
+                    rows.retain(|item| self.alt_funding_filter.matches(item));
+                    ui.label(RichText::new(format!("匹配 {} 个", rows.len())).size(11.0).color(ACCENT_LAVENDER));
+                    if self.alt_funding_filter != FundingFilter::All
+                        && self.alt_capital_filter != AltCapitalFilter::All
+                        && ui.small_button("查看全部资金分类").clicked()
+                    {
+                        self.alt_capital_filter = AltCapitalFilter::All;
+                    }
+                });
+            }
+
             // AI Top-5 Most Short-Worthy Altcoins Highlight Strip
-            if !self.alt_items.is_empty() {
+            if perpetual && !self.alt_items.is_empty() {
                 let mut top_shorts: Vec<&AltGainerTicker> = self.alt_items.iter()
-                    .filter(|item| self.alt_error.is_none() && item.short_funding.restriction().is_none() && item.short_score > 0)
+                    .filter(|item| self.alt_error.is_none() && FundingFilter::Eligible.matches(item))
                     .collect();
                 top_shorts.sort_by(|a, b| {
                     b.short_score
@@ -4691,7 +4819,7 @@ impl PaperSentinelPanel {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.spacing_mut().item_spacing.y = 4.0;
                             ui.label(
-                                RichText::new("AI 最值得做空 Top 5:")
+                                RichText::new("全市场做空候选 Top 5")
                                     .size(11.0)
                                     .strong()
                                     .color(SHORT_RED),
@@ -4707,12 +4835,13 @@ impl PaperSentinelPanel {
                                     _ => ACCENT_LAVENDER,
                                 };
                                 let btn_txt = format!(
-                                    "#{} {} [{}·{}分] {:+.1}%",
+                                    "#{} {} [{}·{}分] {:+.1}%\n{}",
                                     rank + 1,
                                     it.symbol,
                                     it.short_grade,
                                     it.short_score,
-                                    it.change_24h_pct
+                                    it.change_24h_pct,
+                                    funding_caption(it),
                                 );
                                 let tip = format!(
                                     "{}USDT · AI做空等级 {} ({}分)\n理由：{}\n点击立即切图观测",
@@ -4807,32 +4936,6 @@ impl PaperSentinelPanel {
                 );
             }
 
-            // Filter & sort rows
-            let mut rows: Vec<&AltGainerTicker> = self
-                .alt_items
-                .iter()
-                .filter(|item| {
-                    item.change_24h_pct >= self.alt_min_gain_pct
-                        && item.quote_volume_24h >= min_vol_usdt
-                        && match self.alt_capital_filter {
-                            AltCapitalFilter::Normal => {
-                                item.capital_class == AltCapitalClass::Normal
-                            }
-                            AltCapitalFilter::Extreme => {
-                                item.capital_class == AltCapitalClass::Extreme
-                            }
-                            AltCapitalFilter::All => true,
-                        }
-                        && match self.alt_breakout_filter {
-                            AltBreakoutFilter::All => true,
-                            AltBreakoutFilter::Break4h => item.broke_4h_high,
-                            AltBreakoutFilter::Break1d => item.broke_1d_high,
-                            AltBreakoutFilter::Break1w => item.broke_1w_high,
-                            AltBreakoutFilter::BreakPrevHigh => item.broke_prev_high,
-                        }
-                })
-                .collect();
-
             match self.alt_sort_mode {
                 AltSortMode::ShortGrade => {
                     rows.sort_by(|a, b| {
@@ -4855,20 +4958,20 @@ impl PaperSentinelPanel {
                     });
                 }
             }
-            rows.truncate(40);
 
             if rows.is_empty() {
                 let empty_hint = if self.alt_busy && self.alt_items.is_empty() {
                     "正在拉取全市场山寨币行情与资金费率，请稍候…".to_owned()
                 } else {
                     format!(
-                        "当前「{} + 涨幅≥{:.0}%」条件下暂无匹配山寨币（正常 {normal_count} · 极端 {extreme_count}），可切换资金分类、前高筛查或调低涨幅门槛。",
+                        "当前「{} · 涨幅≥{:.0}% · {}」暂无匹配币种。可调整资金分类、费率或其他筛选条件。",
                         match self.alt_capital_filter {
                             AltCapitalFilter::Normal => "正常资金",
                             AltCapitalFilter::Extreme => "极端资金",
                             AltCapitalFilter::All => "全部异动",
                         },
-                        self.alt_min_gain_pct
+                        self.alt_min_gain_pct,
+                        if perpetual { self.alt_funding_filter.label() } else { "现货" }
                     )
                 };
                 ui.add_space(4.0);
@@ -4882,7 +4985,7 @@ impl PaperSentinelPanel {
             let col_px = 76.0_f32;
             let col_chg = 68.0_f32;
             let col_vol = 68.0_f32;
-            let col_fr = 62.0_f32;
+            let col_fr = 70.0_f32;
             let col_act = 98.0_f32;
             let col_tags = (avail_w - col_sym - col_px - col_chg - col_vol - col_fr - col_act - 24.0)
                 .max(96.0);
@@ -5091,7 +5194,7 @@ impl PaperSentinelPanel {
                                             } else {
                                                 DIM
                                             };
-                                            (format!("{:+.3}%", fr * 100.0), c)
+                                            (format!("{:+.4}%", fr * 100.0), c)
                                         }
                                         None => ("—".to_owned(), MUTED),
                                     };
@@ -6829,4 +6932,39 @@ fn beijing_hm(stamp_ms: i64) -> String {
                 .to_string()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod funding_filter_tests {
+    use super::*;
+    use virtual_diary::exchange::parse_gate_futures_alt_gainers;
+
+    #[test]
+    fn filter_and_top_five_follow_funding_updates() {
+        use FundingFilter::*;
+        let mut items = parse_gate_futures_alt_gainers(&serde_json::json!([{
+            "contract":"MEMEX_USDT", "last":"10", "change_percentage":"78",
+            "volume_24h_settle":"9000000", "funding_rate":"-0.02"
+        }]))
+        .unwrap();
+        let mut watch = FundingWatch::default();
+        for (rate, filter, eligible, caption) in [
+            (Some(-0.02), Floor, false, "触线禁空 -2.0000%"),
+            (Some(-0.018), Recovering, true, "回升中 -1.8000%"),
+            (Some(-0.018), Waiting, false, "等待回升 -1.8000%"),
+            (None, Missing, false, "费率缺失"),
+            (Some(0.0), Nonnegative, true, "零费率 +0.0000%"),
+            (Some(0.001), Nonnegative, true, "正费率 +0.1000%"),
+            (Some(-0.001), Negative, true, "负费率 -0.1000%"),
+        ] {
+            items[0].funding_rate = rate;
+            let rates = rate.map(|r| HashMap::from([("MEMEX".into(), r)])).unwrap_or_default();
+            watch.update(ExchangeKind::Gate, rates, &mut items);
+            let item = &items[0];
+            assert!(All.matches(item) && filter.matches(item));
+            assert_eq!(Eligible.matches(item), eligible);
+            assert_eq!(Restricted.matches(item), !eligible);
+            assert_eq!(funding_caption(item), caption);
+        }
+    }
 }

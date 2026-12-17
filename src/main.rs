@@ -339,7 +339,7 @@ impl DarkScroll for egui::ScrollArea {
         visuals.extreme_bg_color = Color32::TRANSPARENT;
         let widgets = &mut visuals.widgets;
         for widget in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
-            widget.bg_fill = Color32::from_black_alpha(51);
+            widget.bg_fill = Color32::from_rgba_unmultiplied(232, 224, 255, 204);
         }
         let output = self.show(ui, |content| {
             content.set_style(original.clone());
