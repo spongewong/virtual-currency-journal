@@ -5045,7 +5045,7 @@ impl PaperSentinelPanel {
                                                     .corner_radius(5.0),
                                                 )
                                                 .on_hover_text(
-                                                    "立即在上方实盘 K 线图与下单面板加载该山寨币",
+                                                    "直接调出全屏版「K 线与技术分析」页面观测该山寨币（按 Esc 或点「退出全屏」返回）",
                                                 )
                                                 .clicked()
                                             {

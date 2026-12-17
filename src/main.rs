@@ -2142,7 +2142,14 @@ impl Diary {
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.zoomed));
     }
 
-    fn titlebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, window: egui::Rect) {
+    fn titlebar(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        window: egui::Rect,
+        left_x: f32,
+        right_x: f32,
+    ) {
         let source = if self.actual.is_empty() {
             self.preferred.as_str()
         } else {
@@ -2154,32 +2161,32 @@ impl Diary {
             ""
         };
         let bar_rect = egui::Rect::from_min_max(
-            window.min + Vec2::new(10.0, 3.0),
-            egui::pos2(window.right() - 10.0, window.top() + TITLE_HEIGHT - 2.0),
+            egui::pos2(left_x, window.top() + 3.0),
+            egui::pos2(right_x.max(left_x + 240.0), window.top() + TITLE_HEIGHT - 2.0),
         );
         let controls_right = bar_rect.right() - 4.0;
         let drag = egui::Rect::from_min_max(
             bar_rect.min,
             egui::pos2(controls_right - 3.0 * WINDOW_BUTTON_WIDTH, bar_rect.bottom()),
         );
-        // Floating frosted-glass titlebar capsule with smooth rounded corners.
+        // Floating frosted-glass titlebar capsule with 8px rounded corners aligned to content width.
         ui.painter().rect_stroke(
             bar_rect,
-            14.0,
+            8.0,
             Stroke::new(1.0_f32, Color32::from_black_alpha(48)),
             egui::StrokeKind::Outside,
         );
         ui.painter().rect(
             bar_rect,
-            14.0,
+            8.0,
             CARD,
             Stroke::new(1.0_f32, BORDER_SUBTLE),
             egui::StrokeKind::Inside,
         );
         ui.painter().line_segment(
             [
-                egui::pos2(bar_rect.left() + 16.0, bar_rect.top() + 1.0),
-                egui::pos2(bar_rect.right() - 16.0, bar_rect.top() + 1.0),
+                egui::pos2(bar_rect.left() + 10.0, bar_rect.top() + 1.0),
+                egui::pos2(bar_rect.right() - 10.0, bar_rect.top() + 1.0),
             ],
             Stroke::new(1.0_f32, SPECULAR),
         );
@@ -3181,8 +3188,13 @@ impl Diary {
         canvas: &Board,
         ctx: &egui::Context,
         best_opp: Option<&(usize, String, resonance::EntryOpportunity)>,
+        content_right: f32,
     ) {
-        let bar = canvas.rect(132.0, 12.0, 708.0, ROW_HEIGHT);
+        let bar_top = canvas.pos(0.0, 12.0).y;
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(canvas.origin.x + DASHBOARD_GUTTER, bar_top),
+            egui::pos2(content_right, bar_top + ROW_HEIGHT),
+        );
         let y = bar.top();
         let mut lx = bar.left();
         let mut view = self.view.clone();
@@ -5846,7 +5858,6 @@ impl Diary {
 
     fn dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let window = ui.max_rect();
-        self.titlebar(ui, ctx, window);
         let base_content = DASHBOARD_SIZE[0] - DASHBOARD_GUTTER;
         let content_scale_x = ((window.width() - DASHBOARD_GUTTER) / base_content).max(1.0);
         let layout_width = DASHBOARD_GUTTER + base_content * content_scale_x;
@@ -5855,13 +5866,15 @@ impl Diary {
                 ((window.width() - layout_width) / 2.0).max(0.0),
                 TITLE_HEIGHT,
             );
+        let content_right = origin.x + layout_width - 10.0;
+        self.titlebar(ui, ctx, window, origin.x + 10.0, content_right);
         let canvas = Board {
             painter: ui.painter().clone(),
             origin,
             content_scale_x,
         };
         let sidebar_height = (window.bottom() - origin.y - 20.0).max(205.0);
-        canvas.panel_styled(10.0, 10.0, 110.0, sidebar_height, BORDER_SUBTLE, Some(ACCENT_VIOLET));
+        canvas.panel_styled(10.0, 10.0, 112.0, sidebar_height, BORDER_SUBTLE, Some(ACCENT_VIOLET));
         canvas.text(22.0, 24.0, "虚拟", 16.5, ACCENT_LAVENDER);
         canvas.text(56.0, 24.0, "日记", 16.5, INK);
         canvas.text(22.0, 45.0, "SPOT LEDGER", 8.5, MUTED);
@@ -5984,12 +5997,13 @@ impl Diary {
         {
             self.open_editor();
         }
-        self.account_toolbar(ui, &canvas, ctx, best_opp.as_ref());
-        let area = canvas.rect(
-            DASHBOARD_GUTTER,
-            DASHBOARD_BODY_TOP,
-            base_content,
-            (window.bottom() - origin.y - DASHBOARD_BODY_TOP - 6.0).max(0.0),
+        self.account_toolbar(ui, &canvas, ctx, best_opp.as_ref(), content_right);
+        let area = egui::Rect::from_min_max(
+            egui::pos2(origin.x + DASHBOARD_GUTTER, origin.y + DASHBOARD_BODY_TOP),
+            egui::pos2(
+                content_right,
+                (window.bottom() - 6.0).max(origin.y + DASHBOARD_BODY_TOP),
+            ),
         );
         let banner_h = if show_opp_banner { 60.0 } else { 0.0 };
         let extra_h = banner_h
@@ -6031,10 +6045,11 @@ impl Diary {
                         let panel_w = ui.available_width().floor().max(708.0);
                         let merged_quotes = self.merged_quotes();
                         let mut paper_action = None;
-                        ui.add_space(4.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
 
                         // In Live Trading tab, embed the full "K 线与技术分析" chart_panel directly above
-                        // with a draggable bottom resize bar; all bottom cards flow down automatically.
+                        // with an isolated child UI so its internal scope_builder calls never reset the
+                        // outer ScrollArea cursor, followed by an 8px interactive drag-resize handle.
                         if is_live_tab
                             && self.paper_ui.show_chart_enabled()
                             && !self.paper_ui.alt_scanner_fullscreen()
@@ -6046,15 +6061,23 @@ impl Diary {
                                 Vec2::new(panel_w, chart_h),
                                 egui::Sense::hover(),
                             );
-                            self.chart_panel(ui, chart_rect);
+                            let mut chart_ui =
+                                ui.new_child(egui::UiBuilder::new().max_rect(chart_rect));
+                            self.chart_panel(&mut chart_ui, chart_rect);
                             if self.chart_asset != prev_chart_asset {
                                 let new_sym = self.chart_asset.clone();
                                 self.paper_ui.sync_symbol_from_chart(&new_sym);
                             }
 
-                            // Interactive bottom drag handle (strictly 8px gap between K-line and bottom panels)
-                            let (handle_rect, handle_resp) = ui.allocate_exact_size(
+                            // Interactive bottom drag handle (strictly 8px visual gap, generous hit target)
+                            let (handle_rect, _) = ui.allocate_exact_size(
                                 Vec2::new(panel_w, 8.0),
+                                egui::Sense::hover(),
+                            );
+                            let hit_rect = handle_rect.expand2(Vec2::new(0.0, 3.0));
+                            let handle_resp = ui.interact(
+                                hit_rect,
+                                ui.id().with("live_chart_resize_handle"),
                                 egui::Sense::click_and_drag(),
                             );
                             let active = handle_resp.hovered() || handle_resp.dragged();
@@ -6078,12 +6101,12 @@ impl Diary {
                             if active {
                                 let bg_rect = egui::Rect::from_center_size(
                                     center,
-                                    Vec2::new((panel_w - 24.0).max(320.0), 12.0),
+                                    Vec2::new((panel_w - 24.0).max(320.0), 8.0),
                                 );
                                 painter.rect_filled(
                                     bg_rect,
-                                    6.0,
-                                    with_alpha(ACCENT_VIOLET, if handle_resp.dragged() { 48 } else { 26 }),
+                                    4.0,
+                                    with_alpha(ACCENT_VIOLET, if handle_resp.dragged() { 56 } else { 30 }),
                                 );
                             }
                             let grip_w = if active { 88.0 } else { 58.0 };
@@ -6097,7 +6120,7 @@ impl Diary {
                                 if active {
                                     ACCENT_VIOLET
                                 } else {
-                                    with_alpha(ACCENT_LAVENDER, 85)
+                                    with_alpha(ACCENT_LAVENDER, 95)
                                 },
                             );
                             if active {
@@ -6125,6 +6148,7 @@ impl Diary {
                             egui::Layout::top_down(egui::Align::Min),
                             |ui| {
                                 ui.set_width(panel_w);
+                                ui.spacing_mut().item_spacing.y = 8.0;
                                 paper_action = self.paper_ui.show(
                                     ui,
                                     ctx,
@@ -6149,6 +6173,10 @@ impl Diary {
                             Some(paper_ui::PaperUiAction::SyncLiveChart(sym)) => {
                                 self.select_chart_asset(&sym);
                                 self.sync_market_assets();
+                                self.dashboard_tab = DashboardTab::Chart;
+                                if !self.chart_fullscreen {
+                                    self.toggle_chart_fullscreen(ctx);
+                                }
                             }
                             Some(paper_ui::PaperUiAction::OpenChangeLivePassword) => {
                                 self.password = Some(String::new());
