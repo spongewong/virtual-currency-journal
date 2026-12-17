@@ -161,9 +161,19 @@ enum AltCapitalFilter {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AltSortMode {
+    ShortGrade,
     Gain,
     Volume,
     Extreme,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AltBreakoutFilter {
+    All,
+    Break4h,
+    Break1d,
+    Break1w,
+    BreakPrevHigh,
 }
 
 #[derive(Clone, Debug)]
@@ -341,6 +351,8 @@ pub struct PaperSentinelPanel {
 
     // Real-time altcoin gainer scanner (separating extreme vs normal capital flows)
     alt_scanner_expanded: bool,
+    alt_scanner_fullscreen: bool,
+    alt_breakout_filter: AltBreakoutFilter,
     alt_scanner_exchange: Option<ExchangeKind>,
     alt_capital_filter: AltCapitalFilter,
     alt_min_gain_pct: f64,
@@ -488,6 +500,8 @@ impl Default for PaperSentinelPanel {
             last_cycle_summary: "尚未执行巡检".into(),
             ai_digest_badge,
             alt_scanner_expanded: true,
+            alt_scanner_fullscreen: false,
+            alt_breakout_filter: AltBreakoutFilter::All,
             alt_scanner_exchange: Some(ExchangeKind::Gate),
             alt_capital_filter: AltCapitalFilter::Normal,
             alt_min_gain_pct: 5.0,
@@ -538,6 +552,10 @@ impl PaperSentinelPanel {
 
     pub fn show_chart_enabled(&self) -> bool {
         self.show_inline_chart
+    }
+
+    pub fn alt_scanner_fullscreen(&self) -> bool {
+        self.alt_scanner_fullscreen
     }
 
     pub fn sync_symbol_from_chart(&mut self, sym: &str) {
@@ -2148,72 +2166,195 @@ impl PaperSentinelPanel {
             .unwrap_or(0.0);
         let change_pct = quote_opt.map(|q| q.change).unwrap_or(0.0);
 
-        // 1. Compact Header Bar (Pair Selector + Add Coin + Mode Badge + Chart toggle + Settings)
-        if let Some(a) = self.render_header_bar(ui, &base_sym, change_pct, chart_asset, &prices) {
-            action = Some(a);
-        }
-
-        // Optional add/manage coins bar
-        if self.show_add_coin {
-            self.render_watchlist_manager(ui, &base_sym);
-        }
-
-        // Optional plain-language Settings & Guide drawer
-        if self.show_more_drawer {
-            self.render_guide_and_settings_drawer(ui, &base_sym, live_price, manual_proxy.clone());
-        }
-
-        // 2. Embedded Live K-line Chart right above the order panel in Paper mode
-        //    (Live mode embeds the full K-line & technical analysis chart_panel from main.rs above!)
-        if self.account_mode == AccountMode::Paper && self.show_inline_chart {
-            if let Some(a) = self.render_inline_kline_card(ui, &base_sym, live_price, change_pct) {
+        let total_w = ui.available_width();
+        if self.account_mode == AccountMode::Live && self.alt_scanner_fullscreen {
+            if let Some(a) =
+                self.render_alt_gainers_scanner_card(ui, &base_sym, manual_proxy, 580.0)
+            {
                 action = Some(a);
             }
+            return action;
         }
+        let wide_live_split = self.account_mode == AccountMode::Live && total_w >= 1180.0;
 
-        // 3. Main Split Trading Card (Left: Paper/Live Order Ticket | Right: Live Orderbook)
-        Self::show_full_width_card(ui, |ui| {
-            let total_w = ui.available_width();
-            let gap = 14.0;
-            let left_w = ((total_w - gap) * 0.56).floor().max(260.0);
-            let right_w = (total_w - gap - left_w).floor().max(200.0);
+        if wide_live_split {
+            let gap = 8.0;
+            let left_col_w = 708.0_f32;
+            let right_col_w = (total_w - left_col_w - gap).max(440.0);
 
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
+                // Left column: keep exact minimum/normal width (图1)
                 ui.allocate_ui_with_layout(
-                    Vec2::new(left_w, 0.0),
+                    Vec2::new(left_col_w, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        ui.set_min_width(left_w);
-                        ui.set_max_width(left_w);
-                        ui.spacing_mut().item_spacing.y = 6.0;
-                        self.render_order_ticket(ui, &base_sym, live_price, manual_proxy.clone());
+                        ui.set_min_width(left_col_w);
+                        ui.set_max_width(left_col_w);
+                        ui.spacing_mut().item_spacing.y = 8.0;
+
+                        if let Some(a) =
+                            self.render_header_bar(ui, &base_sym, change_pct, chart_asset, &prices)
+                        {
+                            action = Some(a);
+                        }
+                        if self.show_add_coin {
+                            self.render_watchlist_manager(ui, &base_sym);
+                        }
+                        if self.show_more_drawer {
+                            self.render_guide_and_settings_drawer(
+                                ui,
+                                &base_sym,
+                                live_price,
+                                manual_proxy.clone(),
+                            );
+                        }
+                        Self::show_full_width_card(ui, |ui| {
+                            let card_w = ui.available_width();
+                            let split_gap = 8.0;
+                            let left_w = ((card_w - split_gap) * 0.56).floor().max(260.0);
+                            let right_w = (card_w - split_gap - left_w).floor().max(200.0);
+
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = split_gap;
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(left_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_min_width(left_w);
+                                        ui.set_max_width(left_w);
+                                        ui.spacing_mut().item_spacing.y = 6.0;
+                                        self.render_order_ticket(
+                                            ui,
+                                            &base_sym,
+                                            live_price,
+                                            manual_proxy.clone(),
+                                        );
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(right_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_min_width(right_w);
+                                        ui.set_max_width(right_w);
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        self.render_orderbook_pane(
+                                            ui,
+                                            &base_sym,
+                                            live_price,
+                                            change_pct,
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                        if let Some(a) = self.render_bottom_tabs(
+                            ui,
+                            &base_sym,
+                            &prices,
+                            ai_creds,
+                            manual_proxy.clone(),
+                        ) {
+                            action = Some(a);
+                        }
                     },
                 );
+
+                // Right column: Altcoin Gainers Scanner (图2), height aligned with left column
                 ui.allocate_ui_with_layout(
-                    Vec2::new(right_w, 0.0),
+                    Vec2::new(right_col_w, 0.0),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        ui.set_min_width(right_w);
-                        ui.set_max_width(right_w);
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        self.render_orderbook_pane(ui, &base_sym, live_price, change_pct);
+                        ui.set_min_width(right_col_w);
+                        ui.set_max_width(right_col_w);
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        if let Some(a) =
+                            self.render_alt_gainers_scanner_card(ui, &base_sym, manual_proxy, 430.0)
+                        {
+                            action = Some(a);
+                        }
                     },
                 );
             });
-        });
-
-        // 4. Bottom Positions / Open Orders / Bot / Trades Card
-        if let Some(a) =
-            self.render_bottom_tabs(ui, &base_sym, &prices, ai_creds, manual_proxy.clone())
-        {
-            action = Some(a);
-        }
-
-        // 5. Real-time Altcoin Gainers & Extreme/Normal Capital Flow Scanner (Live Trading bottom card)
-        if self.account_mode == AccountMode::Live {
-            if let Some(a) = self.render_alt_gainers_scanner_card(ui, &base_sym, manual_proxy) {
+        } else {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            // 1. Compact Header Bar (Pair Selector + Add Coin + Mode Badge + Chart toggle + Settings)
+            if let Some(a) = self.render_header_bar(ui, &base_sym, change_pct, chart_asset, &prices)
+            {
                 action = Some(a);
+            }
+
+            // Optional add/manage coins bar
+            if self.show_add_coin {
+                self.render_watchlist_manager(ui, &base_sym);
+            }
+
+            // Optional plain-language Settings & Guide drawer
+            if self.show_more_drawer {
+                self.render_guide_and_settings_drawer(
+                    ui,
+                    &base_sym,
+                    live_price,
+                    manual_proxy.clone(),
+                );
+            }
+
+            // 2. Embedded Live K-line Chart right above the order panel in Paper mode
+            //    (Live mode embeds the full K-line & technical analysis chart_panel from main.rs above!)
+            if self.account_mode == AccountMode::Paper && self.show_inline_chart {
+                if let Some(a) = self.render_inline_kline_card(ui, &base_sym, live_price, change_pct)
+                {
+                    action = Some(a);
+                }
+            }
+
+            // 3. Main Split Trading Card (Left: Paper/Live Order Ticket | Right: Live Orderbook)
+            Self::show_full_width_card(ui, |ui| {
+                let total_w = ui.available_width();
+                let gap = 8.0;
+                let left_w = ((total_w - gap) * 0.56).floor().max(260.0);
+                let right_w = (total_w - gap - left_w).floor().max(200.0);
+
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_min_width(left_w);
+                            ui.set_max_width(left_w);
+                            ui.spacing_mut().item_spacing.y = 6.0;
+                            self.render_order_ticket(ui, &base_sym, live_price, manual_proxy.clone());
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(right_w, 0.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_min_width(right_w);
+                            ui.set_max_width(right_w);
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            self.render_orderbook_pane(ui, &base_sym, live_price, change_pct);
+                        },
+                    );
+                });
+            });
+
+            // 4. Bottom Positions / Open Orders / Bot / Trades Card
+            if let Some(a) =
+                self.render_bottom_tabs(ui, &base_sym, &prices, ai_creds, manual_proxy.clone())
+            {
+                action = Some(a);
+            }
+
+            // 5. Real-time Altcoin Gainers & Extreme/Normal Capital Flow Scanner (Live Trading bottom card)
+            if self.account_mode == AccountMode::Live {
+                if let Some(a) =
+                    self.render_alt_gainers_scanner_card(ui, &base_sym, manual_proxy, 260.0)
+                {
+                    action = Some(a);
+                }
             }
         }
 
@@ -2224,7 +2365,7 @@ impl PaperSentinelPanel {
         Frame::new()
             .fill(CARD)
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(14.0)
+            .corner_radius(8.0)
             .inner_margin(egui::Margin::same(11))
     }
 
@@ -2232,7 +2373,7 @@ impl PaperSentinelPanel {
         Frame::new()
             .fill(SUBCARD)
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(10.0)
+            .corner_radius(8.0)
             .inner_margin(egui::Margin::same(8))
     }
 
@@ -4062,6 +4203,7 @@ impl PaperSentinelPanel {
         ui: &mut egui::Ui,
         active_sym: &str,
         manual_proxy: Option<String>,
+        list_h: f32,
     ) -> Option<PaperUiAction> {
         let mut action: Option<PaperUiAction> = None;
         let mut trigger_scan = false;
@@ -4086,7 +4228,7 @@ impl PaperSentinelPanel {
         let total_count = normal_count + extreme_count;
 
         Self::show_full_width_card(ui, |ui| {
-            // Header row: title + venue switch + manual scan + collapse toggle
+            // Header row: title + venue switch + manual scan + fullscreen + collapse toggle
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(
@@ -4111,15 +4253,49 @@ impl PaperSentinelPanel {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    if ui
-                        .small_button(if self.alt_scanner_expanded {
-                            "收起"
-                        } else {
-                            "展开"
-                        })
-                        .clicked()
+                    if !self.alt_scanner_fullscreen
+                        && ui
+                            .small_button(if self.alt_scanner_expanded {
+                                "收起"
+                            } else {
+                                "展开"
+                            })
+                            .clicked()
                     {
                         self.alt_scanner_expanded = !self.alt_scanner_expanded;
+                    }
+                    let fs_lbl = if self.alt_scanner_fullscreen {
+                        "退出全屏"
+                    } else {
+                        "全屏放大"
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(fs_lbl)
+                                    .size(10.5)
+                                    .strong()
+                                    .color(if self.alt_scanner_fullscreen {
+                                        INK
+                                    } else {
+                                        ACCENT_LAVENDER
+                                    }),
+                            )
+                            .fill(if self.alt_scanner_fullscreen {
+                                PRIMARY_FILL
+                            } else {
+                                FIELD_BG
+                            })
+                            .stroke(Stroke::new(1.0_f32, PRIMARY_STROKE))
+                            .corner_radius(6.0),
+                        )
+                        .on_hover_text("将山寨币涨幅与 AI 做空榜全屏放大浏览")
+                        .clicked()
+                    {
+                        self.alt_scanner_fullscreen = !self.alt_scanner_fullscreen;
+                        if self.alt_scanner_fullscreen {
+                            self.alt_scanner_expanded = true;
+                        }
                     }
                     if ui
                         .add_enabled(
@@ -4249,6 +4425,7 @@ impl PaperSentinelPanel {
                 ui.add_space(6.0);
                 ui.label(RichText::new("排序:").size(10.5).color(MUTED));
                 for (mode, lbl) in [
+                    (AltSortMode::ShortGrade, "做空等级↓"),
                     (AltSortMode::Gain, "涨幅↓"),
                     (AltSortMode::Volume, "成交额↓"),
                     (AltSortMode::Extreme, "极端度↓"),
@@ -4261,10 +4438,10 @@ impl PaperSentinelPanel {
                                     .size(10.5)
                                     .color(if active { INK } else { MUTED }),
                             )
-                            .fill(if active { FIELD_BG } else { Color32::TRANSPARENT })
+                            .fill(if active { PRIMARY_FILL } else { Color32::TRANSPARENT })
                             .stroke(Stroke::new(
                                 1.0_f32,
-                                if active { ACCENT_VIOLET } else { BORDER_SUBTLE },
+                                if active { PRIMARY_STROKE } else { BORDER_SUBTLE },
                             ))
                             .corner_radius(5.0),
                         )
@@ -4275,7 +4452,7 @@ impl PaperSentinelPanel {
                 }
             });
 
-            // Row 2: Secondary Gain & Volume Filters (再筛选涨幅较高的来观测)
+            // Row 2: Secondary Gain, Volume & Breakout Filters (破4H / 日线 / 周线 / 前高)
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 ui.spacing_mut().item_spacing.y = 4.0;
@@ -4307,6 +4484,36 @@ impl PaperSentinelPanel {
                 }
 
                 ui.add_space(6.0);
+                ui.label(RichText::new("前高筛查:").size(11.0).color(DIM));
+                for (bf, lbl) in [
+                    (AltBreakoutFilter::All, "全部"),
+                    (AltBreakoutFilter::Break4h, "破4H"),
+                    (AltBreakoutFilter::Break1d, "破日线"),
+                    (AltBreakoutFilter::Break1w, "破周线"),
+                    (AltBreakoutFilter::BreakPrevHigh, "破前高"),
+                ] {
+                    let active = self.alt_breakout_filter == bf;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(lbl)
+                                    .size(10.5)
+                                    .color(if active { INK } else { DIM }),
+                            )
+                            .fill(if active { PRIMARY_FILL } else { WELL })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if active { PRIMARY_STROKE } else { BORDER_SUBTLE },
+                            ))
+                            .corner_radius(5.0),
+                        )
+                        .clicked()
+                    {
+                        self.alt_breakout_filter = bf;
+                    }
+                }
+
+                ui.add_space(6.0);
                 ui.label(RichText::new("成交额:").size(11.0).color(DIM));
                 for (vol_m, lbl) in [(0.0_f64, "不限"), (5.0, "≥500万U"), (20.0, "≥2000万U")] {
                     let active = (self.alt_min_vol_m - vol_m).abs() < 0.01;
@@ -4334,6 +4541,72 @@ impl PaperSentinelPanel {
                     }
                 }
             });
+
+            // AI Top-5 Most Short-Worthy Altcoins Highlight Strip
+            if !self.alt_items.is_empty() {
+                let mut top_shorts: Vec<&AltGainerTicker> = self.alt_items.iter().collect();
+                top_shorts.sort_by(|a, b| {
+                    b.short_score
+                        .cmp(&a.short_score)
+                        .then_with(|| b.change_24h_pct.total_cmp(&a.change_24h_pct))
+                });
+                top_shorts.truncate(5);
+                Frame::new()
+                    .fill(Color32::from_rgba_premultiplied(32, 22, 54, 195))
+                    .stroke(Stroke::new(1.0_f32, PRIMARY_STROKE))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            ui.label(
+                                RichText::new("AI 最值得做空 Top 5:")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(SHORT_RED),
+                            );
+                            for (rank, it) in top_shorts.iter().enumerate() {
+                                let grade_col = match it.short_grade.as_str() {
+                                    "S" => SHORT_RED,
+                                    "A" => LIVE_ORANGE,
+                                    "B" => GOLD,
+                                    _ => ACCENT_LAVENDER,
+                                };
+                                let btn_txt = format!(
+                                    "#{} {} [{}·{}分] {:+.1}%",
+                                    rank + 1,
+                                    it.symbol,
+                                    it.short_grade,
+                                    it.short_score,
+                                    it.change_24h_pct
+                                );
+                                let tip = format!(
+                                    "{}USDT · AI做空等级 {} ({}分)\n理由：{}\n点击立即切图观测",
+                                    it.symbol, it.short_grade, it.short_score, it.short_reason
+                                );
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(btn_txt)
+                                                .size(10.5)
+                                                .strong()
+                                                .color(grade_col),
+                                        )
+                                        .fill(SUBCARD)
+                                        .stroke(Stroke::new(1.0_f32, grade_col))
+                                        .corner_radius(6.0),
+                                    )
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    observe_sym = Some(it.symbol.clone());
+                                }
+                            }
+                        });
+                    });
+            }
 
             // Optional Observation Pool Strip (pinned high-gain altcoins)
             if !self.alt_observe_pool.is_empty() {
@@ -4416,10 +4689,24 @@ impl PaperSentinelPanel {
                             }
                             AltCapitalFilter::All => true,
                         }
+                        && match self.alt_breakout_filter {
+                            AltBreakoutFilter::All => true,
+                            AltBreakoutFilter::Break4h => item.broke_4h_high,
+                            AltBreakoutFilter::Break1d => item.broke_1d_high,
+                            AltBreakoutFilter::Break1w => item.broke_1w_high,
+                            AltBreakoutFilter::BreakPrevHigh => item.broke_prev_high,
+                        }
                 })
                 .collect();
 
             match self.alt_sort_mode {
+                AltSortMode::ShortGrade => {
+                    rows.sort_by(|a, b| {
+                        b.short_score
+                            .cmp(&a.short_score)
+                            .then_with(|| b.change_24h_pct.total_cmp(&a.change_24h_pct))
+                    });
+                }
                 AltSortMode::Gain => {
                     rows.sort_by(|a, b| b.change_24h_pct.total_cmp(&a.change_24h_pct));
                 }
@@ -4441,7 +4728,7 @@ impl PaperSentinelPanel {
                     "正在拉取全市场山寨币行情与资金费率，请稍候…".to_owned()
                 } else {
                     format!(
-                        "当前「{} + 涨幅≥{:.0}%」条件下暂无匹配山寨币（正常 {normal_count} · 极端 {extreme_count}），可切换资金分类或调低涨幅门槛。",
+                        "当前「{} + 涨幅≥{:.0}%」条件下暂无匹配山寨币（正常 {normal_count} · 极端 {extreme_count}），可切换资金分类、前高筛查或调低涨幅门槛。",
                         match self.alt_capital_filter {
                             AltCapitalFilter::Normal => "正常资金",
                             AltCapitalFilter::Extreme => "极端资金",
@@ -4469,20 +4756,20 @@ impl PaperSentinelPanel {
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                ui.add_sized([col_sym, 16.0], egui::Label::new(RichText::new("币种 / 资金").size(10.5).color(MUTED)));
+                ui.add_sized([col_sym, 16.0], egui::Label::new(RichText::new("币种 / 做空级").size(10.5).color(MUTED)));
                 ui.add_sized([col_px, 16.0], egui::Label::new(RichText::new("最新价").size(10.5).color(MUTED)));
                 ui.add_sized([col_chg, 16.0], egui::Label::new(RichText::new("24h涨幅").size(10.5).color(MUTED)));
                 ui.add_sized([col_vol, 16.0], egui::Label::new(RichText::new("24h成交额").size(10.5).color(MUTED)));
                 ui.add_sized([col_fr, 16.0], egui::Label::new(RichText::new("资金费率").size(10.5).color(MUTED)));
-                ui.add_sized([col_tags, 16.0], egui::Label::new(RichText::new("资金判定特征").size(10.5).color(MUTED)));
+                ui.add_sized([col_tags, 16.0], egui::Label::new(RichText::new("破前高 / AI做空特征").size(10.5).color(MUTED)));
                 ui.add_sized([col_act, 16.0], egui::Label::new(RichText::new("观测操作").size(10.5).color(MUTED)));
             });
 
             // Scrollable altcoin rows (explicit min_scrolled_height prevents collapse inside outer ScrollArea)
             egui::ScrollArea::vertical()
                 .id_salt("live_alt_gainers_rows")
-                .min_scrolled_height(260.0)
-                .max_height(280.0)
+                .min_scrolled_height(list_h)
+                .max_height(list_h + 30.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;

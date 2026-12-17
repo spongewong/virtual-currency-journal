@@ -400,16 +400,30 @@ impl Drop for ExchangeCredentials {
     }
 }
 
+fn clean_credential_str(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && !matches!(*c, '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}'))
+        .collect::<String>()
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_owned()
+}
+
 impl ExchangeCredentials {
     pub fn new(
         api_key: impl Into<String>,
         api_secret: impl Into<String>,
         passphrase: Option<String>,
     ) -> Self {
+        let key_raw = api_key.into();
+        let sec_raw = api_secret.into();
         Self {
-            api_key: api_key.into().trim().to_owned(),
-            api_secret: api_secret.into().trim().to_owned(),
-            passphrase: passphrase.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()),
+            api_key: clean_credential_str(&key_raw),
+            api_secret: clean_credential_str(&sec_raw),
+            passphrase: passphrase
+                .map(|p| clean_credential_str(&p))
+                .filter(|p| !p.is_empty()),
         }
     }
 
@@ -1959,8 +1973,17 @@ impl ExchangeClient {
             Err(ureq::Error::Status(code, resp)) => {
                 let text = resp.into_string().unwrap_or_default();
                 let short: String = text.chars().take(240).collect();
+                let sig_hint = if short.contains("INVALID_SIGNATURE")
+                    || short.contains("Signature mismatch")
+                    || short.contains("-1022")
+                    || short.contains("50113")
+                {
+                    "（签名校验失败：请检查 API Key/Secret 是否粘贴反了或含多余字符、是否使用了 APIv4 密钥、以及本机系统时间是否准确）"
+                } else {
+                    ""
+                };
                 Err(format!(
-                    "{} API 返回错误 (HTTP {code}): {short}",
+                    "{} API 返回错误 (HTTP {code}): {short}{sig_hint}",
                     signed.exchange.label()
                 ))
             }
@@ -2847,12 +2870,71 @@ impl ExchangeClient {
         let mut last_err = String::new();
         for ex in order {
             match self.fetch_alt_gainers(ex) {
-                Ok((src, mkt, items)) if !items.is_empty() => return Ok((src, mkt, items)),
+                Ok((src, mkt, mut items)) if !items.is_empty() => {
+                    self.enrich_alt_breakouts(src, &mut items);
+                    return Ok((src, mkt, items));
+                }
                 Ok(_) => last_err = format!("{} 未返回有效山寨币涨幅数据", ex.label()),
                 Err(e) => last_err = e,
             }
         }
         Err(last_err)
+    }
+
+    /// Enriches the top candidate altcoins with real 4H / 1D / 1W previous-high breakout flags
+    /// and recalculates their short-worthiness score & grade.
+    fn enrich_alt_breakouts(&self, exchange: ExchangeKind, items: &mut [AltGainerTicker]) {
+        // Enrich up to top 12 gainers by 24h change to keep scan latency snappy (~1-2s).
+        let mut indices: Vec<usize> = (0..items.len()).collect();
+        indices.sort_by(|&a, &b| {
+            items[b]
+                .change_24h_pct
+                .partial_cmp(&items[a].change_24h_pct)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for &idx in indices.iter().take(12) {
+            let sym = items[idx].symbol.clone();
+            let last = items[idx].last_price;
+            if last <= 0.0 {
+                continue;
+            }
+            if let Ok(k4h) = self.fetch_klines(exchange, &sym, KlineInterval::H4, 12) {
+                if k4h.len() >= 3 {
+                    let prev_high = k4h[..k4h.len() - 1]
+                        .iter()
+                        .map(|c| c.high)
+                        .fold(0.0_f64, f64::max);
+                    if prev_high > 0.0 && last >= prev_high * 0.998 {
+                        items[idx].broke_4h_high = true;
+                    }
+                }
+            }
+            if let Ok(k1d) = self.fetch_klines(exchange, &sym, KlineInterval::D1, 16) {
+                if k1d.len() >= 3 {
+                    let prev_1d = k1d[k1d.len() - 2].high;
+                    if prev_1d > 0.0 && last >= prev_1d * 0.998 {
+                        items[idx].broke_1d_high = true;
+                    }
+                    let prev_1w = k1d[..k1d.len() - 1]
+                        .iter()
+                        .rev()
+                        .take(7)
+                        .map(|c| c.high)
+                        .fold(0.0_f64, f64::max);
+                    if prev_1w > 0.0 && last >= prev_1w * 0.998 {
+                        items[idx].broke_1w_high = true;
+                    }
+                }
+            }
+            items[idx].broke_prev_high = items[idx].broke_4h_high
+                || items[idx].broke_1d_high
+                || items[idx].broke_1w_high
+                || items[idx].pullback_from_high_pct.abs() <= 1.2;
+            let (sc, gr, rs) = score_short_worthiness(&items[idx]);
+            items[idx].short_score = sc;
+            items[idx].short_grade = gr;
+            items[idx].short_reason = rs;
+        }
     }
 
     fn fetch_gate_alt_gainers(
@@ -3227,6 +3309,13 @@ pub struct AltGainerTicker {
     pub capital_class: AltCapitalClass,
     pub extreme_score: u8,
     pub reason_tags: Vec<String>,
+    pub broke_4h_high: bool,
+    pub broke_1d_high: bool,
+    pub broke_1w_high: bool,
+    pub broke_prev_high: bool,
+    pub short_score: u8,
+    pub short_grade: String,
+    pub short_reason: String,
 }
 
 /// Filters out stablecoins, blue-chip majors, and leveraged ETF tokens so the scanner
@@ -3433,7 +3522,8 @@ fn build_alt_gainer(
         spread_bps,
         open_interest_usdt,
     );
-    Some(AltGainerTicker {
+    let broke_prev_high = pullback_from_high_pct.abs() <= 1.5;
+    let mut ticker = AltGainerTicker {
         symbol: symbol.to_ascii_uppercase(),
         exchange,
         market_kind,
@@ -3451,7 +3541,92 @@ fn build_alt_gainer(
         capital_class,
         extreme_score,
         reason_tags,
-    })
+        broke_4h_high: false,
+        broke_1d_high: false,
+        broke_1w_high: false,
+        broke_prev_high,
+        short_score: 0,
+        short_grade: "C".to_owned(),
+        short_reason: String::new(),
+    };
+    let (sc, gr, rs) = score_short_worthiness(&ticker);
+    ticker.short_score = sc;
+    ticker.short_grade = gr;
+    ticker.short_reason = rs;
+    Some(ticker)
+}
+
+/// Quantitative AI short-worthiness scorer (0-100) for overextended altcoin gainers.
+/// Higher scores indicate stronger blow-off top / exhaustion / crowded-long short setups.
+pub fn score_short_worthiness(t: &AltGainerTicker) -> (u8, String, String) {
+    let mut score: f64 = 18.0;
+    let mut reasons: Vec<&'static str> = Vec::new();
+    let pb = t.pullback_from_high_pct.abs();
+
+    if t.change_24h_pct >= 40.0 {
+        score += 30.0;
+        reasons.push("24h暴涨超买");
+    } else if t.change_24h_pct >= 22.0 {
+        score += 22.0;
+        reasons.push("短线拉升过陡");
+    } else if t.change_24h_pct >= 12.0 {
+        score += 12.0;
+    }
+
+    if t.capital_class == AltCapitalClass::Extreme {
+        score += 18.0;
+        reasons.push("极端资金异动");
+    } else if t.extreme_score >= 40 {
+        score += 8.0;
+    }
+
+    if let Some(fr) = t.funding_rate {
+        if fr >= 0.0004 {
+            score += 14.0;
+            reasons.push("多头费率拥挤");
+        } else if fr <= -0.0005 {
+            score -= 6.0;
+            reasons.push("负费率防逼空");
+        }
+    }
+
+    if t.broke_1w_high {
+        score += 10.0;
+        reasons.push("破周线前高诱多");
+    } else if t.broke_1d_high {
+        score += 8.0;
+        reasons.push("破日线前高");
+    } else if t.broke_4h_high {
+        score += 6.0;
+        reasons.push("破4H前高");
+    }
+
+    if (2.5..=10.0).contains(&pb) {
+        score += 10.0;
+        reasons.push("冲高回落滞涨");
+    } else if t.amplitude_24h_pct >= 30.0 {
+        score += 6.0;
+        reasons.push("振幅过热");
+    }
+
+    let final_score = score.round().clamp(5.0, 99.0) as u8;
+    let grade = if final_score >= 82 {
+        "S"
+    } else if final_score >= 68 {
+        "A"
+    } else if final_score >= 52 {
+        "B"
+    } else if final_score >= 36 {
+        "C"
+    } else {
+        "D"
+    };
+    let reason = if reasons.is_empty() {
+        "温和上涨·暂观望".to_owned()
+    } else {
+        reasons.into_iter().take(2).collect::<Vec<_>>().join(" · ")
+    };
+    (final_score, grade.to_owned(), reason)
 }
 
 pub fn parse_gate_futures_alt_gainers(val: &Value) -> Result<Vec<AltGainerTicker>, String> {

@@ -57,7 +57,7 @@ const HOLDING_CARD_HEIGHT: f32 = 142.0;
 const TITLE_HEIGHT: f32 = 34.0;
 const DASHBOARD_SCALE_HEIGHT: f32 = 730.0;
 // Translucent frosted-glass Plum-Obsidian Bento palette (floating cards over transparent window).
-const CARD_RADIUS: f32 = 20.0;
+const CARD_RADIUS: f32 = 8.0;
 const BG: Color32 = Color32::TRANSPARENT;
 // Floating Bento cards & toolbar buttons sit directly at 88% opacity (alpha 224/255 ≈ 88%,
 // 12% desktop visible) with no outer window backdrop; inner wells/subcards use calibrated
@@ -341,7 +341,7 @@ fn close_control(ui: &mut egui::Ui, rect: egui::Rect) -> bool {
 fn popup_frame() -> Frame {
     Frame::new()
         .fill(MODAL_BG)
-        .corner_radius(20)
+        .corner_radius(8)
         .inner_margin(18)
         .stroke(Stroke::new(1.0_f32, PANEL_BORDER))
         .shadow(egui::Shadow {
@@ -429,7 +429,7 @@ fn show_trend_summary(ui: &mut egui::Ui, summary: analysis::Synthesis) {
     Frame::new()
         .fill(WELL)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .corner_radius(10)
+        .corner_radius(8)
         .inner_margin(10)
         .show(ui, |ui| {
             let (power_text, power_color) = if buy_pct >= 54.0 {
@@ -1384,7 +1384,8 @@ impl Diary {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = BG;
         visuals.window_fill = MODAL_BG;
-        visuals.window_corner_radius = egui::CornerRadius::same(16);
+        visuals.window_corner_radius = egui::CornerRadius::same(8);
+        visuals.menu_corner_radius = egui::CornerRadius::same(8);
         visuals.window_stroke = Stroke::new(1.0_f32, PANEL_BORDER);
         visuals.extreme_bg_color = WELL;
         visuals.faint_bg_color = WELL;
@@ -1586,7 +1587,8 @@ impl Diary {
             status: "正在连接行情…".into(),
             editor: None,
             unlocked: true,
-            live_unlocked: false,
+            live_unlocked: cfg!(debug_assertions)
+                && std::env::var("VIRTUAL_DIARY_DEBUG_UNLOCK_LIVE").as_deref() == Ok("1"),
             live_password,
             password: None,
             password_needs_focus: false,
@@ -5716,7 +5718,7 @@ impl Diary {
         // Subtle tinted glow wash + crisp left accent bar
         canvas.painter.rect_filled(
             banner.shrink(1.0),
-            15.0,
+            8.0,
             with_alpha(accent, if is_confirmed { 18 } else { 14 }),
         );
         canvas.painter.rect_filled(
@@ -6026,14 +6028,17 @@ impl Diary {
                         }
                         let proxy = analysis::detected_proxy_url(&self.ai_proxy_override);
                         self.paper_ui.set_live_mode(is_live_tab, proxy.clone());
-                        let panel_w = 708.0 * content_scale_x;
+                        let panel_w = ui.available_width().floor().max(708.0);
                         let merged_quotes = self.merged_quotes();
                         let mut paper_action = None;
                         ui.add_space(4.0);
 
                         // In Live Trading tab, embed the full "K 线与技术分析" chart_panel directly above
                         // with a draggable bottom resize bar; all bottom cards flow down automatically.
-                        if is_live_tab && self.paper_ui.show_chart_enabled() {
+                        if is_live_tab
+                            && self.paper_ui.show_chart_enabled()
+                            && !self.paper_ui.alt_scanner_fullscreen()
+                        {
                             let proj_extra = if self.projection.enabled { 28.0 } else { 0.0 };
                             let chart_h = (self.live_chart_height + proj_extra).clamp(260.0, 820.0);
                             let prev_chart_asset = self.chart_asset.clone();
@@ -6047,9 +6052,9 @@ impl Diary {
                                 self.paper_ui.sync_symbol_from_chart(&new_sym);
                             }
 
-                            // Interactive bottom drag handle to resize K-line height downward/upward
+                            // Interactive bottom drag handle (strictly 8px gap between K-line and bottom panels)
                             let (handle_rect, handle_resp) = ui.allocate_exact_size(
-                                Vec2::new(panel_w, 13.0),
+                                Vec2::new(panel_w, 8.0),
                                 egui::Sense::click_and_drag(),
                             );
                             let active = handle_resp.hovered() || handle_resp.dragged();
@@ -6267,7 +6272,19 @@ impl Diary {
                 )
                 .clicked()
             {
-                self.dashboard_tab = tab;
+                if tab == DashboardTab::Live && !self.live_unlocked {
+                    self.password = Some(String::new());
+                    self.password_needs_focus = true;
+                    self.bad_password = false;
+                    self.live_change_pw_mode = false;
+                    self.live_pw_msg = None;
+                } else {
+                    self.dashboard_tab = tab;
+                    if tab == DashboardTab::Live && !self.chart_asset.is_empty() {
+                        let sym = self.chart_asset.clone();
+                        self.paper_ui.sync_symbol_from_chart(&sym);
+                    }
+                }
             }
         }
         match self.dashboard_tab {
@@ -6375,7 +6392,7 @@ impl Diary {
         Frame::new()
             .fill(CARD)
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .corner_radius(20)
+            .corner_radius(8)
             .inner_margin(16)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -6562,7 +6579,7 @@ impl Diary {
             self.mini_geometry(ctx, false);
         }
         let bar_inset = if cfg!(windows) { 0.0 } else { 1.0 };
-        let bar_radius = if cfg!(windows) { 8.0 } else { 14.0 };
+        let bar_radius = 8.0_f32;
         let bar_rect = egui::Rect::from_min_max(
             bounds.min + Vec2::splat(bar_inset),
             egui::pos2(
@@ -7062,7 +7079,7 @@ impl Diary {
                 .frame(Frame::new().fill(Color32::TRANSPARENT).inner_margin(0))
                 .show(vctx, |ui| {
                     let card_rect = ui.max_rect().shrink(0.5);
-                    let radius = 10.0;
+                    let radius = 8.0;
                     ui.painter().rect(
                         card_rect,
                         radius,
@@ -7334,7 +7351,7 @@ impl Diary {
                 Frame::new()
                     .fill(WELL)
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .corner_radius(10)
+                    .corner_radius(8)
                     .inner_margin(10)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -8204,7 +8221,7 @@ impl Diary {
                 Frame::new()
                     .fill(WELL)
                     .stroke(Stroke::new(1.2_f32, with_alpha(ready_col, 175)))
-                    .corner_radius(10.0)
+                    .corner_radius(8.0)
                     .inner_margin(10.0)
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -8292,7 +8309,7 @@ impl Diary {
                 Frame::new()
                     .fill(WELL)
                     .stroke(Stroke::new(1.0_f32, with_alpha(surv_color, 150)))
-                    .corner_radius(10.0)
+                    .corner_radius(8.0)
                     .inner_margin(10.0)
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -9651,7 +9668,7 @@ impl Diary {
             Frame::new()
                 .fill(WELL)
                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                .corner_radius(11)
+                .corner_radius(8)
                 .inner_margin(14)
         };
         let action = Self::popup(
