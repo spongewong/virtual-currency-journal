@@ -10,6 +10,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use virtual_diary::exchange::{ExchangeKind, MarketKind};
 
 #[derive(Clone, Debug)]
 pub struct Quote {
@@ -57,8 +58,41 @@ pub struct Selection {
     pub actual: String,
     pub assets: Vec<String>,
     pub chart_asset: String,
+    pub live_chart: Option<(ExchangeKind, MarketKind)>,
+    pub chart_proxy: Option<String>,
     pub chart_revision: u64,
     pub chart_period: Period,
+}
+
+impl Selection {
+    pub fn chart_exchange(&self) -> &str {
+        match self.live_chart {
+            Some((ExchangeKind::Gate, _)) => "Gate",
+            Some((exchange, _)) => exchange.label(),
+            None if self.actual.is_empty() => &self.preferred,
+            None => &self.actual,
+        }
+    }
+
+    pub fn accepts_chart(&self, asset: &str, requested: &str, revision: u64) -> bool {
+        self.chart_revision == revision
+            && self.chart_asset == asset
+            && self.chart_exchange() == requested
+    }
+
+    pub fn set_chart_route(
+        &mut self,
+        live: Option<(ExchangeKind, MarketKind)>,
+        proxy: Option<String>,
+    ) -> bool {
+        let changed = self.live_chart != live;
+        if changed || self.chart_proxy != proxy {
+            self.live_chart = live;
+            self.chart_proxy = proxy;
+            self.chart_revision += 1;
+        }
+        changed
+    }
 }
 
 pub enum Event {
@@ -82,6 +116,7 @@ pub enum Event {
     Chart {
         revision: u64,
         requested: String,
+        error: Option<String>,
         source: String,
         asset: String,
         candles: Vec<Candle>,
@@ -783,8 +818,8 @@ fn parse_candle(row: &Value, market: &str) -> Option<Candle> {
 }
 
 fn fetch_raw_candles(
-    agent: &ureq::Agent,
-    market: &str,
+    mut get: impl FnMut(&str, &[(&str, &str)]) -> Option<Value>,
+    (market, kind): (&str, Option<MarketKind>),
     asset: &str,
     period: Period,
     interval: &str,
@@ -798,10 +833,14 @@ fn fetch_raw_candles(
         "OKX" => {
             let spot_pair = symbol(asset, "-");
             let swap_pair = format!("{spot_pair}-SWAP");
-            let mut active_pair = spot_pair.as_str();
+            let mut active_pair = if kind == Some(MarketKind::Perpetual) {
+                swap_pair.as_str()
+            } else {
+                spot_pair.as_str()
+            };
             let mut cursor = String::new();
             for page_idx in 0..pages {
-                let fetch_okx = |inst_id: &str| {
+                let mut fetch_okx = |inst_id: &str| {
                     let mut params = vec![
                         ("instId", inst_id),
                         ("bar", interval),
@@ -811,12 +850,12 @@ fn fetch_raw_candles(
                         params.push(("after", cursor.as_str()));
                     }
                     OKX.into_iter().find_map(|host| {
-                        let res = get(agent, &format!("{host}/market/candles"), &params)?;
+                        let res = get(&format!("{host}/market/candles"), &params)?;
                         res["data"].as_array().filter(|r| !r.is_empty()).cloned()
                     })
                 };
                 let page = fetch_okx(active_pair).or_else(|| {
-                    if page_idx == 0 && active_pair == spot_pair.as_str() {
+                    if kind.is_none() && page_idx == 0 && active_pair == spot_pair.as_str() {
                         active_pair = swap_pair.as_str();
                         fetch_okx(active_pair)
                     } else {
@@ -845,15 +884,14 @@ fn fetch_raw_candles(
             let pair = symbol(asset, "_");
             let spot_url = format!("{GATE}/spot/candlesticks");
             let fut_url = format!("{GATE}/futures/usdt/candlesticks");
-            let mut use_futures = false;
+            let mut use_futures = kind == Some(MarketKind::Perpetual);
             let step = period.base_step_secs();
             for page_idx in 0..pages {
-                let fetch_gate_page = |futures: bool, oldest_ts: i64| {
+                let mut fetch_gate_page = |futures: bool, oldest_ts: i64| {
                     let url = if futures { &fut_url } else { &spot_url };
                     let key = if futures { "contract" } else { "currency_pair" };
                     if page_idx == 0 {
                         get(
-                            agent,
                             url,
                             &[
                                 (key, pair.as_str()),
@@ -865,7 +903,6 @@ fn fetch_raw_candles(
                         let from = oldest_ts.saturating_sub(limit as i64 * step).to_string();
                         let to = oldest_ts.saturating_sub(1).to_string();
                         get(
-                            agent,
                             url,
                             &[
                                 (key, pair.as_str()),
@@ -878,7 +915,7 @@ fn fetch_raw_candles(
                     .and_then(|v| v.as_array().filter(|r| !r.is_empty()).cloned())
                 };
                 let page = fetch_gate_page(use_futures, prev_oldest).or_else(|| {
-                    if page_idx == 0 && !use_futures {
+                    if kind.is_none() && page_idx == 0 && !use_futures {
                         use_futures = true;
                         fetch_gate_page(true, prev_oldest)
                     } else {
@@ -905,7 +942,7 @@ fn fetch_raw_candles(
         }
         _ => {
             let pair = symbol(asset, "");
-            let mut use_futures = false;
+            let mut use_futures = kind == Some(MarketKind::Perpetual);
             let mut end = String::new();
             for page_idx in 0..pages {
                 let mut params = vec![
@@ -916,15 +953,15 @@ fn fetch_raw_candles(
                 if !end.is_empty() {
                     params.push(("endTime", end.as_str()));
                 }
-                let fetch_bn = |futures: bool| {
+                let mut fetch_bn = |futures: bool| {
                     if futures {
-                        get(agent, "https://fapi.binance.com/fapi/v1/klines", &params)?
+                        get("https://fapi.binance.com/fapi/v1/klines", &params)?
                             .as_array()
                             .filter(|r| !r.is_empty())
                             .cloned()
                     } else {
                         BINANCE.into_iter().find_map(|host| {
-                            get(agent, &format!("{host}/api/v3/klines"), &params)?
+                            get(&format!("{host}/api/v3/klines"), &params)?
                                 .as_array()
                                 .filter(|r| !r.is_empty())
                                 .cloned()
@@ -932,7 +969,7 @@ fn fetch_raw_candles(
                     }
                 };
                 let page = fetch_bn(use_futures).or_else(|| {
-                    if page_idx == 0 && !use_futures {
+                    if kind.is_none() && page_idx == 0 && !use_futures {
                         use_futures = true;
                         fetch_bn(true)
                     } else {
@@ -956,6 +993,39 @@ fn fetch_raw_candles(
     rows
 }
 
+struct CandleHttp<'a> {
+    agent: &'a ureq::Agent,
+    kind: Option<MarketKind>,
+    error: Option<String>,
+}
+
+impl CandleHttp<'_> {
+    fn get(&mut self, url: &str, params: &[(&str, &str)]) -> Option<Value> {
+        let mut req = self.agent.get(url);
+        for (key, val) in params {
+            req = req.query(key, val);
+        }
+        // Never expose URLs, proxy credentials or raw response bodies in the UI.
+        let result = req
+            .call()
+            .map_err(|err| match err {
+                ureq::Error::Status(code, _) => format!("HTTP {code}"),
+                ureq::Error::Transport(e) => format!("网络错误 {:?}，请检查代理", e.kind()),
+            })
+            .and_then(|resp| {
+                resp.into_json::<Value>()
+                    .map_err(|_| "响应解析失败".to_owned())
+            });
+        match result {
+            Ok(value) => Some(value),
+            Err(reason) => {
+                self.error = Some(reason);
+                None
+            }
+        }
+    }
+}
+
 fn candle_window(
     agent: &ureq::Agent,
     market: &str,
@@ -965,7 +1035,34 @@ fn candle_window(
     okx_pages: usize,
     other_pages: usize,
 ) -> Vec<Candle> {
+    let mut http = CandleHttp {
+        agent,
+        kind: None,
+        error: None,
+    };
+    chart_window(
+        &mut http,
+        market,
+        asset,
+        period,
+        limit,
+        okx_pages,
+        other_pages,
+    )
+}
+
+fn chart_window(
+    http: &mut CandleHttp<'_>,
+    market: &str,
+    asset: &str,
+    period: Period,
+    limit: usize,
+    okx_pages: usize,
+    other_pages: usize,
+) -> Vec<Candle> {
+    http.error = None;
     let Some(interval) = period.interval(market) else {
+        http.error = Some("该市场不支持此周期".into());
         return Vec::new();
     };
     let (eff_limit, pages) = if market == "OKX" {
@@ -973,18 +1070,37 @@ fn candle_window(
     } else {
         (limit, other_pages)
     };
-    let rows = fetch_raw_candles(agent, market, asset, period, interval, eff_limit, pages);
+    let kind = http.kind;
+    let rows = fetch_raw_candles(
+        |url, params| http.get(url, params),
+        (market, kind),
+        asset,
+        period,
+        interval,
+        eff_limit,
+        pages,
+    );
     let mut candles: Vec<_> = rows
         .iter()
         .filter_map(|row| parse_candle(row, market))
         .collect();
+    if candles.is_empty() && http.error.is_none() {
+        http.error = Some(
+            if rows.is_empty() {
+                "未返回行情"
+            } else {
+                "K 线格式异常"
+            }
+            .into(),
+        );
+    }
     candles.sort_unstable_by_key(|candle| candle.stamp);
     candles.dedup_by_key(|candle| candle.stamp);
     candles
 }
 
 fn fetch_candles(
-    agent: &ureq::Agent,
+    http: &mut CandleHttp<'_>,
     market: &str,
     asset: &str,
     period: Period,
@@ -996,8 +1112,8 @@ fn fetch_candles(
         RECENT_LIMIT
     };
     let extended = full_history && period == Period::FourDays;
-    candle_window(
-        agent,
+    chart_window(
+        http,
         market,
         asset,
         period,
@@ -1073,13 +1189,13 @@ struct ChartFeed {
 impl ChartFeed {
     fn refresh(
         &mut self,
-        agent: &ureq::Agent,
+        http: &mut CandleHttp<'_>,
         requested: &str,
         asset: &str,
         period: Period,
     ) -> bool {
         if !self.source.is_empty() {
-            let recent = fetch_candles(agent, &self.source, asset, period, false);
+            let recent = fetch_candles(http, &self.source, asset, period, false);
             if let (Some(first), Some(last), Some(current)) =
                 (recent.first(), recent.last(), self.candles.last())
             {
@@ -1088,7 +1204,7 @@ impl ChartFeed {
                     return true;
                 }
                 if first.stamp > current.stamp {
-                    let full = fetch_candles(agent, &self.source, asset, period, true);
+                    let full = fetch_candles(http, &self.source, asset, period, true);
                     if full.last().is_some_and(|bar| bar.stamp >= last.stamp) {
                         self.candles = full;
                         return true;
@@ -1096,14 +1212,20 @@ impl ChartFeed {
                 }
             }
         }
+        // Only dashboard charts may fail over across venues.
+        let live = http.kind.is_some();
         for market in std::iter::once(requested)
-            .chain(EXCHANGES.into_iter().filter(|market| *market != requested))
-            .filter(|market| period.interval(market).is_some())
+            .chain(
+                EXCHANGES
+                    .into_iter()
+                    .filter(|market| !live && *market != requested),
+            )
+            .filter(|market| live || period.interval(market).is_some())
         {
             if market == self.source {
                 continue;
             }
-            let candles = fetch_candles(agent, market, asset, period, true);
+            let candles = fetch_candles(http, market, asset, period, true);
             if !candles.is_empty() {
                 self.source = market.into();
                 self.candles = candles;
@@ -2017,69 +2139,271 @@ pub fn start(
         });
     }
 
-    // 4) Chart kline updater.
-    thread::spawn(move || {
-        let agent = agent();
-        let mut previous = (String::new(), String::new(), 0);
-        let mut next = Instant::now();
-        let mut feed = ChartFeed::default();
-        while !stop.load(Ordering::Relaxed) {
-            let choice = lock_mut(&selection).clone();
-            let requested = if choice.actual.is_empty() {
-                choice.preferred
-            } else {
-                choice.actual
-            };
-            let key = (requested, choice.chart_asset, choice.chart_revision);
-            let started = Instant::now();
-            let has_asset = !key.1.is_empty();
-            if has_asset && (previous != key || started >= next) {
-                if previous != key {
-                    feed = ChartFeed::default();
-                }
-                let period = choice.chart_period;
-                let received = feed.refresh(&agent, &key.0, &key.1, period);
-                let candles = if received {
-                    feed.display(&key.1, period, *lock_mut(&fx))
-                } else {
-                    Vec::new()
+    // An in-flight multi-venue dashboard retry must not block entering Live.
+    for live in [false, true] {
+        let (selection, stop, tx, ctx, fx) = (
+            selection.clone(),
+            stop.clone(),
+            tx.clone(),
+            ctx.clone(),
+            fx.clone(),
+        );
+        thread::spawn(move || {
+            let mut client = None;
+            let mut proxy = None;
+            let mut previous = (String::new(), String::new(), 0);
+            let mut next = Instant::now();
+            let mut feed = ChartFeed::default();
+            while !stop.load(Ordering::Relaxed) {
+                let (key, period, kind, chart_proxy) = {
+                    let choice = lock_mut(&selection);
+                    if choice.live_chart.is_some() != live {
+                        drop(choice);
+                        thread::sleep(Duration::from_millis(250));
+                        continue;
+                    }
+                    let key = (
+                        choice.chart_exchange().to_owned(),
+                        choice.chart_asset.clone(),
+                        choice.chart_revision,
+                    );
+                    (
+                        key,
+                        choice.chart_period,
+                        choice.live_chart.map(|(_, k)| k),
+                        choice.chart_proxy.clone(),
+                    )
                 };
-                let source = feed.source.clone();
-                next = if received {
-                    started + CHART_REFRESH
-                } else {
-                    Instant::now() + Duration::from_secs(3)
-                };
-                previous = key.clone();
-                if !emit(
-                    &tx,
-                    &ctx,
-                    Event::Chart {
-                        revision: key.2,
-                        requested: key.0,
-                        source,
-                        asset: key.1,
-                        candles,
-                    },
-                ) {
-                    break;
+                let started = Instant::now();
+                let has_asset = !key.1.is_empty();
+                if has_asset && (previous != key || started >= next) {
+                    if previous != key {
+                        feed = ChartFeed::default();
+                    }
+                    if proxy != chart_proxy {
+                        proxy = chart_proxy;
+                        client = None;
+                    }
+                    let agent = client.get_or_insert_with(|| {
+                        let effective = proxy.clone().or_else(system_proxy_url);
+                        virtual_diary::build_http_agent(8, effective.as_deref())
+                    });
+                    let mut http = CandleHttp {
+                        agent,
+                        kind,
+                        error: None,
+                    };
+                    let received = feed.refresh(&mut http, &key.0, &key.1, period);
+                    let source = match kind {
+                        Some(k) => format!("{} {}", key.0, k.label()),
+                        None if feed.source.is_empty() => key.0.clone(),
+                        None => feed.source.clone(),
+                    };
+                    let error = if received || !live {
+                        None
+                    } else {
+                        let reason = http.error.as_deref().unwrap_or("行情未更新");
+                        let detail = format!("{source} · {reason}，正在重试");
+                        Some(detail)
+                    };
+                    if !received {
+                        client = None;
+                    }
+                    let candles = if received {
+                        feed.display(&key.1, period, *lock_mut(&fx))
+                    } else {
+                        Vec::new()
+                    };
+                    next = if received {
+                        started + CHART_REFRESH
+                    } else {
+                        Instant::now() + Duration::from_secs(3)
+                    };
+                    previous = key.clone();
+                    if !emit(
+                        &tx,
+                        &ctx,
+                        Event::Chart {
+                            revision: key.2,
+                            requested: key.0,
+                            error,
+                            source,
+                            asset: key.1,
+                            candles,
+                        },
+                    ) {
+                        break;
+                    }
                 }
+                let check_selection = Duration::from_millis(250);
+                thread::sleep(if has_asset {
+                    next.saturating_duration_since(Instant::now())
+                        .min(check_selection)
+                } else {
+                    check_selection
+                });
             }
-            let check_selection = Duration::from_millis(250);
-            thread::sleep(if has_asset {
-                next.saturating_duration_since(Instant::now())
-                    .min(check_selection)
-            } else {
-                check_selection
-            });
-        }
-    });
+        });
+    }
     rx
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_route_is_independent_of_quotes_and_invalidates_old_requests() {
+        let mut choice = Selection {
+            preferred: "Binance".into(),
+            chart_asset: "CRWV".into(),
+            ..Default::default()
+        };
+        let gate = Some((ExchangeKind::Gate, MarketKind::Perpetual));
+        assert!(choice.set_chart_route(gate, None));
+        choice.actual = "OKX".into();
+        assert_eq!(choice.chart_exchange(), "Gate");
+        assert!(!choice.set_chart_route(gate, None));
+        assert_eq!(choice.chart_revision, 1);
+        assert!(choice.accepts_chart("CRWV", "Gate", 1));
+        assert!(!choice.accepts_chart("BTC", "Gate", 1));
+        assert!(!choice.accepts_chart("CRWV", "OKX", 1));
+        assert!(!choice.set_chart_route(gate, Some("http://localhost:8000".into())));
+        assert_eq!(choice.chart_revision, 2);
+        assert!(choice.set_chart_route(Some((ExchangeKind::Gate, MarketKind::Spot)), None));
+        assert_eq!(choice.chart_revision, 3);
+        assert!(!choice.accepts_chart("CRWV", "Gate", 2));
+        assert!(choice.set_chart_route(None, None));
+        assert_eq!(choice.chart_exchange(), "OKX");
+        assert_eq!(choice.chart_revision, 4);
+    }
+
+    #[test]
+    fn failed_live_requests_never_substitute_another_instrument() {
+        for (venue, kind, path, key, pair) in [
+            (
+                "Gate",
+                MarketKind::Perpetual,
+                "/futures/usdt/candlesticks",
+                "contract",
+                "CRWV_USDT",
+            ),
+            (
+                "Gate",
+                MarketKind::Spot,
+                "/spot/candlesticks",
+                "currency_pair",
+                "CRWV_USDT",
+            ),
+            (
+                "Binance",
+                MarketKind::Perpetual,
+                "/fapi/v1/klines",
+                "symbol",
+                "CRWVUSDT",
+            ),
+            (
+                "Binance",
+                MarketKind::Spot,
+                "/api/v3/klines",
+                "symbol",
+                "CRWVUSDT",
+            ),
+            (
+                "OKX",
+                MarketKind::Perpetual,
+                "/market/candles",
+                "instId",
+                "CRWV-USDT-SWAP",
+            ),
+            (
+                "OKX",
+                MarketKind::Spot,
+                "/market/candles",
+                "instId",
+                "CRWV-USDT",
+            ),
+        ] {
+            let mut count = 0;
+            let rows = fetch_raw_candles(
+                |url, params| {
+                    count += 1;
+                    assert!(url.ends_with(path));
+                    assert!(params.contains(&(key, pair)));
+                    None
+                },
+                (venue, Some(kind)),
+                "CRWV",
+                Period::Minute,
+                "1m",
+                16,
+                1,
+            );
+            assert!(rows.is_empty());
+            assert!(count > 0);
+        }
+    }
+
+    #[test]
+    fn gate_second_keeps_contract_across_pages_and_dashboard_still_falls_back() {
+        for kind in [None, Some(MarketKind::Perpetual)] {
+            let mut calls = Vec::new();
+            let rows = fetch_raw_candles(
+                |url, params| {
+                    calls.push(url.to_owned());
+                    if url.contains("/spot/") {
+                        return None;
+                    }
+                    assert!(params.contains(&("contract", "CRWV_USDT")));
+                    assert!(params.contains(&("interval", "1s")));
+                    let t = if params.iter().any(|(k, _)| *k == "to") {
+                        99
+                    } else {
+                        100
+                    };
+                    Some(serde_json::json!([{"t":t,"o":"48","h":"49","l":"47","c":"48","v":0}]))
+                },
+                ("Gate", kind),
+                "CRWV",
+                Period::Second,
+                "1s",
+                1,
+                2,
+            );
+            assert_eq!(calls.len(), if kind.is_some() { 2 } else { 3 });
+            assert_eq!(rows.len(), 2);
+            assert_eq!(parse_candle(&rows[1], "Gate").unwrap().stamp, 99000);
+        }
+    }
+
+    #[test]
+    #[ignore = "Requires Gate public market data"]
+    fn gate_live_crwv_history_and_incremental_refresh() {
+        let proxy = system_proxy_url();
+        let agent = virtual_diary::build_http_agent(8, proxy.as_deref());
+        let mut http = CandleHttp {
+            agent: &agent,
+            kind: Some(MarketKind::Perpetual),
+            error: None,
+        };
+        for period in [Period::Second, Period::Minute, Period::HalfHour] {
+            let mut feed = ChartFeed::default();
+            for _ in 0..2 {
+                assert!(
+                    feed.refresh(&mut http, "Gate", "CRWV", period),
+                    "{period:?} {:?}",
+                    http.error
+                );
+                let bars = feed.display("CRWV", period, None);
+                assert!(bars.len() > 20);
+                assert!(bars.windows(2).all(|w| w[0].stamp < w[1].stamp));
+                assert_eq!(
+                    bars.last().unwrap().stamp - bars[bars.len() - 2].stamp,
+                    period.base_step_secs() * 1000
+                );
+            }
+        }
+    }
 
     #[test]
     fn parses_gate_and_okx_derivatives_snapshots() {

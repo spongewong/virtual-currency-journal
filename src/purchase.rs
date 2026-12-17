@@ -1,3 +1,4 @@
+use crate::DarkScroll;
 use crate::{
     account_label, action, beijing, chart, currency, model, ALERT, DIM, INK, ROW_HEIGHT,
     SECTION_GAP,
@@ -287,7 +288,7 @@ pub fn holding_trades(ui: &mut egui::Ui, asset: &str, row: &Value, account: Opti
     ui.add_space(SECTION_GAP / 2.0);
     egui::ScrollArea::horizontal()
         .id_salt("holding trade list")
-        .show(ui, |ui| {
+        .show_dark(ui, |ui| {
             egui::Grid::new("holding trade rows")
                 .striped(true)
                 .spacing([SECTION_GAP, 6.0])
@@ -814,7 +815,7 @@ impl Dialog {
         if show_total {
             ui.label(RichText::new("截图中的实付或到账金额会直接用于统计。").color(DIM));
         }
-        egui::ScrollArea::both().max_height(315.0).show(ui, |ui| {
+        egui::ScrollArea::both().max_height(315.0).show_dark(ui, |ui| {
             egui::Grid::new("spot import rows")
                 .striped(true)
                 .spacing([10.0, 8.0])
@@ -947,7 +948,7 @@ impl Dialog {
             egui::ScrollArea::vertical()
                 .id_salt("spot import totals")
                 .max_height(height.min(96.0))
-                .show(ui, |ui| {
+                .show_dark(ui, |ui| {
                     for (asset, total) in totals {
                         ui.horizontal_wrapped(|ui| total.show(ui, asset, currency(asset)));
                     }
@@ -1052,7 +1053,7 @@ impl Dialog {
                 }
             }
             ui.add_space(SECTION_GAP / 2.0);
-            egui::ScrollArea::both().max_height(340.0).show(ui, |ui| {
+            egui::ScrollArea::both().max_height(340.0).show_dark(ui, |ui| {
                 egui::Grid::new("purchase entries")
                     .striped(true)
                     .spacing([12.0, 9.0])

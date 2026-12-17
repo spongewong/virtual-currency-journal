@@ -83,11 +83,9 @@ pub fn enable_window_blur(_radius: i64) -> bool {
     true
 }
 
-/// Enables or disables native Windows Acrylic behind-window blur for a specific window title
-/// (used for the compact mini-strip & its floating hover overlay while leaving the main
-/// floating Bento dashboard free of rectangular DWM blur).
+/// Native behind-window blur shared by the dashboard and compact strip.
 #[cfg(windows)]
-pub fn set_windows_strip_blur(window_title: &str, enable: bool) -> bool {
+pub fn set_windows_blur(window_title: &str, enable: bool) -> bool {
     use std::ffi::{c_char, c_void};
 
     #[repr(C)]
@@ -243,7 +241,7 @@ pub fn set_windows_strip_blur(window_title: &str, enable: bool) -> bool {
             }
         }
 
-        // When disabling Acrylic blur (returning to floating Bento dashboard), restore winit's
+        // When disabling blur, restore winit's
         // 1-pixel DwmEnableBlurBehindWindow region so per-pixel alpha transparency stays intact.
         if !enable && dwmapi != 0 {
             let p_blur = GetProcAddress(dwmapi, c"DwmEnableBlurBehindWindow".as_ptr());
@@ -268,7 +266,7 @@ pub fn set_windows_strip_blur(window_title: &str, enable: bool) -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn set_windows_strip_blur(_window_title: &str, _enable: bool) -> bool {
+pub fn set_windows_blur(_window_title: &str, _enable: bool) -> bool {
     true
 }
 

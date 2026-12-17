@@ -56,12 +56,11 @@ const HOLDING_TOP: f32 = 312.0;
 const HOLDING_CARD_HEIGHT: f32 = 142.0;
 const TITLE_HEIGHT: f32 = 34.0;
 const DASHBOARD_SCALE_HEIGHT: f32 = 730.0;
-// Translucent frosted-glass Plum-Obsidian Bento palette (floating cards over transparent window).
+// Keep the native surface transparent. A single tinted layer covers the main
+// window, including the title controls and the gaps between content panels.
 const CARD_RADIUS: f32 = 8.0;
 const BG: Color32 = Color32::TRANSPARENT;
-// Floating Bento cards & toolbar buttons sit directly at 88% opacity (alpha 224/255 ≈ 88%,
-// 12% desktop visible) with no outer window backdrop; inner wells/subcards use calibrated
-// low-alpha layers over `CARD` so composite opacity stays cleanly translucent around 91%.
+const WINDOW_GLASS: Color32 = Color32::from_rgba_premultiplied(12, 11, 20, 218);
 const CARD: Color32 = Color32::from_rgba_premultiplied(21, 18, 34, 224);
 const WELL: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 56);
 const SUBCARD: Color32 = Color32::from_rgba_premultiplied(16, 15, 28, 56);
@@ -320,6 +319,45 @@ fn fit_zoom(window: Vec2, chart_fullscreen: bool) -> f32 {
     let factor = by_width.min(by_height).clamp(0.7, 1.0);
     // Quantize subpixel changes so resizing doesn't repeatedly rebuild fonts.
     ((factor * 100.0 + 0.001).floor() / 100.0).clamp(0.7, 1.0)
+}
+
+// ScrollArea takes its handle color from the parent's widget palette.
+// Restore the original style for the contents and all following controls.
+trait DarkScroll {
+    fn show_dark<R>(self, ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui) -> R) -> R;
+}
+
+impl DarkScroll for egui::ScrollArea {
+    fn show_dark<R>(self, ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        let original = ui.style().clone();
+        let scroll = &mut ui.spacing_mut().scroll;
+        scroll.foreground_color = false;
+        scroll.dormant_handle_opacity = 1.0;
+        scroll.active_handle_opacity = 1.0;
+        scroll.interact_handle_opacity = 1.0;
+        let visuals = ui.visuals_mut();
+        visuals.extreme_bg_color = Color32::TRANSPARENT;
+        let widgets = &mut visuals.widgets;
+        for widget in [&mut widgets.inactive, &mut widgets.hovered, &mut widgets.active] {
+            widget.bg_fill = Color32::from_black_alpha(51);
+        }
+        let output = self.show(ui, |content| {
+            content.set_style(original.clone());
+            body(content)
+        });
+        ui.set_style(original);
+        output.inner
+    }
+}
+
+fn paint_window_glass(ui: &egui::Ui, square: bool) {
+    ui.painter().rect(
+        ui.max_rect(),
+        if square { 0.0 } else { 14.0 },
+        WINDOW_GLASS,
+        Stroke::new(1.0_f32, Color32::from_white_alpha(32)),
+        egui::StrokeKind::Inside,
+    );
 }
 
 fn close_control(ui: &mut egui::Ui, rect: egui::Rect) -> bool {
@@ -1304,7 +1342,9 @@ struct Diary {
     chart_period: Period,
     chart_input: String,
     chart_error: Option<String>,
+    chart_feed_error: Option<String>,
     chart_fullscreen: bool,
+    scanner_preview: Option<(virtual_diary::exchange::ExchangeKind, virtual_diary::exchange::MarketKind)>,
     rate: Option<f64>,
     fear: Option<(u8, String, i64)>,
     status: String,
@@ -1323,7 +1363,7 @@ struct Diary {
     compact: bool,
     compact_popover_rect: Option<egui::Rect>,
     popover_blur_applied: bool,
-    windows_strip_blur_state: Option<bool>,
+    windows_blur_applied: bool,
     topmost: bool,
     topmost_suspended: bool,
     zoomed: bool,
@@ -1486,6 +1526,8 @@ impl Diary {
             actual: String::new(),
             assets: initial_assets,
             chart_asset: chart_asset.clone(),
+            live_chart: None,
+            chart_proxy: analysis::normalize_proxy_url(&ai_proxy_override),
             chart_revision: 0,
             chart_period,
         }));
@@ -1581,7 +1623,9 @@ impl Diary {
             chart_asset,
             chart_period,
             chart_error: None,
+            chart_feed_error: None,
             chart_fullscreen: false,
+            scanner_preview: None,
             rate: None,
             fear: None,
             status: "正在连接行情…".into(),
@@ -1601,7 +1645,7 @@ impl Diary {
             compact: false,
             compact_popover_rect: None,
             popover_blur_applied: false,
-            windows_strip_blur_state: None,
+            windows_blur_applied: false,
             topmost: true,
             topmost_suspended: false,
             zoomed: false,
@@ -1643,7 +1687,8 @@ impl Diary {
                 } else {
                     &self.actual
                 };
-                let source_changed = &actual != previous_source;
+                let source_changed =
+                    &actual != previous_source && lock_mut(&self.selection).live_chart.is_none();
                 if source_changed {
                     self.chart.clear();
                 }
@@ -1819,17 +1864,13 @@ impl Diary {
                 source,
                 asset,
                 candles,
-            } if asset == self.chart_asset
-                && revision == lock_mut(&self.selection).chart_revision
-                && &requested
-                    == if self.actual.is_empty() {
-                        &self.preferred
-                    } else {
-                        &self.actual
-                    } =>
+                error,
+            } if lock_mut(&self.selection).accepts_chart(&asset, &requested, revision) =>
             {
+                self.chart_feed_error = error;
+                let cache = self.dashboard_tab != DashboardTab::Live && candles.len() >= 20;
                 self.chart.update(source.clone(), candles);
-                if self.chart.candles().len() >= 20 {
+                if cache {
                     self.chart_history_cache.insert(
                         (asset, self.chart_period.id()),
                         (source, self.chart.candles().to_vec()),
@@ -1855,12 +1896,14 @@ impl Diary {
             self.actual.clear();
             self.quotes.clear();
             self.supplemental.clear();
-            self.chart.clear();
             self.status = format!("正在连接 {}…", self.preferred);
             let mut selection = lock_mut(&self.selection);
             selection.preferred = self.preferred.clone();
             selection.actual.clear();
-            selection.chart_revision += 1;
+            if selection.live_chart.is_none() {
+                self.chart.clear();
+                selection.chart_revision += 1;
+            }
         }
         self.view = view;
         self.page = 0;
@@ -2161,34 +2204,13 @@ impl Diary {
             ""
         };
         let bar_rect = egui::Rect::from_min_max(
-            egui::pos2(left_x, window.top() + 3.0),
-            egui::pos2(right_x.max(left_x + 240.0), window.top() + TITLE_HEIGHT - 2.0),
+            egui::pos2(left_x, window.top() + 6.0),
+            egui::pos2(right_x.max(left_x + 240.0), window.top() + TITLE_HEIGHT + 2.0),
         );
         let controls_right = bar_rect.right() - 4.0;
         let drag = egui::Rect::from_min_max(
             bar_rect.min,
             egui::pos2(controls_right - 3.0 * WINDOW_BUTTON_WIDTH, bar_rect.bottom()),
-        );
-        // Floating frosted-glass titlebar capsule with 8px rounded corners aligned to content width.
-        ui.painter().rect_stroke(
-            bar_rect,
-            8.0,
-            Stroke::new(1.0_f32, Color32::from_black_alpha(48)),
-            egui::StrokeKind::Outside,
-        );
-        ui.painter().rect(
-            bar_rect,
-            8.0,
-            CARD,
-            Stroke::new(1.0_f32, BORDER_SUBTLE),
-            egui::StrokeKind::Inside,
-        );
-        ui.painter().line_segment(
-            [
-                egui::pos2(bar_rect.left() + 10.0, bar_rect.top() + 1.0),
-                egui::pos2(bar_rect.right() - 10.0, bar_rect.top() + 1.0),
-            ],
-            Stroke::new(1.0_f32, SPECULAR),
         );
         let dot_colors = [
             with_alpha(ALERT, 185),
@@ -2217,25 +2239,14 @@ impl Diary {
             egui::FontId::proportional(11.0),
             BUTTON_TEXT,
         );
-        let pill_rect = egui::Rect::from_min_size(
-            egui::pos2(bar_rect.left() + 50.0, bar_rect.center().y - 10.0),
-            Vec2::new(status_galley.size().x + 28.0, 20.0),
-        );
-        ui.painter().rect(
-            pill_rect,
-            99.0,
-            WELL,
-            Stroke::new(1.0_f32, BORDER_SUBTLE),
-            egui::StrokeKind::Inside,
-        );
-        let dot_pos = egui::pos2(pill_rect.left() + 11.0, pill_rect.center().y);
+        let dot_pos = egui::pos2(bar_rect.left() + 58.0, bar_rect.center().y);
         ui.painter()
             .circle_filled(dot_pos, 5.2, with_alpha(live_color, 38));
         ui.painter().circle_filled(dot_pos, 2.7, live_color);
         ui.painter().galley(
             egui::pos2(
-                pill_rect.left() + 20.0,
-                pill_rect.center().y - status_galley.size().y * 0.5,
+                dot_pos.x + 10.0,
+                dot_pos.y - status_galley.size().y * 0.5,
             ),
             status_galley,
             BUTTON_TEXT,
@@ -2297,6 +2308,28 @@ impl Diary {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
+    fn sync_chart_route(&mut self) {
+        if !self.chart_fullscreen || self.dashboard_tab != DashboardTab::Live {
+            self.scanner_preview = None;
+        }
+        let live = (self.dashboard_tab == DashboardTab::Live)
+            .then(|| self.scanner_preview.unwrap_or_else(|| self.paper_ui.live_chart_route()));
+        let proxy = analysis::normalize_proxy_url(&self.ai_proxy_override);
+        let changed = lock_mut(&self.selection).set_chart_route(live, proxy);
+        if changed {
+            self.chart.clear();
+            self.chart_feed_error = None;
+            self.chart_plan_cache_key = None;
+            self.chart_plan_cache = None;
+        }
+        if live.is_some() && self.scanner_preview.is_none() {
+            let sym = self.paper_ui.current_symbol();
+            if sym != self.chart_asset && model::valid_asset(&sym) {
+                self.select_chart_asset(&sym);
+            }
+        }
+    }
+
     fn select_chart_asset(&mut self, input: &str) {
         let input = input.trim().to_uppercase();
         let base = input
@@ -2315,6 +2348,7 @@ impl Diary {
         if self.chart_asset == base {
             return;
         }
+        self.chart_feed_error = None;
         self.chart_asset = base.into();
         self.dismissed_opportunity_key = None;
         self.chart_plan_cache_key = None;
@@ -2332,6 +2366,7 @@ impl Diary {
         if self.chart_period == period {
             return;
         }
+        self.chart_feed_error = None;
         self.chart_period = period;
         self.chart_plan_cache_key = None;
         self.chart_plan_cache = None;
@@ -2346,6 +2381,7 @@ impl Diary {
         if let Some((src, cached)) = self
             .chart_history_cache
             .get(&(self.chart_asset.clone(), period.id()))
+            .filter(|_| self.dashboard_tab != DashboardTab::Live)
             .cloned()
         {
             self.chart.update(src, cached);
@@ -2361,7 +2397,9 @@ impl Diary {
     fn save_chart_preferences(&mut self) {
         if self.config_error.is_none() {
             let mut next = self.config.clone();
-            next["_chart_asset"] = json!(self.chart_asset);
+            if self.scanner_preview.is_none() {
+                next["_chart_asset"] = json!(self.chart_asset);
+            }
             next["_chart_period"] = json!(self.chart_period.id());
             next["_chart_log_scale"] = json!(self.chart_log_scale);
             next["_live_chart_height"] = json!(self.live_chart_height.round());
@@ -2494,7 +2532,12 @@ impl Diary {
             selected = Some(self.chart_input.clone());
         }
         if let Some(asset) = selected {
-            self.select_chart_asset(&asset);
+            if self.dashboard_tab == DashboardTab::Live && self.scanner_preview.is_none() {
+                self.paper_ui.sync_symbol_from_chart(&asset);
+                self.sync_chart_route();
+            } else {
+                self.select_chart_asset(&asset);
+            }
         }
         let dir_x = bounds.min.x + 320.0 + icon_offset;
         if dir_x + 88.0 < bounds.right() - 175.0 {
@@ -2594,6 +2637,8 @@ impl Diary {
         };
         let status = if let Some(error) = &self.chart_error {
             error.clone()
+        } else if let Some(reason) = &self.chart_feed_error {
+            reason.clone()
         } else if self.chart.source().is_empty() {
             format!("{} K 线", period.label())
         } else if self.chart_asset == "USDT" {
@@ -2602,7 +2647,7 @@ impl Diary {
                 period.label(),
                 self.chart.source()
             )
-        } else if let Some(quote) = quote {
+        } else if let Some(quote) = quote.filter(|_| self.dashboard_tab != DashboardTab::Live) {
             format!(
                 "{} · {} · 24h {:+.2}% · 高 {} · 低 {}{hist_note}",
                 period.label(),
@@ -3023,8 +3068,11 @@ impl Diary {
                 max_text_w,
             );
             let is_live_tab = self.dashboard_tab == DashboardTab::Live;
-            let plan_btn_lbl = if is_live_tab { "填入实盘" } else { "模拟下单" };
-            let plan_btn_tip = if is_live_tab {
+            let preview = self.scanner_preview.is_some();
+            let plan_btn_lbl = if preview { "仅预览" } else if is_live_tab { "填入实盘" } else { "模拟下单" };
+            let plan_btn_tip = if preview {
+                "榜单市场与下单市场不同，退出全屏后恢复下单市场"
+            } else if is_live_tab {
                 "将当前交易计划的币种、方向与参考入场价一键带入下方实盘下单表单（仍需二次确认）"
             } else {
                 "将当前交易计划的币种、方向、入场位、止损与止盈一键带入模拟盘下单表单"
@@ -3032,7 +3080,7 @@ impl Diary {
             let paper_resp = ui
                 .put(paper_btn_rect, action(plan_btn_lbl))
                 .on_hover_text(plan_btn_tip);
-            if paper_resp.clicked() {
+            if !preview && paper_resp.clicked() {
                 let sym = self.chart_asset.clone();
                 let note = format!("{}·{}", period.label(), tp.mode.label());
                 if is_live_tab {
@@ -3841,6 +3889,7 @@ impl Diary {
 
     fn active_chart_trade_plan(&mut self) -> Option<resonance::TradePlan> {
         let market = self.wyckoff_market().to_owned();
+        let live = self.dashboard_tab == DashboardTab::Live;
         let exact_slot = match self.chart_period {
             Period::Hour => Some(0),
             Period::FourHours => Some(1),
@@ -3848,7 +3897,8 @@ impl Diary {
             Period::Week => Some(3),
             Period::Month => Some(4),
             _ => None,
-        };
+        }
+        .filter(|_| !live);
         if let Some(slot) = exact_slot {
             if let Some(tp) = self.wyckoff[slot]
                 .as_ref()
@@ -3874,7 +3924,9 @@ impl Diary {
             if self.chart_plan_cache_key.as_ref() == Some(&key) {
                 return self.chart_plan_cache.clone();
             }
-            let matches = |s: &&WyckoffSnapshot| s.asset == self.chart_asset && s.requested == market;
+            let matches = |s: &&WyckoffSnapshot| {
+                !live && s.asset == self.chart_asset && s.requested == market
+            };
             let parent_slot = match self.chart_period {
                 Period::Second | Period::Minute | Period::FiveMinutes | Period::HalfHour | Period::Hour => Some(1),
                 Period::FourHours => Some(2),
@@ -5882,7 +5934,7 @@ impl Diary {
         let paper_status = self.paper_ui.sidebar_status();
         let live_configured = self.paper_ui.has_live_api_configured();
         for (index, (tab, label)) in [
-            (DashboardTab::Holdings, "持仓"),
+            (DashboardTab::Holdings, "现货持仓"),
             (DashboardTab::Chart, "K 线行情"),
             (DashboardTab::Rebuy, "回买测算"),
             (DashboardTab::Paper, "模拟交易"),
@@ -5892,8 +5944,18 @@ impl Diary {
         .enumerate()
         {
             let active = self.dashboard_tab == tab;
-            let y = 71.0 + index as f32 * (ROW_HEIGHT + 8.0);
+            let note_height = if index == 0 { 0.0 } else { 16.0 };
+            let y = 71.0 + index as f32 * (ROW_HEIGHT + 8.0) + note_height;
             let btn_rect = canvas.rect(18.0, y, 94.0, ROW_HEIGHT);
+            if tab == DashboardTab::Holdings {
+                canvas.painter.text(
+                    btn_rect.center_bottom() + Vec2::new(0.0, 9.0),
+                    egui::Align2::CENTER_CENTER,
+                    "现货暂时手动记录填写",
+                    egui::FontId::proportional(9.5),
+                    ACCENT_LAVENDER,
+                );
+            }
             let mut resp = ui.put(btn_rect, seg_button(label, active));
             if tab == DashboardTab::Paper {
                 let status_tip = format!(
@@ -5928,10 +5990,7 @@ impl Diary {
                     self.live_pw_msg = None;
                 } else {
                     self.dashboard_tab = tab;
-                    if tab == DashboardTab::Live && !self.chart_asset.is_empty() {
-                        let sym = self.chart_asset.clone();
-                        self.paper_ui.sync_symbol_from_chart(&sym);
-                    }
+                    self.sync_chart_route();
                 }
             }
             if active {
@@ -6021,7 +6080,7 @@ impl Diary {
                 .id_salt("dashboard content")
                 .max_height(area.height())
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
+                .show_dark(ui, |ui| {
                     if matches!(self.dashboard_tab, DashboardTab::Paper | DashboardTab::Live) {
                         let is_live_tab = self.dashboard_tab == DashboardTab::Live;
                         let mut ai_creds = virtual_diary::sentinel::AiCredentials::load_default();
@@ -6056,7 +6115,6 @@ impl Diary {
                         {
                             let proj_extra = if self.projection.enabled { 28.0 } else { 0.0 };
                             let chart_h = (self.live_chart_height + proj_extra).clamp(260.0, 820.0);
-                            let prev_chart_asset = self.chart_asset.clone();
                             let (chart_rect, _) = ui.allocate_exact_size(
                                 Vec2::new(panel_w, chart_h),
                                 egui::Sense::hover(),
@@ -6064,10 +6122,6 @@ impl Diary {
                             let mut chart_ui =
                                 ui.new_child(egui::UiBuilder::new().max_rect(chart_rect));
                             self.chart_panel(&mut chart_ui, chart_rect);
-                            if self.chart_asset != prev_chart_asset {
-                                let new_sym = self.chart_asset.clone();
-                                self.paper_ui.sync_symbol_from_chart(&new_sym);
-                            }
 
                             // Interactive bottom drag handle (strictly 8px visual gap, generous hit target)
                             let (handle_rect, _) = ui.allocate_exact_size(
@@ -6141,7 +6195,6 @@ impl Diary {
                                 .on_hover_text("按住上下拖拽放大或缩小实盘 K 线卡片高度（下方卡片自动随动，双击恢复默认高度）");
                         }
 
-                        let prev_paper_sym = self.paper_ui.current_symbol();
                         let chart_asset_ref = self.chart_asset.clone();
                         ui.allocate_ui_with_layout(
                             Vec2::new(panel_w, 0.0),
@@ -6160,23 +6213,21 @@ impl Diary {
                             },
                         );
                         if is_live_tab {
-                            let new_paper_sym = self.paper_ui.current_symbol();
-                            if new_paper_sym != prev_paper_sym && new_paper_sym != self.chart_asset {
-                                self.select_chart_asset(&new_paper_sym);
-                            }
+                            self.sync_chart_route();
                         }
                         match paper_action {
                             Some(paper_ui::PaperUiAction::OpenChart(sym)) => {
                                 self.select_chart_asset(&sym);
                                 self.dashboard_tab = DashboardTab::Chart;
                             }
-                            Some(paper_ui::PaperUiAction::SyncLiveChart(sym)) => {
+                            Some(paper_ui::PaperUiAction::SyncLiveChart(sym, route)) => {
+                                self.scanner_preview = (route != self.paper_ui.live_chart_route()).then_some(route);
                                 self.select_chart_asset(&sym);
                                 self.sync_market_assets();
-                                self.dashboard_tab = DashboardTab::Chart;
                                 if !self.chart_fullscreen {
                                     self.toggle_chart_fullscreen(ctx);
                                 }
+                                self.sync_chart_route();
                             }
                             Some(paper_ui::PaperUiAction::OpenChangeLivePassword) => {
                                 self.password = Some(String::new());
@@ -6263,7 +6314,7 @@ impl Diary {
             if self.actual.is_empty() { MUTED } else { ACCENT_CYAN },
         );
         canvas.detail(149.0, 245.5, &self.status, MUTED);
-        // Segmented Plum-Obsidian Bento tab track (80% opaque floating card over transparent window).
+        // Segmented tab track.
         let tab_track = canvas.rect(132.0, 264.0, 708.0, 38.0);
         canvas.painter.rect_stroke(
             tab_track,
@@ -6308,10 +6359,7 @@ impl Diary {
                     self.live_pw_msg = None;
                 } else {
                     self.dashboard_tab = tab;
-                    if tab == DashboardTab::Live && !self.chart_asset.is_empty() {
-                        let sym = self.chart_asset.clone();
-                        self.paper_ui.sync_symbol_from_chart(&sym);
-                    }
+                    self.sync_chart_route();
                 }
             }
         }
@@ -7232,8 +7280,7 @@ impl Diary {
                 let enabled = egui::ScrollArea::vertical()
                     .max_height(max_body)
                     .min_scrolled_height(0.0)
-                    .show(ui, body)
-                    .inner;
+                    .show_dark(ui, body);
                 let right = ui.min_rect().right();
                 header.max.x = right;
                 ui.add_space(4.0);
@@ -7696,7 +7743,11 @@ impl Diary {
             self.chart_history_cache
                 .insert(cache_key, (source.clone(), bars.clone()));
         }
-        if asset == self.chart_asset && self.chart_period == period && bars.len() > self.chart.candles().len() {
+        if self.dashboard_tab != DashboardTab::Live
+            && asset == self.chart_asset
+            && self.chart_period == period
+            && bars.len() > self.chart.candles().len()
+        {
             self.chart.update(source.clone(), bars.clone());
         }
         if asset == self.chart_asset && slot < self.wyckoff.len() {
@@ -10006,10 +10057,7 @@ impl Diary {
             if submit && password == self.live_password {
                 self.live_unlocked = true;
                 self.dashboard_tab = DashboardTab::Live;
-                if !self.chart_asset.is_empty() {
-                    let sym = self.chart_asset.clone();
-                    self.paper_ui.sync_symbol_from_chart(&sym);
-                }
+                self.sync_chart_route();
                 self.live_pw_msg = None;
                 return;
             }
@@ -10042,10 +10090,7 @@ impl Diary {
                     if !self.live_unlocked {
                         self.live_unlocked = true;
                         self.dashboard_tab = DashboardTab::Live;
-                        if !self.chart_asset.is_empty() {
-                            let sym = self.chart_asset.clone();
-                            self.paper_ui.sync_symbol_from_chart(&sym);
-                        }
+                        self.sync_chart_route();
                     }
                     return;
                 }
@@ -10090,10 +10135,8 @@ impl eframe::App for Diary {
         if !self.window_blur_applied {
             self.window_blur_applied = glass::enable_window_blur(42);
         }
-        if self.windows_strip_blur_state != Some(self.compact)
-            && glass::set_windows_strip_blur(NAME, self.compact)
-        {
-            self.windows_strip_blur_state = Some(self.compact);
+        if !self.windows_blur_applied {
+            self.windows_blur_applied = glass::set_windows_blur(NAME, true);
         }
         if let Some(rx) = &self.system_font_rx {
             match rx.try_recv() {
@@ -10130,6 +10173,7 @@ impl eframe::App for Diary {
                 }
             }
         }
+        self.sync_chart_route();
         while let Ok(event) = self.rx.try_recv() {
             self.event(event);
         }
@@ -10144,6 +10188,9 @@ impl eframe::App for Diary {
         egui::CentralPanel::default()
             .frame(Frame::new().fill(Color32::TRANSPARENT).inner_margin(0))
             .show(ctx, |ui| {
+                if !self.compact {
+                    paint_window_glass(ui, self.zoomed || self.chart_fullscreen);
+                }
                 if self.compact {
                     mini_popover = self.strip(ui, ctx);
                 } else if self.chart_fullscreen {
@@ -10382,10 +10429,9 @@ mod popup_tests {
     }
 
     #[test]
-    fn window_opacity_matches_88_percent_target() {
-        // Outer window backdrop stays fully transparent (floating Bento cards).
+    fn glass_and_card_opacity_preserve_panel_contrast() {
         assert_eq!(BG, Color32::TRANSPARENT);
-        // Cards, titlebar, mini strip & floating toolbar buttons sit directly at ~88% opaque (224/255).
+        assert_eq!(WINDOW_GLASS.a(), 218);
         assert_eq!(CARD.a(), 224);
         assert_eq!(BUTTON_FILL.a(), 224);
         assert_eq!(ELEVATED.a(), 224);
@@ -10395,6 +10441,8 @@ mod popup_tests {
         // cleanly translucent near 91% rather than solid black.
         let over = |dst: f32, src: f32| 1.0 - (1.0 - dst) * (1.0 - src);
         let card_a = CARD.a() as f32 / 255.0;
+        let panel_a = over(WINDOW_GLASS.a() as f32 / 255.0, card_a);
+        assert!((0.97..0.99).contains(&panel_a));
         let well_a = over(card_a, WELL.a() as f32 / 255.0);
         assert!((card_a - 0.88).abs() < 0.005, "card_a={card_a:.3}");
         assert!(

@@ -15,7 +15,7 @@ use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256, Sha512};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 type HmacSha256 = Hmac<Sha256>;
 type HmacSha512 = Hmac<Sha512>;
@@ -600,6 +600,108 @@ pub struct LivePerpPosition {
     pub sl_price: Option<f64>,
 }
 
+/// Open orders are exchange snapshots, independent of this session's receipts.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveOpenOrder {
+    pub id: String,
+    pub instrument: String,
+    pub buy: bool,
+    pub reduce_only: bool,
+    pub kind: String,
+    pub price: Option<f64>,
+    pub total: f64,
+    pub filled: f64,
+    pub created_ms: i64,
+}
+
+fn parse_open_order(ex: ExchangeKind, row: &Value) -> Option<LiveOpenOrder> {
+    let (id, instrument, qty, filled, price, kind, created_ms) = match ex {
+        ExchangeKind::Gate => {
+            let size = parse_num(&row["size"])?;
+            let left = parse_num(&row["left"])?.abs();
+            (&row["id"], "contract", size, size.abs() - left, "price", "order_type",
+                parse_num(&row["create_time_ms"]).or_else(|| parse_num(&row["create_time"]).map(|v| v * 1000.0)))
+        }
+        ExchangeKind::Binance => (
+            &row["orderId"], "symbol", parse_num(&row["origQty"])?,
+            parse_num(&row["executedQty"])?, "price", "type", parse_num(&row["time"]),
+        ),
+        ExchangeKind::Okx => (
+            &row["ordId"], "instId", parse_num(&row["sz"])?,
+            parse_num(&row["accFillSz"])?, "px", "ordType", parse_num(&row["cTime"]),
+        ),
+    };
+    let id = match id {
+        Value::Number(n) => n.to_string(),
+        Value::String(s) if !s.is_empty() => s.clone(),
+        _ => return None,
+    };
+    let buy = match row["side"].as_str() {
+        Some("buy" | "BUY") => true,
+        Some("sell" | "SELL") => false,
+        _ if ex == ExchangeKind::Gate && qty != 0.0 => qty > 0.0,
+        _ => return None,
+    };
+    let price = parse_num(&row[price]).filter(|v| *v > 0.0);
+    let kind = match row[kind].as_str().unwrap_or_default() {
+        "limit" | "LIMIT" => "限价",
+        "market" | "MARKET" => "市价",
+        "post_only" => "只挂单",
+        "" if price.is_some() => "限价",
+        "" => "委托",
+        other => other,
+    };
+    Some(LiveOpenOrder {
+        id,
+        instrument: row[instrument].as_str()?.to_owned(),
+        buy,
+        reduce_only: ["reduceOnly", "is_reduce_only", "reduce_only", "is_close"]
+            .iter().any(|k| row[*k] == true || row[*k] == "true"),
+        kind: kind.to_owned(),
+        price,
+        total: qty.abs(),
+        filled: filled.clamp(0.0, qty.abs()),
+        created_ms: created_ms.unwrap_or_default() as i64,
+    })
+}
+
+fn open_order_pages(
+    exchange: ExchangeKind,
+    mut fetch: impl FnMut(usize, &str) -> Option<Value>,
+) -> Option<Vec<LiveOpenOrder>> {
+    let mut orders = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cursor = String::new();
+    // A failed or looping page must not masquerade as an empty account.
+    for page in 0..50 {
+        let body = fetch(page * 100, &cursor)?;
+        let rows = if exchange == ExchangeKind::Okx {
+            if body["code"] != "0" {
+                return None;
+            }
+            body["data"].as_array()?
+        } else {
+            body.as_array()?
+        };
+        let previous = orders.len();
+        for row in rows {
+            let order = parse_open_order(exchange, row)?;
+            cursor.clone_from(&order.id);
+            if seen.insert((order.instrument.clone(), order.id.clone())) {
+                orders.push(order);
+            }
+        }
+        if exchange == ExchangeKind::Binance || rows.len() < 100 {
+            orders.sort_by_key(|o| std::cmp::Reverse(o.created_ms));
+            return Some(orders);
+        }
+        if orders.len() == previous {
+            return None;
+        }
+    }
+    None
+}
+
 /// Real-time spot or perpetual account balance snapshot returned by the exchange private API.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LiveBalance {
@@ -612,7 +714,7 @@ pub struct LiveBalance {
     #[serde(default)]
     pub positions: Vec<LivePerpPosition>,
     #[serde(default)]
-    pub open_orders_count: usize,
+    pub open_orders: Option<Vec<LiveOpenOrder>>,
     #[serde(default)]
     pub dual_mode: bool,
     #[serde(default)]
@@ -1571,6 +1673,37 @@ impl ExchangeClient {
         }
     }
 
+    fn check_short_funding(&self, req: &OrderRequest) -> Result<(), String> {
+        if req.market_kind != MarketKind::Perpetual || req.side != OrderSide::Sell || req.reduce_only {
+            return Ok(());
+        }
+        let (base, quote) = normalize_pair(&req.symbol);
+        if quote != "USDT" || !is_scannable_altcoin(&base) {
+            return Ok(());
+        }
+        let contract = format_perpetual_symbol(req.exchange, &req.symbol);
+        let rate = match req.exchange {
+            ExchangeKind::Gate => self.get_json(&format!(
+                "{GATE_HOST}/api/v4/futures/usdt/tickers?contract={contract}"
+            )).ok().and_then(|v| market_funding(req.exchange, &v).remove(&base)),
+            ExchangeKind::Binance => self.get_json(&format!(
+                "{BINANCE_FUTURES_HOST}/fapi/v1/premiumIndex?symbol={contract}"
+            )).ok().filter(|v| v["symbol"] == contract)
+                .and_then(|v| parse_num(&v["lastFundingRate"])),
+            ExchangeKind::Okx => OKX_HOSTS.iter().find_map(|host| {
+                let body = self.get_json(&format!(
+                    "{host}/api/v5/public/funding-rate?instId={contract}"
+                )).ok()?;
+                market_funding(req.exchange, &body).remove(&base)
+            }),
+        };
+        match funding_state(rate) {
+            ShortFunding::Blocked => Err(format!("{contract} 费率 ≤ -2%，禁止开空，未发送委托")),
+            ShortFunding::Missing => Err(format!("{contract} 费率核验失败，未发送开空委托")),
+            _ => Ok(()),
+        }
+    }
+
     /// Sends a real exchange order after explicit interactive confirmation in the desktop UI.
     /// When `user_confirmed_live == false`, returns a Dry-Run signed preview without sending.
     pub fn place_order_confirmed(
@@ -1596,6 +1729,7 @@ impl ExchangeClient {
                 raw_body: serde_json::to_value(signed.redacted()).unwrap_or_else(|_| json!({})),
             });
         }
+        self.check_short_funding(req)?;
         if req.market_kind == MarketKind::Perpetual && !req.reduce_only {
             if let Some(lev) = req.leverage {
                 let _ = self.set_futures_leverage(
@@ -1720,7 +1854,7 @@ impl ExchangeClient {
             usdt_available,
             base_available,
             positions: Vec::new(),
-            open_orders_count: 0,
+            open_orders: None,
             dual_mode: false,
             contract_spec: ContractSpec::default(),
             updated_ms: now_ms,
@@ -1769,9 +1903,9 @@ impl ExchangeClient {
         now_ms: i64,
     ) -> Result<LiveBalance, String> {
         let spec = self.fetch_contract_spec(exchange, base);
-        let (usdt_available, positions, open_orders_count, dual_mode) = match exchange {
+        let (usdt_available, positions, open_orders, dual_mode) = match exchange {
             ExchangeKind::Binance => {
-                let bal_query = format!("recvWindow=5000&timestamp={now_ms}");
+                let bal_query = format!("recvWindow=5000&timestamp={}", Utc::now().timestamp_millis());
                 let bal_sig = hex::encode(hmac_sha256_bytes(&creds.api_secret, &bal_query));
                 let mut headers = BTreeMap::new();
                 headers.insert("X-MBX-APIKEY".into(), creds.api_key.clone());
@@ -1803,11 +1937,7 @@ impl ExchangeClient {
                     body: String::new(),
                     dry_run: false,
                 };
-                let mut positions = self
-                    .execute_signed(&pos_req)
-                    .ok()
-                    .and_then(|(_, b)| parse_binance_futures_positions(&b).ok())
-                    .unwrap_or_default();
+                let mut positions = parse_binance_futures_positions(&self.execute_signed(&pos_req)?.1)?;
                 let dual_mode = positions.iter().any(|p| p.dual_mode);
 
                 // Query open orders (also extracts active STOP_MARKET / TAKE_PROFIT_MARKET TP/SL!)
@@ -1826,15 +1956,12 @@ impl ExchangeClient {
                     body: String::new(),
                     dry_run: false,
                 };
-                let open_orders_count = self
-                    .execute_signed(&ord_req)
-                    .ok()
-                    .and_then(|(_, b)| {
-                        attach_binance_open_tpsl(&b, &mut positions);
-                        b.as_array().map(|a| a.len())
-                    })
-                    .unwrap_or(0);
-                (usdt, positions, open_orders_count, dual_mode)
+                let open_orders = open_order_pages(exchange, |_, _| {
+                    let (_, body) = self.execute_signed(&ord_req).ok()?;
+                    attach_binance_open_tpsl(&body, &mut positions);
+                    Some(body)
+                });
+                (usdt, positions, open_orders, dual_mode)
             }
             ExchangeKind::Okx => {
                 let ts_iso = DateTime::<Utc>::from_timestamp_millis(now_ms)
@@ -1886,13 +2013,29 @@ impl ExchangeClient {
                     body: String::new(),
                     dry_run: false,
                 };
-                let positions = self
-                    .execute_signed(&pos_req)
-                    .ok()
-                    .and_then(|(_, b)| parse_okx_swap_positions(&b).ok())
-                    .unwrap_or_default();
+                let positions = parse_okx_swap_positions(&self.execute_signed(&pos_req)?.1)?;
                 let dual_mode = positions.iter().any(|p| p.dual_mode);
-                (usdt, positions, 0, dual_mode)
+                let open_orders = open_order_pages(exchange, |_, after| {
+                    let mut path = "/api/v5/trade/orders-pending?instType=SWAP&limit=100".to_owned();
+                    if !after.is_empty() {
+                        if !after.bytes().all(|c| c.is_ascii_digit()) {
+                            return None;
+                        }
+                        path.push_str("&after=");
+                        path.push_str(after);
+                    }
+                    let ts = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+                    let sign = BASE64.encode(hmac_sha256_bytes(&creds.api_secret, &format!("{ts}GET{path}")));
+                    let mut headers = pos_req.headers.clone();
+                    headers.insert("OK-ACCESS-SIGN".into(), sign);
+                    headers.insert("OK-ACCESS-TIMESTAMP".into(), ts);
+                    let req = SignedRequest {
+                        exchange, method: "GET".into(), url: format!("{}{path}", OKX_HOSTS[0]),
+                        headers, body: String::new(), dry_run: false,
+                    };
+                    self.execute_signed(&req).ok().map(|(_, body)| body)
+                });
+                (usdt, positions, open_orders, dual_mode)
             }
             ExchangeKind::Gate => {
                 let bal_body = self.gate_signed_get("/api/v4/futures/usdt/accounts", "", creds)?;
@@ -1923,6 +2066,7 @@ impl ExchangeClient {
                                 break;
                             }
                         }
+                        _ if fetched_ok => return Err("合约持仓分页查询失败".into()),
                         _ => break,
                     }
                 }
@@ -1933,15 +2077,9 @@ impl ExchangeClient {
                         .or_else(|_| {
                             self.gate_signed_get("/api/v4/futures/usdt/positions", "", creds)
                         });
-                    if let Ok(b) = body {
-                        if let Ok(mut parsed) = parse_gate_futures_positions(&b) {
-                            for p in &mut parsed {
-                                if account_dual_mode {
-                                    p.dual_mode = true;
-                                }
-                            }
-                            positions = parsed;
-                        }
+                    positions = parse_gate_futures_positions(&body?)?;
+                    for p in &mut positions {
+                        p.dual_mode |= account_dual_mode;
                     }
                 }
 
@@ -1954,15 +2092,12 @@ impl ExchangeClient {
                     attach_gate_open_tpsl(&po_body, &mut positions);
                 }
 
-                // Also count resting unfilled limit orders so users immediately see pending entries.
-                let open_orders_count = self
-                    .gate_signed_get("/api/v4/futures/usdt/orders", "status=open", creds)
-                    .ok()
-                    .and_then(|b| b.as_array().map(|a| a.len()))
-                    .unwrap_or(0);
-
+                let open_orders = open_order_pages(exchange, |offset, _| {
+                    let query = format!("status=open&limit=100&offset={offset}");
+                    self.gate_signed_get("/api/v4/futures/usdt/orders", &query, creds).ok()
+                });
                 let dual_mode = account_dual_mode || positions.iter().any(|p| p.dual_mode);
-                (usdt, positions, open_orders_count, dual_mode)
+                (usdt, positions, open_orders, dual_mode)
             }
         };
         Ok(LiveBalance {
@@ -1972,10 +2107,10 @@ impl ExchangeClient {
             usdt_available,
             base_available: 0.0,
             positions,
-            open_orders_count,
+            open_orders,
             dual_mode,
             contract_spec: spec,
-            updated_ms: now_ms,
+            updated_ms: Utc::now().timestamp_millis(),
         })
     }
 
@@ -2935,10 +3070,19 @@ impl ExchangeClient {
         &self,
         exchange: ExchangeKind,
     ) -> Result<(ExchangeKind, MarketKind, Vec<AltGainerTicker>), String> {
+        self.scan_market(exchange, &mut HashMap::new())
+    }
+
+    fn scan_market(
+        &self,
+        exchange: ExchangeKind,
+        rates: &mut HashMap<String, f64>,
+    ) -> Result<(ExchangeKind, MarketKind, Vec<AltGainerTicker>), String> {
+        rates.clear();
         match exchange {
-            ExchangeKind::Gate => self.fetch_gate_alt_gainers(),
-            ExchangeKind::Binance => self.fetch_binance_alt_gainers(),
-            ExchangeKind::Okx => self.fetch_okx_alt_gainers(),
+            ExchangeKind::Gate => self.fetch_gate_alt_gainers(rates),
+            ExchangeKind::Binance => self.fetch_binance_alt_gainers(rates),
+            ExchangeKind::Okx => self.fetch_okx_alt_gainers(rates),
         }
     }
 
@@ -2948,6 +3092,14 @@ impl ExchangeClient {
         &self,
         preferred: ExchangeKind,
     ) -> Result<(ExchangeKind, MarketKind, Vec<AltGainerTicker>), String> {
+        self.scan_with_rates(preferred, &mut HashMap::new())
+    }
+
+    pub fn scan_with_rates(
+        &self,
+        preferred: ExchangeKind,
+        rates: &mut HashMap<String, f64>,
+    ) -> Result<(ExchangeKind, MarketKind, Vec<AltGainerTicker>), String> {
         let mut order = vec![preferred];
         for ex in [ExchangeKind::Gate, ExchangeKind::Okx, ExchangeKind::Binance] {
             if !order.contains(&ex) {
@@ -2956,7 +3108,7 @@ impl ExchangeClient {
         }
         let mut last_err = String::new();
         for ex in order {
-            match self.fetch_alt_gainers(ex) {
+            match self.scan_market(ex, rates) {
                 Ok((src, mkt, mut items)) if !items.is_empty() => {
                     self.enrich_alt_breakouts(src, &mut items);
                     return Ok((src, mkt, items));
@@ -3026,9 +3178,11 @@ impl ExchangeClient {
 
     fn fetch_gate_alt_gainers(
         &self,
+        rates: &mut HashMap<String, f64>,
     ) -> Result<(ExchangeKind, MarketKind, Vec<AltGainerTicker>), String> {
         let url = format!("{GATE_HOST}/api/v4/futures/usdt/tickers");
         let val = self.get_json(&url)?;
+        *rates = market_funding(ExchangeKind::Gate, &val);
         let items = parse_gate_futures_alt_gainers(&val)?;
         if !items.is_empty() {
             return Ok((ExchangeKind::Gate, MarketKind::Perpetual, items));
@@ -3076,6 +3230,7 @@ impl ExchangeClient {
 
     fn fetch_binance_alt_gainers(
         &self,
+        rates: &mut HashMap<String, f64>,
     ) -> Result<(ExchangeKind, MarketKind, Vec<AltGainerTicker>), String> {
         // 1. Prefer Binance USD-M Futures (24h ticker + premiumIndex for funding & basis).
         let ticker_url = format!("{BINANCE_FUTURES_HOST}/fapi/v1/ticker/24hr");
@@ -3083,6 +3238,9 @@ impl ExchangeClient {
             if ticker_val.is_array() {
                 let prem_url = format!("{BINANCE_FUTURES_HOST}/fapi/v1/premiumIndex");
                 let prem_val = self.get_json(&prem_url).ok();
+                if let Some(body) = &prem_val {
+                    *rates = market_funding(ExchangeKind::Binance, body);
+                }
                 if let Ok(items) =
                     parse_binance_alt_gainers(&ticker_val, prem_val.as_ref(), MarketKind::Perpetual)
                 {
@@ -3124,6 +3282,7 @@ impl ExchangeClient {
 
     fn fetch_okx_alt_gainers(
         &self,
+        rates: &mut HashMap<String, f64>,
     ) -> Result<(ExchangeKind, MarketKind, Vec<AltGainerTicker>), String> {
         let mut last_err = String::new();
         for host in OKX_HOSTS {
@@ -3133,21 +3292,14 @@ impl ExchangeClient {
                     let mark_url = format!("{host}/api/v5/public/mark-price?instType=SWAP");
                     let mark_val = self.get_json(&mark_url).ok();
                     let mut items = parse_okx_swap_alt_gainers(&val, mark_val.as_ref())?;
-                    // Enrich funding rates from Gate.io perpetual tickers when available
-                    // so OKX altcoin scan also distinguishes extreme funding-rate squeezes.
-                    let funding_map = self.fetch_gate_funding_map();
-                    if !funding_map.is_empty() {
+                    // Funding is contract-specific. Never substitute another venue's rate.
+                    let url = format!("{host}/api/v5/public/funding-rate?instId=ANY");
+                    if let Ok(body) = self.get_json(&url) {
+                        *rates = market_funding(ExchangeKind::Okx, &body);
                         for item in &mut items {
-                            if let Some(&(fr, basis, oi)) = funding_map.get(&item.symbol) {
-                                item.funding_rate = Some(fr);
-                                if item.basis_pct.is_none() {
-                                    item.basis_pct = basis;
-                                }
-                                if item.open_interest_usdt.is_none() {
-                                    item.open_interest_usdt = oi;
-                                }
-                                reclassify_alt_gainer(item);
-                            }
+                            item.funding_rate = rates.get(&item.symbol).copied();
+                            reclassify_alt_gainer(item);
+                            (item.short_score, item.short_grade, item.short_reason) = score_short_worthiness(item);
                         }
                     }
                     return Ok((ExchangeKind::Okx, MarketKind::Perpetual, items));
@@ -3404,6 +3556,112 @@ impl AltCapitalClass {
     }
 }
 
+// Read rates before volume/gain filters so a coin leaving the leaderboard
+// cannot hide a floor touch or a later recovery.
+fn market_funding(exchange: ExchangeKind, body: &Value) -> HashMap<String, f64> {
+    let (rows, key, suffix, field) = match exchange {
+        ExchangeKind::Gate => (body, "contract", "_USDT", "funding_rate"),
+        ExchangeKind::Binance => (body, "symbol", "USDT", "lastFundingRate"),
+        ExchangeKind::Okx if body["code"] == "0" => (&body["data"], "instId", "-USDT-SWAP", "fundingRate"),
+        ExchangeKind::Okx => return HashMap::new(),
+    };
+    rows.as_array().into_iter().flatten().filter_map(|row| {
+        let base = row[key].as_str()?.strip_suffix(suffix)?;
+        Some((base.to_owned(), parse_num(&row[field])?))
+    }).collect()
+}
+
+const SHORT_FUNDING_FLOOR: f64 = -0.02;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ShortFunding {
+    #[default]
+    Normal,
+    Blocked,
+    Waiting,
+    Recovering,
+    Missing,
+}
+
+fn funding_state(rate: Option<f64>) -> ShortFunding {
+    match rate.filter(|rate| rate.is_finite()) {
+        None => ShortFunding::Missing,
+        Some(rate) if rate <= SHORT_FUNDING_FLOOR => ShortFunding::Blocked,
+        _ => ShortFunding::Normal,
+    }
+}
+
+impl ShortFunding {
+    pub fn restriction(self) -> Option<&'static str> {
+        match self {
+            Self::Blocked => Some("费率 ≤ -2% · 禁空"),
+            Self::Waiting => Some("费率未继续回升 · 禁空"),
+            Self::Missing => Some("费率缺失 · 暂停开空"),
+            Self::Normal | Self::Recovering => None,
+        }
+    }
+}
+
+/// Track the last valid negative sample only after a contract touches the floor.
+/// Missing samples cannot lift a restriction. A nonnegative rate ends the episode.
+#[derive(Default)]
+pub struct FundingWatch {
+    recovering: std::collections::HashMap<(ExchangeKind, String), f64>,
+    states: std::collections::HashMap<(ExchangeKind, String), ShortFunding>,
+}
+
+impl FundingWatch {
+    pub fn state(&self, exchange: ExchangeKind, symbol: &str) -> ShortFunding {
+        self.states.get(&(exchange, symbol.to_owned())).copied().unwrap_or_default()
+    }
+
+    pub fn update(&mut self, exchange: ExchangeKind, rates: HashMap<String, f64>, items: &mut [AltGainerTicker]) {
+        for ((venue, _), state) in &mut self.states {
+            if *venue == exchange {
+                *state = ShortFunding::Missing;
+            }
+        }
+        for (symbol, rate) in rates {
+            if is_scannable_altcoin(&symbol) {
+                self.observe((exchange, symbol), Some(rate));
+            }
+        }
+        for item in items {
+            if item.market_kind != MarketKind::Perpetual || item.exchange != exchange {
+                continue;
+            }
+            if item.funding_rate.is_none() {
+                self.observe((exchange, item.symbol.clone()), None);
+            }
+            item.short_funding = self.state(exchange, &item.symbol);
+            (item.short_score, item.short_grade, item.short_reason) = score_short_worthiness(item);
+        }
+    }
+
+    fn observe(&mut self, key: (ExchangeKind, String), rate: Option<f64>) {
+        let state = match rate.filter(|f| f.is_finite()) {
+            None => ShortFunding::Missing,
+            Some(rate) if rate <= SHORT_FUNDING_FLOOR => {
+                self.recovering.insert(key.clone(), rate);
+                ShortFunding::Blocked
+            }
+            Some(rate) if rate >= 0.0 => {
+                self.recovering.remove(&key);
+                ShortFunding::Normal
+            }
+            Some(rate) => match self.recovering.get_mut(&key) {
+                Some(previous) => {
+                    let rising = rate > *previous;
+                    *previous = rate;
+                    if rising { ShortFunding::Recovering } else { ShortFunding::Waiting }
+                }
+                None => ShortFunding::Normal,
+            },
+        };
+        self.states.insert(key, state);
+    }
+}
+
 /// Normalized altcoin gainer snapshot enriched with capital-flow & microstructure diagnostics.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AltGainerTicker {
@@ -3428,6 +3686,8 @@ pub struct AltGainerTicker {
     pub broke_1d_high: bool,
     pub broke_1w_high: bool,
     pub broke_prev_high: bool,
+    #[serde(skip)]
+    pub short_funding: ShortFunding,
     pub short_score: u8,
     pub short_grade: String,
     pub short_reason: String,
@@ -3660,6 +3920,7 @@ fn build_alt_gainer(
         broke_1d_high: false,
         broke_1w_high: false,
         broke_prev_high,
+        short_funding: ShortFunding::Normal,
         short_score: 0,
         short_grade: "C".to_owned(),
         short_reason: String::new(),
@@ -3674,6 +3935,15 @@ fn build_alt_gainer(
 /// Quantitative AI short-worthiness scorer (0-100) for overextended altcoin gainers.
 /// Higher scores indicate stronger blow-off top / exhaustion / crowded-long short setups.
 pub fn score_short_worthiness(t: &AltGainerTicker) -> (u8, String, String) {
+    if t.market_kind == MarketKind::Perpetual {
+        let state = match funding_state(t.funding_rate) {
+            ShortFunding::Normal => t.short_funding,
+            other => other,
+        };
+        if let Some(reason) = state.restriction() {
+            return (0, "禁空".into(), reason.into());
+        }
+    }
     let mut score: f64 = 18.0;
     let mut reasons: Vec<&'static str> = Vec::new();
     let pb = t.pullback_from_high_pct.abs();
@@ -4003,6 +4273,108 @@ pub fn parse_okx_swap_alt_gainers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn funding_floor_is_two_percent_not_two_basis_points() {
+        assert_eq!(funding_state(Some(-0.02)), ShortFunding::Blocked);
+        assert_eq!(funding_state(Some(-0.025)), ShortFunding::Blocked);
+        assert_eq!(funding_state(Some(-0.0002)), ShortFunding::Normal);
+        assert_eq!(funding_state(None), ShortFunding::Missing);
+        assert_eq!(funding_state(Some(f64::NAN)), ShortFunding::Missing);
+    }
+
+    #[test]
+    fn funding_recovery_is_per_contract_and_venue_and_survives_missing_scans() {
+        use ShortFunding::*;
+        let mut watch = FundingWatch::default();
+        let ex = ExchangeKind::Gate;
+        let mut items = parse_gate_futures_alt_gainers(&json!([{
+            "contract":"MEMEX_USDT", "last":"10", "change_percentage":"78",
+            "volume_24h_settle":"9000000","funding_rate":"-0.02"
+        }])).unwrap();
+        assert_eq!(items[0].short_score, 0);
+        // Even if the instrument was not on the leaderboard when the floor was hit.
+        watch.update(ex, HashMap::from([("MEMEX".into(), -0.02)]), &mut []);
+        assert_eq!(watch.state(ex, "MEMEX"), Blocked);
+        assert_eq!(watch.state(ex, "AEON"), Normal);
+        assert_eq!(watch.state(ExchangeKind::Binance, "MEMEX"), Normal);
+        for (rate, expected) in [
+            (Some(-0.024), Blocked), (Some(-0.020), Blocked), (None, Missing),
+            (Some(-0.018), Recovering), (Some(-0.018), Waiting),
+            (Some(-0.019), Waiting), (Some(-0.012), Recovering),
+            (Some(0.0), Normal), (Some(-0.001), Normal),
+            (Some(-0.02), Blocked), (Some(0.001), Normal),
+        ] {
+            items[0].funding_rate = rate;
+            let rates = rate.map(|r| HashMap::from([("MEMEX".into(),r)])).unwrap_or_default();
+            watch.update(ex, rates, &mut items);
+            assert_eq!(items[0].short_funding, expected);
+            assert_eq!(items[0].short_score == 0, expected.restriction().is_some());
+        }
+    }
+
+    #[test]
+    fn funding_maps_match_only_usdt_perpetuals() {
+        let okx = json!({"code":"0","data":[
+            {"instId":"AEON-USDT-SWAP","fundingRate":"-0.02"},
+            {"instId":"AEON-USD-SWAP","fundingRate":"0.01"}
+        ]});
+        let gate = json!([{"contract":"AEON_USDT","funding_rate":"-0.02"}]);
+        let binance = json!([{"symbol":"AEONUSDT","lastFundingRate":"-0.02"}]);
+        for (exchange, body) in [(ExchangeKind::Gate, gate), (ExchangeKind::Okx, okx), (ExchangeKind::Binance, binance)] {
+            assert_eq!(market_funding(exchange, &body), HashMap::from([("AEON".into(), -0.02)]));
+        }
+    }
+
+    #[test]
+    fn live_orders_decode_gate_signed_sizes_and_partial_fills() {
+        let order = parse_open_order(ExchangeKind::Gate, &json!({
+            "id": 1234567890123456789_i64, "contract":"BTC_USDT", "size":-26,
+            "left":-20, "price":"54868.73", "create_time":1700000000,
+            "is_reduce_only":true
+        })).unwrap();
+        assert_eq!(order.id, "1234567890123456789");
+        assert!(!order.buy && order.reduce_only);
+        assert_eq!((order.total, order.filled), (26.0, 6.0));
+        assert_eq!(order.price, Some(54868.73));
+        assert_eq!(order.created_ms, 1700000000000);
+    }
+
+    #[test]
+    fn live_orders_preserve_native_units_and_distinguish_failure_from_empty() {
+        let rows = open_order_pages(ExchangeKind::Binance, |_, _| Some(json!([{
+            "orderId":12, "symbol":"ETHUSDT", "side":"BUY", "origQty":"0.125",
+            "executedQty":"0.025", "type":"LIMIT", "price":"1900"
+        }]))).unwrap();
+        assert_eq!((rows[0].total, rows[0].filled), (0.125, 0.025));
+        assert!(rows[0].buy);
+        let okx = open_order_pages(ExchangeKind::Okx, |_, _| Some(json!({
+            "code":"0","data":[{"ordId":"9","instId":"ETH-USDT-SWAP","sz":"8",
+            "accFillSz":"3","px":"2000","side":"sell","reduceOnly":"true","ordType":"limit"}]
+        }))).unwrap();
+        assert!(okx[0].reduce_only && !okx[0].buy);
+        assert_eq!(okx[0].total - okx[0].filled, 5.0);
+        assert!(open_order_pages(ExchangeKind::Gate, |_, _| Some(json!([]))).unwrap().is_empty());
+        assert!(open_order_pages(ExchangeKind::Gate, |_, _| None).is_none());
+        assert!(open_order_pages(ExchangeKind::Okx, |_, _| Some(json!({"code":"50113","data":[]}))).is_none());
+        assert!(open_order_pages(ExchangeKind::Binance, |_, _| Some(json!([{}]))).is_none());
+    }
+
+    #[test]
+    fn live_orders_page_and_deduplicate_without_publishing_incomplete_results() {
+        let page = |start: usize, end: usize| Value::Array((start..end).map(|id|
+            json!({"id":id, "contract":"BTC_USDT","size":1,"left":1,"create_time":id})
+        ).collect());
+        let rows = open_order_pages(ExchangeKind::Gate, |offset, _| match offset {
+            0 => Some(page(0, 100)),
+            100 => Some(page(99, 102)),
+            _ => panic!("unexpected pagination"),
+        }).unwrap();
+        assert_eq!(rows.len(), 102);
+        assert_eq!(rows[0].id, "101");
+        assert!(open_order_pages(ExchangeKind::Gate, |offset, _| (offset == 0).then(|| page(0, 100))).is_none());
+        assert!(open_order_pages(ExchangeKind::Gate, |_, _| Some(page(0,100))).is_none());
+    }
 
     #[test]
     fn normalizes_symbols_across_exchanges() {
