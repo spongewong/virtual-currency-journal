@@ -2585,19 +2585,56 @@ pub fn build_signed_futures_tpsl_requests(
     Ok(out)
 }
 
+/// Determines whether a Gate.io `POST /futures/usdt/price_orders` error specifically indicates
+/// a single-position vs. dual-position mode mismatch, returning the target `dual_mode` to retry
+/// with. Crucially, when `current_dual` is already `true`, generic `AUTO_INVALID_*` or `close`
+/// errors must NEVER flip back to single mode (`close: true`), which would otherwise trigger
+/// Gate.io HTTP 400 `1018 / AUTO_INVALID_PARAM_CLOSE` and hide the real underlying error.
+fn gate_tpsl_mode_mismatch_target(current_dual: bool, err: &str) -> Option<bool> {
+    let lower = err.to_ascii_lowercase();
+    if !current_dual {
+        if err.contains("AUTO_INVALID_PARAM_CLOSE")
+            || lower.contains("in dual mode")
+            || lower.contains("dual mode")
+            || lower.contains("auto_size")
+        {
+            return Some(true);
+        }
+    } else if lower.contains("single mode")
+        || lower.contains("not in dual mode")
+        || (lower.contains("auto_size") && lower.contains("single"))
+    {
+        return Some(false);
+    }
+    None
+}
+
 impl ExchangeClient {
     /// Submits real exchange-side Take-Profit / Stop-Loss trigger orders for a live perpetual
-    /// position on Gate.io, Binance, or OKX. Automatically retries Gate.io single/dual mode on
-    /// `auto_size` / `close` mismatch so both classic and hedge-mode accounts succeed cleanly.
+    /// position on Gate.io, Binance, or OKX. For Gate.io, queries `/futures/usdt/accounts`
+    /// (`in_dual_mode`) authoritatively first and only retries on genuine single/dual mode
+    /// mismatches so dual-mode accounts never send `close: true`.
     pub fn place_futures_tpsl_confirmed(
         &self,
         req: &LiveTpSlRequest,
         creds: &ExchangeCredentials,
     ) -> Result<Vec<LiveOrderReceipt>, String> {
-        let signed_list =
-            build_signed_futures_tpsl_requests(req, creds, Utc::now().timestamp_millis(), false)?;
-        let base = normalize_pair(&req.symbol).0;
-        let close_side = if req.is_long {
+        let mut effective_req = req.clone();
+        if effective_req.exchange == ExchangeKind::Gate {
+            if let Ok(bal_body) = self.gate_signed_get("/api/v4/futures/usdt/accounts", "", creds) {
+                if let Some(in_dual) = bal_body["in_dual_mode"].as_bool() {
+                    effective_req.dual_mode = in_dual;
+                }
+            }
+        }
+        let signed_list = build_signed_futures_tpsl_requests(
+            &effective_req,
+            creds,
+            Utc::now().timestamp_millis(),
+            false,
+        )?;
+        let base = normalize_pair(&effective_req.symbol).0;
+        let close_side = if effective_req.is_long {
             OrderSide::Sell
         } else {
             OrderSide::Buy
@@ -2607,28 +2644,28 @@ impl ExchangeClient {
             let res = self.execute_signed(&signed);
             let (_, body) = match res {
                 Ok(v) => v,
-                Err(err)
-                    if req.exchange == ExchangeKind::Gate
-                        && (err.contains("auto_size")
-                            || err.contains("AUTO_INVALID")
-                            || err.contains("DUAL")
-                            || err.contains("dual")
-                            || err.contains("close")) =>
-                {
-                    let mut flipped = req.clone();
-                    flipped.dual_mode = !req.dual_mode;
-                    let retry_list = build_signed_futures_tpsl_requests(
-                        &flipped,
-                        creds,
-                        Utc::now().timestamp_millis(),
-                        false,
-                    )?;
-                    let retry_req = retry_list
-                        .into_iter()
-                        .find(|(l, _)| l == &label)
-                        .map(|(_, s)| s)
-                        .ok_or_else(|| err.clone())?;
-                    self.execute_signed(&retry_req)?
+                Err(err) if effective_req.exchange == ExchangeKind::Gate => {
+                    if let Some(target_dual) =
+                        gate_tpsl_mode_mismatch_target(effective_req.dual_mode, &err)
+                    {
+                        let mut flipped = effective_req.clone();
+                        flipped.dual_mode = target_dual;
+                        let retry_list = build_signed_futures_tpsl_requests(
+                            &flipped,
+                            creds,
+                            Utc::now().timestamp_millis(),
+                            false,
+                        )?;
+                        let retry_req = retry_list
+                            .into_iter()
+                            .find(|(l, _)| l == &label)
+                            .map(|(_, s)| s)
+                            .ok_or_else(|| format!("{label}委托失败: {err}"))?;
+                        self.execute_signed(&retry_req)
+                            .map_err(|retry_err| format!("{label}委托失败: {retry_err}"))?
+                    } else {
+                        return Err(format!("{label}委托失败: {err}"));
+                    }
                 }
                 Err(err) => return Err(format!("{label}委托失败: {err}")),
             };
@@ -4420,8 +4457,52 @@ mod tests {
         assert_eq!(gt_signed.len(), 2);
         assert!(gt_signed[0].1.url.ends_with("/api/v4/futures/usdt/price_orders"));
         assert!(gt_signed[0].1.body.contains("\"auto_size\":\"close_long\""));
+        assert!(!gt_signed[0].1.body.contains("\"close\":true"));
         assert!(gt_signed[0].1.body.contains("\"rule\":1"));
         assert!(gt_signed[1].1.body.contains("\"rule\":2"));
+        assert!(!gt_signed[1].1.body.contains("\"close\":true"));
+
+        // Gate.io single-mode TP+SL uses close:true and omits auto_size
+        let mut gt_single_req = gt_req.clone();
+        gt_single_req.dual_mode = false;
+        let gt_single =
+            build_signed_futures_tpsl_requests(&gt_single_req, &gt_creds, 1_700_000_000_000, true)
+                .unwrap();
+        assert!(gt_single[0].1.body.contains("\"close\":true"));
+        assert!(!gt_single[0].1.body.contains("\"auto_size\""));
+
+        // Gate.io mode-mismatch retry classifier:
+        // single -> dual on AUTO_INVALID_PARAM_CLOSE / in dual mode
+        assert_eq!(
+            gate_tpsl_mode_mismatch_target(
+                false,
+                r#"Gate.io API 返回错误 (HTTP 400): {"code":"1018","label":"AUTO_INVALID_PARAM_CLOSE","message":"the value of isclose in dual mode cannot be true"}"#
+            ),
+            Some(true)
+        );
+        // dual -> NEVER flip back to single (close:true) on generic AUTO_INVALID or close errors
+        assert_eq!(
+            gate_tpsl_mode_mismatch_target(
+                true,
+                r#"Gate.io API 返回错误 (HTTP 400): {"label":"AUTO_INVALID_PARAM_PRICE","message":"invalid trigger price"}"#
+            ),
+            None
+        );
+        assert_eq!(
+            gate_tpsl_mode_mismatch_target(
+                true,
+                r#"Gate.io API 返回错误 (HTTP 400): {"label":"AUTO_INVALID_PARAM_ORDER_TYPE","message":"close-long-position already exists"}"#
+            ),
+            None
+        );
+        // dual -> single only when Gate explicitly reports single mode
+        assert_eq!(
+            gate_tpsl_mode_mismatch_target(
+                true,
+                r#"Gate.io API 返回错误 (HTTP 400): {"message":"auto_size is not supported in single mode"}"#
+            ),
+            Some(false)
+        );
 
         // Binance USD-M TP+SL
         let bn_creds = ExchangeCredentials::new("bn_k", "bn_s", None);
