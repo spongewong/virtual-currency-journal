@@ -1310,9 +1310,16 @@ struct Diary {
     status: String,
     editor: Option<Draft>,
     unlocked: bool,
+    live_unlocked: bool,
+    live_password: String,
     password: Option<String>,
     password_needs_focus: bool,
     bad_password: bool,
+    live_change_pw_mode: bool,
+    live_pw_old: String,
+    live_pw_new: String,
+    live_pw_confirm: String,
+    live_pw_msg: Option<(bool, String)>,
     compact: bool,
     compact_popover_rect: Option<egui::Rect>,
     popover_blur_applied: bool,
@@ -1438,6 +1445,11 @@ impl Diary {
             .as_f64()
             .map(|v| (v as f32).clamp(260.0, 780.0))
             .unwrap_or(340.0);
+        let live_password = config["_live_password"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("sponge")
+            .to_owned();
         let alert_notify = config["_alert_notify"].as_bool().unwrap_or(true);
         let trade_direction = config["_trade_direction"]
             .as_str()
@@ -1573,10 +1585,17 @@ impl Diary {
             fear: None,
             status: "正在连接行情…".into(),
             editor: None,
-            unlocked: false,
+            unlocked: true,
+            live_unlocked: false,
+            live_password,
             password: None,
             password_needs_focus: false,
             bad_password: false,
+            live_change_pw_mode: false,
+            live_pw_old: String::new(),
+            live_pw_new: String::new(),
+            live_pw_confirm: String::new(),
+            live_pw_msg: None,
             compact: false,
             compact_popover_rect: None,
             popover_blur_applied: false,
@@ -2337,6 +2356,7 @@ impl Diary {
             next["_chart_period"] = json!(self.chart_period.id());
             next["_chart_log_scale"] = json!(self.chart_log_scale);
             next["_live_chart_height"] = json!(self.live_chart_height.round());
+            next["_live_password"] = json!(self.live_password);
             next["_chart_ema_layers"] = json!(self.ema_layers.to_array());
             next["_alert_notify"] = json!(self.alert_notify);
             next["_trade_direction"] = json!(self.trade_direction.id());
@@ -3299,13 +3319,7 @@ impl Diary {
             )
             .clicked()
         {
-            if self.unlocked {
-                self.unlocked = false;
-            } else {
-                self.password = Some(String::new());
-                self.password_needs_focus = true;
-                self.bad_password = false;
-            }
+            self.unlocked = !self.unlocked;
         }
 
         if self.unlocked {
@@ -3397,7 +3411,7 @@ impl Diary {
             );
             canvas.text_at(
                 egui::pos2(c1.left() + 14.0, c1.top() + 80.0),
-                "输入密码后查看资产分布与估值",
+                "已隐藏资产估值，点击右上角「查看」显示",
                 10.0,
                 MUTED,
             );
@@ -5891,10 +5905,18 @@ impl Diary {
                 resp = resp.on_hover_text(tip);
             }
             if resp.clicked() {
-                self.dashboard_tab = tab;
-                if tab == DashboardTab::Live && !self.chart_asset.is_empty() {
-                    let sym = self.chart_asset.clone();
-                    self.paper_ui.sync_symbol_from_chart(&sym);
+                if tab == DashboardTab::Live && !self.live_unlocked {
+                    self.password = Some(String::new());
+                    self.password_needs_focus = true;
+                    self.bad_password = false;
+                    self.live_change_pw_mode = false;
+                    self.live_pw_msg = None;
+                } else {
+                    self.dashboard_tab = tab;
+                    if tab == DashboardTab::Live && !self.chart_asset.is_empty() {
+                        let sym = self.chart_asset.clone();
+                        self.paper_ui.sync_symbol_from_chart(&sym);
+                    }
                 }
             }
             if active {
@@ -5902,12 +5924,7 @@ impl Diary {
                     canvas.pos(19.5, y + 7.5),
                     Vec2::new(2.8, ROW_HEIGHT - 15.0),
                 );
-                let accent = if tab == DashboardTab::Live {
-                    ACCENT_AMBER
-                } else {
-                    ACCENT_LAVENDER
-                };
-                canvas.painter.rect_filled(bar, 2.0, accent);
+                canvas.painter.rect_filled(bar, 2.0, ACCENT_LAVENDER);
             }
             if tab == DashboardTab::Paper {
                 let dot_color = if paper_status.breaker_tripped {
@@ -5932,7 +5949,7 @@ impl Diary {
                 canvas.painter.circle_filled(
                     egui::pos2(btn_rect.right() - 8.5, btn_rect.center().y),
                     3.0,
-                    ACCENT_AMBER,
+                    ACCENT_LAVENDER,
                 );
             }
         }
@@ -6127,6 +6144,16 @@ impl Diary {
                             Some(paper_ui::PaperUiAction::SyncLiveChart(sym)) => {
                                 self.select_chart_asset(&sym);
                                 self.sync_market_assets();
+                            }
+                            Some(paper_ui::PaperUiAction::OpenChangeLivePassword) => {
+                                self.password = Some(String::new());
+                                self.live_change_pw_mode = true;
+                                self.live_pw_old.clear();
+                                self.live_pw_new.clear();
+                                self.live_pw_confirm.clear();
+                                self.live_pw_msg = None;
+                                self.bad_password = false;
+                                self.password_needs_focus = true;
                             }
                             None => {}
                         }
@@ -9804,46 +9831,182 @@ impl Diary {
         };
         let mut enter = false;
         let needs_focus = std::mem::take(&mut self.password_needs_focus);
+        let is_change_mode = self.live_change_pw_mode;
+        let title = if is_change_mode {
+            "修改实盘交易密码"
+        } else {
+            "进入实盘交易"
+        };
+        let primary_label = if is_change_mode { "保存新密码" } else { "解锁进入" };
+        let is_default_pw = self.live_password == "sponge";
+        let live_already_unlocked = self.live_unlocked;
+        let mut switch_to_change = false;
+        let mut switch_to_unlock = false;
+
         let action = Self::popup(
             &self.glass,
             ctx,
             "password modal",
-            "查看总市值",
+            title,
             "取消",
-            "确认",
+            primary_label,
             |ui| {
-                ui.label("请输入密码");
-                let input = ui.add(
-                    egui::TextEdit::singleline(&mut password)
-                        .id(egui::Id::new("total password input"))
-                        .password(true)
-                        .desired_width(155.0),
-                );
-                if needs_focus {
-                    input.request_focus();
+                if !is_change_mode {
+                    let hint = if is_default_pw {
+                        "请输入实盘交易密码（默认：sponge）"
+                    } else {
+                        "请输入实盘交易密码"
+                    };
+                    ui.label(hint);
+                    let input = ui.add(
+                        egui::TextEdit::singleline(&mut password)
+                            .id(egui::Id::new("live password input"))
+                            .password(true)
+                            .desired_width(210.0),
+                    );
+                    if needs_focus {
+                        input.request_focus();
+                    }
+                    if self.bad_password {
+                        ui.colored_label(ALERT, "密码错误");
+                    }
+                    if let Some((ok, ref msg)) = self.live_pw_msg {
+                        ui.colored_label(if ok { GAIN } else { ALERT }, msg);
+                    }
+                    ui.add_space(4.0);
+                    if ui
+                        .small_button(RichText::new("修改密码").color(ACCENT_LAVENDER))
+                        .clicked()
+                    {
+                        switch_to_change = true;
+                    }
+                    enter = (input.has_focus() || input.lost_focus())
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                } else {
+                    ui.label(if is_default_pw {
+                        "当前密码（默认：sponge）"
+                    } else {
+                        "当前密码"
+                    });
+                    let old_in = ui.add(
+                        egui::TextEdit::singleline(&mut self.live_pw_old)
+                            .id(egui::Id::new("live pw old"))
+                            .password(true)
+                            .desired_width(210.0),
+                    );
+                    if needs_focus {
+                        old_in.request_focus();
+                    }
+                    ui.label("新密码");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.live_pw_new)
+                            .id(egui::Id::new("live pw new"))
+                            .password(true)
+                            .desired_width(210.0),
+                    );
+                    ui.label("确认新密码");
+                    let cfm_in = ui.add(
+                        egui::TextEdit::singleline(&mut self.live_pw_confirm)
+                            .id(egui::Id::new("live pw confirm"))
+                            .password(true)
+                            .desired_width(210.0),
+                    );
+                    if let Some((ok, ref msg)) = self.live_pw_msg {
+                        ui.colored_label(if ok { GAIN } else { ALERT }, msg);
+                    }
+                    if !live_already_unlocked {
+                        ui.add_space(4.0);
+                        if ui
+                            .small_button(RichText::new("返回输入密码").color(ACCENT_LAVENDER))
+                            .clicked()
+                        {
+                            switch_to_unlock = true;
+                        }
+                    }
+                    enter = (cfm_in.has_focus() || cfm_in.lost_focus())
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 }
-                if self.bad_password {
-                    ui.colored_label(ALERT, "密码错误");
-                }
-                enter = (input.has_focus() || input.lost_focus())
-                    && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 true
             },
         );
         if action == PopupAction::Dismiss {
+            self.live_change_pw_mode = false;
+            self.live_pw_old.clear();
+            self.live_pw_new.clear();
+            self.live_pw_confirm.clear();
+            self.live_pw_msg = None;
+            return;
+        }
+        if switch_to_change {
+            self.live_change_pw_mode = true;
+            self.live_pw_old.clear();
+            self.live_pw_new.clear();
+            self.live_pw_confirm.clear();
+            self.live_pw_msg = None;
+            self.bad_password = false;
+            self.password_needs_focus = true;
+            self.password = Some(password);
+            return;
+        }
+        if switch_to_unlock {
+            self.live_change_pw_mode = false;
+            self.live_pw_msg = None;
+            self.bad_password = false;
+            self.password_needs_focus = true;
+            self.password = Some(String::new());
             return;
         }
         let submit = action == PopupAction::Primary || enter;
-        if submit && password == "123" {
-            self.unlocked = true;
-            return;
+        if !is_change_mode {
+            if submit && password == self.live_password {
+                self.live_unlocked = true;
+                self.dashboard_tab = DashboardTab::Live;
+                if !self.chart_asset.is_empty() {
+                    let sym = self.chart_asset.clone();
+                    self.paper_ui.sync_symbol_from_chart(&sym);
+                }
+                self.live_pw_msg = None;
+                return;
+            }
+            if submit {
+                self.bad_password = true;
+                self.password_needs_focus = true;
+                password.clear();
+            }
+            self.password = Some(password);
+        } else {
+            if submit {
+                if self.live_pw_old != self.live_password {
+                    self.live_pw_msg = Some((false, "当前密码错误".into()));
+                    self.live_pw_old.clear();
+                    self.password_needs_focus = true;
+                } else if self.live_pw_new.trim().is_empty() {
+                    self.live_pw_msg = Some((false, "新密码不能为空".into()));
+                } else if self.live_pw_new != self.live_pw_confirm {
+                    self.live_pw_msg = Some((false, "两次输入的新密码不一致".into()));
+                    self.live_pw_confirm.clear();
+                } else {
+                    self.live_password = self.live_pw_new.clone();
+                    self.save_chart_preferences();
+                    self.live_pw_old.clear();
+                    self.live_pw_new.clear();
+                    self.live_pw_confirm.clear();
+                    self.live_change_pw_mode = false;
+                    self.live_pw_msg = None;
+                    self.notice = Some("实盘交易密码已更新".into());
+                    if !self.live_unlocked {
+                        self.live_unlocked = true;
+                        self.dashboard_tab = DashboardTab::Live;
+                        if !self.chart_asset.is_empty() {
+                            let sym = self.chart_asset.clone();
+                            self.paper_ui.sync_symbol_from_chart(&sym);
+                        }
+                    }
+                    return;
+                }
+            }
+            self.password = Some(password);
         }
-        if submit {
-            self.bad_password = true;
-            self.password_needs_focus = true;
-            password.clear();
-        }
-        self.password = Some(password);
     }
 }
 

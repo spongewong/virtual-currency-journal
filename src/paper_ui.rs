@@ -35,6 +35,8 @@ const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(67, 64, 76, 92);
 const INK: Color32 = Color32::from_rgb(248, 247, 255);
 const DIM: Color32 = Color32::from_rgb(176, 172, 202);
 const MUTED: Color32 = Color32::from_rgb(126, 122, 154);
+const PRIMARY_FILL: Color32 = Color32::from_rgba_premultiplied(58, 45, 103, 224);
+const PRIMARY_STROKE: Color32 = Color32::from_rgba_premultiplied(89, 76, 163, 165);
 const ACCENT_VIOLET: Color32 = Color32::from_rgb(138, 118, 252);
 const ACCENT_LAVENDER: Color32 = Color32::from_rgb(192, 174, 255);
 const ACCENT_CYAN: Color32 = Color32::from_rgb(98, 200, 245);
@@ -79,6 +81,7 @@ pub struct PaperNotification {
 pub enum PaperUiAction {
     OpenChart(String),
     SyncLiveChart(String),
+    OpenChangeLivePassword,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -2296,17 +2299,27 @@ impl PaperSentinelPanel {
                 }
 
                 // Clear Mode Badge matching the active sidebar tab (模拟交易 vs 实盘交易)
-                let (badge_txt, badge_bg, badge_fg) = match (self.account_mode, self.live_market_kind) {
-                    (AccountMode::Paper, _) => ("模拟盘", ACCENT_VIOLET, Color32::WHITE),
-                    (AccountMode::Live, MarketKind::Spot) => {
-                        ("实盘现货 · 真实资金", LIVE_ORANGE, Color32::WHITE)
-                    }
-                    (AccountMode::Live, MarketKind::Perpetual) => {
-                        ("实盘永续合约 · 真实资金", LIVE_ORANGE, Color32::WHITE)
-                    }
-                };
+                let (badge_txt, badge_bg, badge_stroke, badge_fg) =
+                    match (self.account_mode, self.live_market_kind) {
+                        (AccountMode::Paper, _) => {
+                            ("模拟盘", ACCENT_VIOLET, Stroke::NONE, Color32::WHITE)
+                        }
+                        (AccountMode::Live, MarketKind::Spot) => (
+                            "实盘现货 · 真实资金",
+                            PRIMARY_FILL,
+                            Stroke::new(1.0_f32, PRIMARY_STROKE),
+                            INK,
+                        ),
+                        (AccountMode::Live, MarketKind::Perpetual) => (
+                            "实盘永续合约 · 真实资金",
+                            PRIMARY_FILL,
+                            Stroke::new(1.0_f32, PRIMARY_STROKE),
+                            INK,
+                        ),
+                    };
                 Frame::new()
                     .fill(badge_bg)
+                    .stroke(badge_stroke)
                     .corner_radius(6.0)
                     .inner_margin(egui::Margin::symmetric(8, 3))
                     .show(ui, |ui| {
@@ -2346,6 +2359,15 @@ impl PaperSentinelPanel {
                         .clicked()
                     {
                         self.show_more_drawer = !self.show_more_drawer;
+                    }
+
+                    if self.account_mode == AccountMode::Live
+                        && ui
+                            .small_button(RichText::new("改实盘密码").color(ACCENT_LAVENDER))
+                            .on_hover_text("修改进入实盘交易时的访问密码")
+                            .clicked()
+                    {
+                        action = Some(PaperUiAction::OpenChangeLivePassword);
                     }
 
                     if ui
@@ -3221,8 +3243,8 @@ impl PaperSentinelPanel {
 
         // Warning banner clearly distinguishing real money API mode
         Frame::new()
-            .fill(Color32::from_rgba_premultiplied(54, 24, 14, 185))
-            .stroke(Stroke::new(1.0_f32, LIVE_ORANGE))
+            .fill(Color32::from_rgba_premultiplied(36, 28, 66, 200))
+            .stroke(Stroke::new(1.0_f32, PRIMARY_STROKE))
             .corner_radius(8.0)
             .inner_margin(egui::Margin::symmetric(8, 5))
             .show(ui, |ui| {
@@ -3236,7 +3258,7 @@ impl PaperSentinelPanel {
                         ))
                         .size(11.5)
                         .strong()
-                        .color(LIVE_ORANGE),
+                        .color(ACCENT_LAVENDER),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let btn_lbl = if self.balance_busy {
@@ -3269,23 +3291,19 @@ impl PaperSentinelPanel {
                         (MarketKind::Perpetual, "永续合约 (USDT本位)"),
                     ] {
                         let active = self.live_market_kind == mk;
-                        let fill = if active {
-                            if mk == MarketKind::Perpetual {
-                                LIVE_ORANGE
-                            } else {
-                                Color32::from_rgba_premultiplied(64, 58, 92, 235)
-                            }
+                        let (fill, stroke) = if active {
+                            (PRIMARY_FILL, Stroke::new(1.0_f32, PRIMARY_STROKE))
                         } else {
-                            Color32::TRANSPARENT
+                            (Color32::TRANSPARENT, Stroke::NONE)
                         };
                         let btn = egui::Button::new(
                             RichText::new(label)
                                 .size(12.0)
                                 .strong()
-                                .color(if active { Color32::WHITE } else { MUTED }),
+                                .color(if active { INK } else { MUTED }),
                         )
                         .fill(fill)
-                        .stroke(Stroke::NONE)
+                        .stroke(stroke)
                         .corner_radius(6.0);
                         if ui.add_sized(Vec2::new(half, 26.0), btn).clicked() && !active {
                             self.live_market_kind = mk;
