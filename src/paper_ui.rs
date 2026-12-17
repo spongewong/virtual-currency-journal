@@ -299,7 +299,10 @@ enum BookMsg {
         market_kind: MarketKind,
         book: OrderBook,
     },
-    Failed,
+    Failed {
+        route: (ExchangeKind, MarketKind, String),
+        missing: bool,
+    },
 }
 
 enum ChartMsg {
@@ -403,6 +406,7 @@ pub struct PaperSentinelPanel {
     orderbook_symbol: String,
     orderbook_exchange: ExchangeKind,
     orderbook_market_kind: MarketKind,
+    missing_instrument: Option<(ExchangeKind, MarketKind, String)>,
     orderbook_busy: bool,
     orderbook_rx: Option<mpsc::Receiver<BookMsg>>,
     last_book_fetch: Instant,
@@ -565,6 +569,7 @@ impl Default for PaperSentinelPanel {
             orderbook_symbol: String::new(),
             orderbook_exchange: prefs.exchange,
             orderbook_market_kind: MarketKind::Spot,
+            missing_instrument: None,
             orderbook_busy: false,
             orderbook_rx: None,
             last_book_fetch: Instant::now() - Duration::from_secs(60),
@@ -925,12 +930,18 @@ impl PaperSentinelPanel {
                             && market_kind == expected_mkt
                             && (self.account_mode != AccountMode::Live || book.exchange == exchange)
                         {
+                            if self.account_mode == AccountMode::Live {
+                                self.missing_instrument = None;
+                            }
                             self.orderbook = Some(book);
                         }
                     }
-                    Ok(BookMsg::Failed) => {
-                        if self.account_mode == AccountMode::Live {
+                    Ok(BookMsg::Failed { route, missing }) => {
+                        if self.account_mode == AccountMode::Live && self.current_balance_route() == route {
                             self.orderbook = None;
+                            if missing {
+                                self.missing_instrument = Some(route);
+                            }
                         }
                         self.orderbook_busy = false;
                     }
@@ -1208,6 +1219,16 @@ impl PaperSentinelPanel {
         notifications
     }
 
+    pub fn mark_missing_instrument(&mut self) {
+        self.missing_instrument = Some(self.current_balance_route());
+        self.orderbook = None;
+    }
+
+    fn instrument_missing(&self) -> bool {
+        self.account_mode == AccountMode::Live
+            && self.missing_instrument.as_ref().is_some_and(|r| *r == self.current_balance_route())
+    }
+
     fn maybe_fetch_orderbook(&mut self, manual_proxy: Option<String>) {
         let sym = normalize_pair(&self.order_symbol).0;
         if !is_valid_base_symbol(&sym) || self.orderbook_busy {
@@ -1226,7 +1247,7 @@ impl PaperSentinelPanel {
             self.orderbook_symbol.clone_from(&sym);
             self.orderbook_exchange = self.order_exchange;
             self.orderbook_market_kind = mkt;
-        } else if self.last_book_fetch.elapsed() < Duration::from_secs(3) {
+        } else if self.last_book_fetch.elapsed() < Duration::from_secs(if self.instrument_missing() { 60 } else { 3 }) {
             return;
         }
         self.orderbook_busy = true;
@@ -1251,8 +1272,11 @@ impl PaperSentinelPanel {
                         book,
                     });
                 }
-                Err(_) => {
-                    let _ = tx.send(BookMsg::Failed);
+                Err(error) => {
+                    let _ = tx.send(BookMsg::Failed {
+                        route: (ex, mkt, sym),
+                        missing: live && error == virtual_diary::exchange::MISSING_INSTRUMENT,
+                    });
                 }
             }
         });
@@ -1478,6 +1502,9 @@ impl PaperSentinelPanel {
     fn prepare_live_order(&mut self, side: OrderSide, live_price: f64, reduce_only: bool) {
         let ex = self.order_exchange;
         let mkt = self.live_market_kind;
+        if self.instrument_missing() {
+            return;
+        }
         if !self.exchange_keys.is_configured(ex) {
             self.feedback = Some((
                 false,
@@ -1714,11 +1741,19 @@ impl PaperSentinelPanel {
             return;
         }
         let ex = pending.req.exchange;
+        let symbol = normalize_pair(&pending.req.symbol).0;
+        if ex != self.order_exchange || pending.req.market_kind != self.live_market_kind
+            || self.missing_instrument.as_ref() == Some(&(ex, pending.req.market_kind, symbol.clone()))
+            || (!pending.req.reduce_only && symbol != self.current_symbol())
+        {
+            self.pending_live_confirm = None;
+            self.feedback = Some((false, "当前交易对不存在或已切换，请重新确认。".into()));
+            return;
+        }
         if pending.req.market_kind == MarketKind::Perpetual
             && pending.req.side == OrderSide::Sell
             && !pending.req.reduce_only
         {
-            let symbol = normalize_pair(&pending.req.symbol).0;
             if let Some(reason) = self.funding_watch.state(ex, &symbol).restriction() {
                 self.pending_live_confirm = None;
                 self.feedback = Some((false, format!("{symbol} · {reason}")));
@@ -1801,7 +1836,7 @@ impl PaperSentinelPanel {
                 Err(e) => {
                     let _ = tx.send(OrderExecMsg::Done {
                         ok: false,
-                        message: e,
+                        message: format!("{symbol}/USDT · {e}"),
                         switch_tab: None,
                         notification: None,
                         live_receipt: None,
@@ -2302,7 +2337,7 @@ impl PaperSentinelPanel {
         let mut action = None;
 
         let base_sym = normalize_pair(&self.order_symbol).0;
-        let quote_opt = quotes.get(&base_sym);
+        let quote_opt = quotes.get(&base_sym).filter(|_| !self.instrument_missing());
         let live_price = quote_opt
             .map(|q| q.price)
             .filter(|p| p.is_finite() && *p > 0.0)
@@ -2633,12 +2668,14 @@ impl PaperSentinelPanel {
                 } else {
                     SHORT_RED
                 };
-                ui.label(
-                    RichText::new(format!("{change_pct:+.2}%"))
-                        .size(12.0)
-                        .strong()
-                        .color(chg_col),
-                );
+                if !self.instrument_missing() {
+                    ui.label(
+                        RichText::new(format!("{change_pct:+.2}%"))
+                            .size(12.0)
+                            .strong()
+                            .color(chg_col),
+                    );
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let more_lbl = if self.show_more_drawer {
@@ -3757,6 +3794,19 @@ impl PaperSentinelPanel {
             }
         });
 
+        let missing = self.instrument_missing();
+        if missing {
+            if self.pending_live_confirm.as_ref().is_some_and(|p| normalize_pair(&p.req.symbol).0 == base_sym) {
+                self.pending_live_confirm = None;
+            }
+            ui.label(
+                RichText::new(format!(
+                    "{} 没有 {base_sym}/USDT {}，请切换币种或交易所。",
+                    self.order_exchange.label(), self.live_market_kind.label()
+                )).size(12.0).strong().color(LIVE_ORANGE),
+            );
+        }
+
         // Keep the final field mounted until Save, even when the first character makes
         // the credentials look complete. Otherwise lost_focus never saves that field.
         if !self.exchange_keys.is_configured(ex) {
@@ -3917,7 +3967,7 @@ impl PaperSentinelPanel {
                     .unwrap_or_else(|| "—".to_owned()),
                 DIM,
             );
-            if ex != ExchangeKind::Binance {
+            if ex != ExchangeKind::Binance && !missing {
                 let ct = matched_bal.map(|b| b.contract_spec.ct_val).unwrap_or(0.01);
                 ui.label(
                     RichText::new(format!(
@@ -4053,7 +4103,7 @@ impl PaperSentinelPanel {
             },
             green_sub,
             LONG_GREEN,
-            !self.order_busy,
+            !missing && !self.order_busy,
         ) {
             self.prepare_live_order(green_side, live_price, reduce_only);
         }
@@ -4074,7 +4124,7 @@ impl PaperSentinelPanel {
             },
             restriction.unwrap_or(red_sub),
             SHORT_RED,
-            !self.order_busy && restriction.is_none(),
+            !missing && !self.order_busy && restriction.is_none(),
         ) {
             self.prepare_live_order(red_side, live_price, reduce_only);
         }
@@ -4316,8 +4366,12 @@ impl PaperSentinelPanel {
         ui.vertical_centered(|ui| {
             ui.label(RichText::new(&display_px).size(18.5).strong().color(if live { INK } else { mid_col }));
             if live {
-                let label = if book.is_some() { "买卖中间价" } else { "等待本所盘口" };
-                ui.label(RichText::new(label).size(10.5).color(MUTED));
+                if self.instrument_missing() {
+                    ui.label(RichText::new("当前市场无此交易对").size(11.0).color(LIVE_ORANGE));
+                } else {
+                    let label = if book.is_some() { "买卖中间价" } else { "等待本所盘口" };
+                    ui.label(RichText::new(label).size(10.5).color(MUTED));
+                }
             } else if let Some(b) = book {
                 if let (Some(bid), Some(ask)) = (b.best_bid(), b.best_ask()) {
                     ui.label(

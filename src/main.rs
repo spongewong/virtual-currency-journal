@@ -1860,6 +1860,7 @@ impl Diary {
             }
             Event::Chart {
                 revision,
+                missing,
                 requested,
                 source,
                 asset,
@@ -1868,6 +1869,17 @@ impl Diary {
             } if lock_mut(&self.selection).accepts_chart(&asset, &requested, revision) =>
             {
                 self.chart_feed_error = error;
+                if missing {
+                    self.chart.mark_missing();
+                    self.chart_plan_cache_key = None;
+                    self.chart_plan_cache = None;
+                    if lock_mut(&self.selection).live_chart == Some(self.paper_ui.live_chart_route())
+                        && self.paper_ui.current_symbol() == asset
+                    {
+                        self.paper_ui.mark_missing_instrument();
+                    }
+                    return;
+                }
                 let cache = self.dashboard_tab != DashboardTab::Live && candles.len() >= 20;
                 self.chart.update(source.clone(), candles);
                 if cache {

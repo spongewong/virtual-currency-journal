@@ -565,6 +565,7 @@ pub struct Chart {
     pan_offset: usize,
     pan_accum_px: f32,
     failed: bool,
+    instrument_missing: bool,
     updated_at: Option<std::time::Instant>,
 }
 
@@ -590,6 +591,7 @@ impl Default for Chart {
             pan_offset: 0,
             pan_accum_px: 0.0,
             failed: false,
+            instrument_missing: false,
             updated_at: None,
         }
     }
@@ -704,10 +706,18 @@ impl Chart {
         self.pan_offset = 0;
         self.pan_accum_px = 0.0;
         self.failed = false;
+        self.instrument_missing = false;
         self.updated_at = None;
     }
 
+    pub fn mark_missing(&mut self) {
+        self.clear();
+        self.failed = true;
+        self.instrument_missing = true;
+    }
+
     pub fn update(&mut self, source: String, candles: Vec<Candle>) {
+        self.instrument_missing = false;
         self.failed = candles.is_empty();
         if self.failed {
             return;
@@ -1019,6 +1029,8 @@ impl Chart {
                 125.0,
                 if empty {
                     "请选择或输入币种"
+                } else if self.instrument_missing {
+                    "当前市场没有该交易对，请切换币种或交易所"
                 } else if self.failed {
                     "暂无该币种 K 线，正在重试"
                 } else {

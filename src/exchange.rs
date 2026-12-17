@@ -1189,6 +1189,49 @@ pub fn live_execution_unlocked() -> bool {
         .unwrap_or(false)
 }
 
+/// Only explicit exchange responses qualify. An empty book, timeout or rejected
+/// key cannot establish whether an instrument exists.
+pub const MISSING_INSTRUMENT: &str = "交易对不存在";
+
+fn missing_instrument(body: &Value) -> bool {
+    matches!(parse_i64(&body["code"]), Some(51001 | -1121))
+        || matches!(body["label"].as_str(), Some("CONTRACT_NOT_FOUND" | "INVALID_CURRENCY" | "INVALID_CURRENCY_PAIR"))
+}
+
+pub fn market_json(response: Result<ureq::Response, ureq::Error>) -> Result<Value, String> {
+    let (resp, status) = match response {
+        Ok(resp) => (resp, None),
+        Err(ureq::Error::Status(code, resp)) => (resp, Some(code)),
+        Err(ureq::Error::Transport(e)) => return Err(format!("网络错误 {:?}，请检查代理", e.kind())),
+    };
+    let value = resp.into_json::<Value>();
+    if value.as_ref().is_ok_and(missing_instrument) {
+        return Err(MISSING_INSTRUMENT.into());
+    }
+    if let Some(code) = status {
+        return Err(format!("HTTP {code}"));
+    }
+    value.map_err(|_| "响应解析失败".into())
+}
+
+fn okx_error_hint(body: &Value) -> Option<&'static str> {
+    let detail = body.get("data").and_then(|d| d.get(0)).and_then(|row| parse_i64(&row["sCode"]));
+    match detail.filter(|code| *code != 0).or_else(|| parse_i64(&body["code"])) {
+        Some(50123) => Some("OKX 50123 · 当前 API Key 无权交易该币种。请在 OKX 核对该密钥的交易权限及账户可交易范围。"),
+        Some(51001) => Some("OKX 51001 · 当前市场不存在该交易对，请切换币种或交易所。"),
+        _ => None,
+    }
+}
+
+fn binance_depth(depth: usize) -> usize {
+    match depth {
+        0..=5 => 5,
+        6..=10 => 10,
+        11..=20 => 20,
+        _ => 50,
+    }
+}
+
 /// Unified HTTP client for Gate.io, Binance, and OKX market data and controlled order dispatch.
 pub struct ExchangeClient {
     agent: ureq::Agent,
@@ -1202,15 +1245,12 @@ impl ExchangeClient {
     }
 
     fn get_json(&self, url: &str) -> Result<Value, String> {
-        let resp = self
-            .agent
-            .get(url)
-            .set("Accept", "application/json")
-            .set("User-Agent", "virtual-diary/2.22")
-            .call()
-            .map_err(|e| format!("HTTP 请求失败 ({url}): {e}"))?;
-        resp.into_json::<Value>()
-            .map_err(|e| format!("JSON 解析失败 ({url}): {e}"))
+        market_json(
+            self.agent.get(url)
+                .set("Accept", "application/json")
+                .set("User-Agent", "virtual-diary/2.22")
+                .call(),
+        )
     }
 
     /// Fetches normalized K-lines from the requested exchange.
@@ -1412,6 +1452,7 @@ impl ExchangeClient {
             let url = format!("{host}/api/v3/depth?symbol={pair}&limit={depth}");
             match self.get_json(&url) {
                 Ok(val) => return parse_binance_book(&val, symbol),
+                Err(e) if e == MISSING_INSTRUMENT => return Err(e),
                 Err(e) => last_err = e,
             }
         }
@@ -1420,9 +1461,12 @@ impl ExchangeClient {
 
     fn fetch_binance_futures_book(&self, symbol: &str, depth: usize) -> Result<OrderBook, String> {
         let pair = format_perpetual_symbol(ExchangeKind::Binance, symbol);
-        let url = format!("{BINANCE_FUTURES_HOST}/fapi/v1/depth?symbol={pair}&limit={depth}");
-        let val = self.get_json(&url)?;
-        parse_binance_book(&val, symbol)
+        let limit = binance_depth(depth);
+        let url = format!("{BINANCE_FUTURES_HOST}/fapi/v1/depth?symbol={pair}&limit={limit}");
+        let mut book = parse_binance_book(&self.get_json(&url)?, symbol)?;
+        book.bids.truncate(depth);
+        book.asks.truncate(depth);
+        Ok(book)
     }
 
     fn fetch_okx_book(&self, symbol: &str, depth: usize) -> Result<OrderBook, String> {
@@ -1432,6 +1476,7 @@ impl ExchangeClient {
             let url = format!("{host}/api/v5/market/books?instId={pair}&sz={depth}");
             match self.get_json(&url) {
                 Ok(val) => return parse_okx_book(&val, symbol),
+                Err(e) if e == MISSING_INSTRUMENT => return Err(e),
                 Err(e) => last_err = e,
             }
         }
@@ -1445,6 +1490,7 @@ impl ExchangeClient {
             let url = format!("{host}/api/v5/market/books?instId={pair}&sz={depth}");
             match self.get_json(&url) {
                 Ok(val) => return parse_okx_book(&val, symbol),
+                Err(e) if e == MISSING_INSTRUMENT => return Err(e),
                 Err(e) => last_err = e,
             }
         }
@@ -2151,10 +2197,20 @@ impl ExchangeClient {
             Ok(resp) => {
                 let status = resp.status();
                 let body = resp.into_json::<Value>().unwrap_or_else(|_| json!({}));
+                if signed.exchange == ExchangeKind::Okx {
+                    if let Some(hint) = okx_error_hint(&body) {
+                        return Err(hint.into());
+                    }
+                }
                 Ok((status, body))
             }
             Err(ureq::Error::Status(code, resp)) => {
                 let text = resp.into_string().unwrap_or_default();
+                if signed.exchange == ExchangeKind::Okx {
+                    if let Some(hint) = serde_json::from_str(&text).ok().as_ref().and_then(okx_error_hint) {
+                        return Err(hint.into());
+                    }
+                }
                 let short: String = text.chars().take(240).collect();
                 if signed.exchange == ExchangeKind::Binance {
                     let error = serde_json::from_str::<Value>(&text).unwrap_or_default();
@@ -4686,6 +4742,22 @@ mod tests {
         assert!(gt_signed.body.contains("\"contract\":\"SOL_USDT\""));
         assert!(gt_signed.body.contains("\"size\":-12"));
         assert!(gt_signed.body.contains("\"price\":\"0\""));
+    }
+
+    #[test]
+    fn missing_instruments_are_distinct_from_permission_and_depth_errors() {
+        for body in [json!({"code":"51001","data":[]}), json!({"code":-1121}),
+                     json!({"label":"CONTRACT_NOT_FOUND"}), json!({"label":"INVALID_CURRENCY"})] {
+            assert!(missing_instrument(&body));
+        }
+        for body in [json!({"code":"50123"}), json!({"code":"1","data":[{"sCode":"50123"}]})] {
+            assert!(!missing_instrument(&body));
+            assert!(okx_error_hint(&body).unwrap().contains("无权交易"));
+        }
+        assert!(!missing_instrument(&json!({"code":"0","data":[]})));
+        assert!(!missing_instrument(&json!({"code":-4021})));
+        assert_eq!(binance_depth(12), 20);
+        assert_eq!(binance_depth(20), 20);
     }
 
     #[test]

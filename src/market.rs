@@ -10,7 +10,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use virtual_diary::exchange::{ExchangeKind, MarketKind};
+use virtual_diary::exchange::{market_json, ExchangeKind, MarketKind, MISSING_INSTRUMENT};
 
 #[derive(Clone, Debug)]
 pub struct Quote {
@@ -115,6 +115,7 @@ pub enum Event {
     },
     Chart {
         revision: u64,
+        missing: bool,
         requested: String,
         error: Option<String>,
         source: String,
@@ -1006,17 +1007,10 @@ impl CandleHttp<'_> {
             req = req.query(key, val);
         }
         // Never expose URLs, proxy credentials or raw response bodies in the UI.
-        let result = req
-            .call()
-            .map_err(|err| match err {
-                ureq::Error::Status(code, _) => format!("HTTP {code}"),
-                ureq::Error::Transport(e) => format!("网络错误 {:?}，请检查代理", e.kind()),
-            })
-            .and_then(|resp| {
-                resp.into_json::<Value>()
-                    .map_err(|_| "响应解析失败".to_owned())
-            });
-        match result {
+        if self.kind.is_some() && self.error.as_deref() == Some(MISSING_INSTRUMENT) {
+            return None;
+        }
+        match market_json(req.call()) {
             Ok(value) => Some(value),
             Err(reason) => {
                 self.error = Some(reason);
@@ -2199,8 +2193,11 @@ pub fn start(
                         None if feed.source.is_empty() => key.0.clone(),
                         None => feed.source.clone(),
                     };
+                    let missing = live && !received && http.error.as_deref() == Some(MISSING_INSTRUMENT);
                     let error = if received || !live {
                         None
+                    } else if missing {
+                        Some(format!("{source} · {}/USDT 交易对不存在", key.1))
                     } else {
                         let reason = http.error.as_deref().unwrap_or("行情未更新");
                         let detail = format!("{source} · {reason}，正在重试");
@@ -2216,6 +2213,8 @@ pub fn start(
                     };
                     next = if received {
                         started + CHART_REFRESH
+                    } else if missing {
+                        Instant::now() + Duration::from_secs(60)
                     } else {
                         Instant::now() + Duration::from_secs(3)
                     };
@@ -2225,6 +2224,7 @@ pub fn start(
                         &ctx,
                         Event::Chart {
                             revision: key.2,
+                            missing,
                             requested: key.0,
                             error,
                             source,
@@ -2251,6 +2251,29 @@ pub fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Requires live public market endpoints"]
+    fn public_instrument_errors_and_depth() {
+        use virtual_diary::exchange::ExchangeClient;
+        let agent = virtual_diary::build_http_agent(10, None);
+        let kind = MarketKind::Perpetual;
+        let mut http = CandleHttp { agent: &agent, kind: Some(kind), error: None };
+        let client = ExchangeClient::new(None);
+        let bad = "ZZZQQW";
+        for ex in [ExchangeKind::Okx, ExchangeKind::Gate, ExchangeKind::Binance] {
+            let market = if ex == ExchangeKind::Gate { "Gate" } else { ex.label() };
+            let bars = chart_window(&mut http, market, bad, Period::FourHours, 10, 1, 1);
+            assert!(bars.is_empty());
+            assert_eq!(http.error.as_deref(), Some(MISSING_INSTRUMENT), "{market}");
+            assert_eq!(client.fetch_order_book_for_market(ex, kind, bad, 12).unwrap_err(), MISSING_INSTRUMENT);
+            let bars = chart_window(&mut http, market, "BTC", Period::FourHours, 10, 1, 1);
+            assert!(!bars.is_empty(), "{market} {:?}", http.error);
+            let book = client.fetch_order_book_for_market(ex, kind, "BTC", 12).unwrap();
+            assert!(book.best_bid().is_some() && book.best_ask().is_some());
+            assert!(book.bids.len() <= 12 && book.asks.len() <= 12);
+        }
+    }
 
     #[test]
     fn live_route_is_independent_of_quotes_and_invalidates_old_requests() {

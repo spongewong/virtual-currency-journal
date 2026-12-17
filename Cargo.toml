@@ -1,6 +1,6 @@
 [package]
 name = "virtual-diary"
-version = "2.22.4"
+version = "2.22.5"
 edition = "2021"
 default-run = "virtual-diary"
 
