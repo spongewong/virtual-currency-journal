@@ -10,8 +10,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use virtual_diary::exchange::{
-    build_signed_order_request, normalize_pair, ContractSpec, ExchangeClient, ExchangeCredentials,
-    ExchangeKeyStore, ExchangeKind, KlineInterval, LiveBalance, LiveOrderReceipt, LivePerpPosition,
+    build_signed_order_request, normalize_pair, validate_tpsl_prices, AltCapitalClass,
+    AltGainerTicker, ContractSpec, ExchangeClient, ExchangeCredentials, ExchangeKeyStore,
+    ExchangeKind, KlineInterval, LiveBalance, LiveOrderReceipt, LivePerpPosition, LiveTpSlRequest,
     MarginMode, MarketCandle, MarketKind, OrderBook, OrderRequest, OrderSide, OrderType,
     TimeInForce,
 };
@@ -46,6 +47,7 @@ const SHORT_RED_BG: Color32 = Color32::from_rgba_premultiplied(37, 10, 14, 38);
 
 const SENTINEL_PREFS_KEY: &str = "sentinel_prefs";
 const WATCHLIST_KEY: &str = "paper_watchlist";
+const ALT_OBSERVE_KEY: &str = "alt_observe_pool";
 const DEFAULT_WATCHLIST: [&str; 6] = ["BTC", "ETH", "SOL", "BNB", "XRP", "DOGE"];
 const LEVERAGE_PRESETS: [f64; 7] = [1.0, 2.0, 3.0, 5.0, 10.0, 20.0, 50.0];
 const CHART_INTERVALS: [KlineInterval; 5] = [
@@ -76,6 +78,7 @@ pub struct PaperNotification {
 #[derive(Clone, Debug)]
 pub enum PaperUiAction {
     OpenChart(String),
+    SyncLiveChart(String),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -146,12 +149,37 @@ enum LiveBottomTab {
     Receipts,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AltCapitalFilter {
+    Normal,
+    Extreme,
+    All,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AltSortMode {
+    Gain,
+    Volume,
+    Extreme,
+}
+
 #[derive(Clone, Debug)]
 struct PendingLiveOrder {
     req: OrderRequest,
     est_usdt: f64,
     ref_price: f64,
     unit_label: String,
+    take_profit: Option<f64>,
+    stop_loss: Option<f64>,
+    dual_mode: bool,
+}
+
+#[derive(Clone, Debug)]
+struct LivePosTpSlDraft {
+    symbol: String,
+    is_long: bool,
+    tp_input: String,
+    sl_input: String,
 }
 
 enum SentinelMsg {
@@ -162,6 +190,7 @@ enum SentinelMsg {
     Error(String),
 }
 
+#[allow(clippy::large_enum_variant)]
 enum OrderExecMsg {
     Done {
         ok: bool,
@@ -169,6 +198,11 @@ enum OrderExecMsg {
         switch_tab: Option<BottomSubTab>,
         notification: Option<PaperNotification>,
         live_receipt: Option<LiveOrderReceipt>,
+    },
+    LiveTpSlDone {
+        ok: bool,
+        message: String,
+        receipts: Vec<LiveOrderReceipt>,
     },
 }
 
@@ -194,6 +228,16 @@ enum ChartMsg {
 
 enum BalanceMsg {
     Ok(LiveBalance),
+    Err(String),
+}
+
+enum AltScanMsg {
+    Ok {
+        source: ExchangeKind,
+        market_kind: MarketKind,
+        items: Vec<AltGainerTicker>,
+        ts_ms: i64,
+    },
     Err(String),
 }
 
@@ -256,6 +300,11 @@ pub struct PaperSentinelPanel {
     balance_rx: Option<mpsc::Receiver<BalanceMsg>>,
     pending_live_confirm: Option<PendingLiveOrder>,
     live_receipts: Vec<LiveOrderReceipt>,
+    live_enable_tpsl: bool,
+    live_tp_input: String,
+    live_sl_input: String,
+    live_pos_tpsl_draft: Option<LivePosTpSlDraft>,
+    live_refresh_needed: bool,
 
     // Live orderbook pane
     orderbook: Option<OrderBook>,
@@ -287,44 +336,70 @@ pub struct PaperSentinelPanel {
     last_cycle_summary: String,
     ai_digest_badge: String,
 
+    // Real-time altcoin gainer scanner (separating extreme vs normal capital flows)
+    alt_scanner_expanded: bool,
+    alt_scanner_exchange: Option<ExchangeKind>,
+    alt_capital_filter: AltCapitalFilter,
+    alt_min_gain_pct: f64,
+    alt_min_vol_m: f64,
+    alt_sort_mode: AltSortMode,
+    alt_items: Vec<AltGainerTicker>,
+    alt_source: Option<(ExchangeKind, MarketKind)>,
+    alt_last_ts_ms: i64,
+    alt_error: Option<String>,
+    alt_busy: bool,
+    alt_rx: Option<mpsc::Receiver<AltScanMsg>>,
+    last_alt_fetch: Instant,
+    alt_observe_pool: Vec<String>,
+
     bottom_tab: BottomSubTab,
 }
 
 impl Default for PaperSentinelPanel {
     fn default() -> Self {
         let db_path = virtual_diary::default_paper_db_path();
-        let (risk_cfg, prefs, watchlist, positions, open_orders, summary, ai_digest_badge) =
-            match PaperEngine::open(&db_path) {
-                Ok(e) => {
-                    let risk = e.load_risk_config();
-                    let prefs = e
-                        .load_kv::<SentinelPrefs>(SENTINEL_PREFS_KEY)
-                        .unwrap_or_default();
-                    let saved_list = e
-                        .load_kv::<Vec<String>>(WATCHLIST_KEY)
-                        .filter(|v| !v.is_empty())
-                        .unwrap_or_else(|| {
-                            DEFAULT_WATCHLIST.iter().map(|s| (*s).to_owned()).collect()
-                        });
-                    let pos = e.open_positions().unwrap_or_default();
-                    let ords = e.open_orders().unwrap_or_default();
-                    let sum = e.account_summary(&HashMap::new()).ok();
-                    let badge = e
-                        .ai_learning_digest(None)
-                        .map(|d| d.compact_badge())
-                        .unwrap_or_else(|_| "AI 复盘闭环已就绪".into());
-                    (risk, prefs, saved_list, pos, ords, sum, badge)
-                }
-                Err(_) => (
-                    RiskConfig::default(),
-                    SentinelPrefs::default(),
-                    DEFAULT_WATCHLIST.iter().map(|s| (*s).to_owned()).collect(),
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                    "AI 复盘闭环已就绪".into(),
-                ),
-            };
+        let (
+            risk_cfg,
+            prefs,
+            watchlist,
+            alt_observe_pool,
+            positions,
+            open_orders,
+            summary,
+            ai_digest_badge,
+        ) = match PaperEngine::open(&db_path) {
+            Ok(e) => {
+                let risk = e.load_risk_config();
+                let prefs = e
+                    .load_kv::<SentinelPrefs>(SENTINEL_PREFS_KEY)
+                    .unwrap_or_default();
+                let saved_list = e
+                    .load_kv::<Vec<String>>(WATCHLIST_KEY)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| DEFAULT_WATCHLIST.iter().map(|s| (*s).to_owned()).collect());
+                let saved_obs = e
+                    .load_kv::<Vec<String>>(ALT_OBSERVE_KEY)
+                    .unwrap_or_default();
+                let pos = e.open_positions().unwrap_or_default();
+                let ords = e.open_orders().unwrap_or_default();
+                let sum = e.account_summary(&HashMap::new()).ok();
+                let badge = e
+                    .ai_learning_digest(None)
+                    .map(|d| d.compact_badge())
+                    .unwrap_or_else(|_| "AI 复盘闭环已就绪".into());
+                (risk, prefs, saved_list, saved_obs, pos, ords, sum, badge)
+            }
+            Err(_) => (
+                RiskConfig::default(),
+                SentinelPrefs::default(),
+                DEFAULT_WATCHLIST.iter().map(|s| (*s).to_owned()).collect(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                "AI 复盘闭环已就绪".into(),
+            ),
+        };
         let initial_sym = watchlist
             .first()
             .cloned()
@@ -380,6 +455,11 @@ impl Default for PaperSentinelPanel {
             balance_rx: None,
             pending_live_confirm: None,
             live_receipts: Vec::new(),
+            live_enable_tpsl: false,
+            live_tp_input: String::new(),
+            live_sl_input: String::new(),
+            live_pos_tpsl_draft: None,
+            live_refresh_needed: false,
             orderbook: None,
             orderbook_symbol: String::new(),
             orderbook_exchange: prefs.exchange,
@@ -404,6 +484,20 @@ impl Default for PaperSentinelPanel {
             sentinel_rx: None,
             last_cycle_summary: "尚未执行巡检".into(),
             ai_digest_badge,
+            alt_scanner_expanded: true,
+            alt_scanner_exchange: Some(ExchangeKind::Gate),
+            alt_capital_filter: AltCapitalFilter::Normal,
+            alt_min_gain_pct: 5.0,
+            alt_min_vol_m: 0.0,
+            alt_sort_mode: AltSortMode::Gain,
+            alt_items: Vec::new(),
+            alt_source: None,
+            alt_last_ts_ms: 0,
+            alt_error: None,
+            alt_busy: false,
+            alt_rx: None,
+            last_alt_fetch: Instant::now() - Duration::from_secs(120),
+            alt_observe_pool,
             bottom_tab: BottomSubTab::Positions,
         }
     }
@@ -460,6 +554,8 @@ impl PaperSentinelPanel {
         symbol: &str,
         is_short: bool,
         entry_price: Option<f64>,
+        stop_loss: Option<f64>,
+        take_profit: Option<f64>,
         note: &str,
     ) {
         self.sync_symbol_from_chart(symbol);
@@ -473,10 +569,21 @@ impl PaperSentinelPanel {
         } else {
             self.order_type = OrderType::Market;
         }
+        let tp = take_profit.filter(|p| p.is_finite() && *p > 0.0);
+        let sl = stop_loss.filter(|p| p.is_finite() && *p > 0.0);
+        if tp.is_some() || sl.is_some() {
+            self.live_enable_tpsl = true;
+            if let Some(t) = tp {
+                self.live_tp_input = format_price(t);
+            }
+            if let Some(s) = sl {
+                self.live_sl_input = format_price(s);
+            }
+        }
         let dir = if is_short { "做空(永续合约)" } else { "做多/买入" };
         self.feedback = Some((
             true,
-            format!("已带入 {symbol} {dir} 计划价格（{note}），请核对金额后下单"),
+            format!("已带入 {symbol} {dir} 计划价格与止盈止损（{note}），请核对金额后下单"),
         ));
     }
 
@@ -587,6 +694,31 @@ impl PaperSentinelPanel {
         if let Ok(eng) = PaperEngine::open(&self.db_path) {
             let _ = eng.save_kv(WATCHLIST_KEY, &self.watchlist);
         }
+    }
+
+    fn save_observe_pool(&self) {
+        if let Ok(eng) = PaperEngine::open(&self.db_path) {
+            let _ = eng.save_kv(ALT_OBSERVE_KEY, &self.alt_observe_pool);
+        }
+    }
+
+    fn toggle_observe_coin(&mut self, sym: &str) {
+        let base = normalize_pair(sym).0;
+        if !is_valid_base_symbol(&base) {
+            return;
+        }
+        if let Some(pos) = self.alt_observe_pool.iter().position(|s| s == &base) {
+            self.alt_observe_pool.remove(pos);
+        } else {
+            self.alt_observe_pool.insert(0, base.clone());
+            self.alt_observe_pool.truncate(16);
+            if !self.watchlist.iter().any(|s| s == &base) {
+                self.watchlist.push(base);
+                self.save_watchlist();
+                self.symbols_dirty = true;
+            }
+        }
+        self.save_observe_pool();
     }
 
     fn add_coin_to_watchlist(&mut self, raw: &str) -> bool {
@@ -746,8 +878,14 @@ impl PaperSentinelPanel {
                     Ok(BalanceMsg::Ok(bal)) => {
                         self.balance_busy = false;
                         let msg = if bal.market_kind == MarketKind::Perpetual {
+                            let ord_note = if bal.open_orders_count > 0 {
+                                format!(" · 未成交挂单 {} 笔", bal.open_orders_count)
+                            } else {
+                                String::new()
+                            };
+                            let mode_note = if bal.dual_mode { "（双向持仓）" } else { "" };
                             format!(
-                                "{} 永续合约连接成功：可用 {:.2} USDT · 持仓 {} 笔",
+                                "{} 永续合约{mode_note}连接成功：可用 {:.2} USDT · 持仓 {} 笔{ord_note}",
                                 bal.exchange.label(),
                                 bal.usdt_available,
                                 bal.positions.len()
@@ -781,6 +919,40 @@ impl PaperSentinelPanel {
             self.balance_busy = false;
         }
 
+        // 3b. Drain real-time altcoin gainer scanner.
+        let mut alt_disconnect = false;
+        if let Some(rx) = &self.alt_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(AltScanMsg::Ok {
+                        source,
+                        market_kind,
+                        items,
+                        ts_ms,
+                    }) => {
+                        self.alt_busy = false;
+                        self.alt_source = Some((source, market_kind));
+                        self.alt_items = items;
+                        self.alt_last_ts_ms = ts_ms;
+                        self.alt_error = None;
+                    }
+                    Ok(AltScanMsg::Err(err)) => {
+                        self.alt_busy = false;
+                        self.alt_error = Some(err);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        alt_disconnect = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if alt_disconnect {
+            self.alt_rx = None;
+            self.alt_busy = false;
+        }
+
         // 4. Drain order execution worker (paper VWAP or live exchange API).
         let mut order_disconnect = false;
         if let Some(rx) = &self.order_rx {
@@ -800,6 +972,7 @@ impl PaperSentinelPanel {
                         if let Some(r) = live_receipt {
                             self.live_receipts.insert(0, r);
                             self.live_receipts.truncate(30);
+                            self.live_refresh_needed = true;
                         }
                         if let Some(tab) = switch_tab {
                             self.bottom_tab = tab;
@@ -807,6 +980,22 @@ impl PaperSentinelPanel {
                         if let Some(n) = notification {
                             notifications.push(n);
                         }
+                    }
+                    Ok(OrderExecMsg::LiveTpSlDone {
+                        ok,
+                        message,
+                        receipts,
+                    }) => {
+                        self.order_busy = false;
+                        self.feedback = Some((ok, message));
+                        if ok {
+                            self.live_pos_tpsl_draft = None;
+                            self.live_refresh_needed = true;
+                        }
+                        for r in receipts.into_iter().rev() {
+                            self.live_receipts.insert(0, r);
+                        }
+                        self.live_receipts.truncate(30);
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
@@ -988,6 +1177,39 @@ impl PaperSentinelPanel {
                 }
                 _ => {
                     let _ = tx.send(ChartMsg::Failed);
+                }
+            }
+        });
+    }
+
+    fn maybe_fetch_alt_gainers(&mut self, manual_proxy: Option<String>, force: bool) {
+        if self.alt_busy {
+            return;
+        }
+        let target_ex = self.alt_scanner_exchange.unwrap_or(self.order_exchange);
+        let stale = force
+            || (self.alt_items.is_empty() && self.alt_error.is_none())
+            || self.last_alt_fetch.elapsed() >= Duration::from_secs(30);
+        if !stale {
+            return;
+        }
+        self.alt_busy = true;
+        self.last_alt_fetch = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        self.alt_rx = Some(rx);
+        std::thread::spawn(move || {
+            let client = ExchangeClient::new(manual_proxy.as_deref());
+            match client.fetch_alt_gainers_with_fallback(target_ex) {
+                Ok((source, market_kind, items)) => {
+                    let _ = tx.send(AltScanMsg::Ok {
+                        source,
+                        market_kind,
+                        items,
+                        ts_ms: chrono::Utc::now().timestamp_millis(),
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(AltScanMsg::Err(err));
                 }
             }
         });
@@ -1234,6 +1456,31 @@ impl PaperSentinelPanel {
             (base_qty, base_qty * entry_ref, base_sym.clone())
         };
 
+        let (take_profit, stop_loss) = if mkt == MarketKind::Perpetual && !reduce_only && self.live_enable_tpsl {
+            let tp = self
+                .live_tp_input
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0);
+            let sl = self
+                .live_sl_input
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0);
+            if tp.is_some() || sl.is_some() {
+                if let Err(err) = validate_tpsl_prices(side == OrderSide::Buy, entry_ref, tp, sl) {
+                    self.feedback = Some((false, err));
+                    return;
+                }
+            }
+            (tp, sl)
+        } else {
+            (None, None)
+        };
+        let dual_mode = matched_bal.is_some_and(|b| b.dual_mode);
+
         let req = OrderRequest {
             exchange: ex,
             market_kind: mkt,
@@ -1259,6 +1506,9 @@ impl PaperSentinelPanel {
             ref_price: entry_ref,
             unit_label,
             req,
+            take_profit,
+            stop_loss,
+            dual_mode,
         });
     }
 
@@ -1306,6 +1556,9 @@ impl PaperSentinelPanel {
             est_usdt,
             ref_price: ref_px,
             unit_label,
+            take_profit: None,
+            stop_loss: None,
+            dual_mode: pos.dual_mode,
         });
     }
 
@@ -1332,28 +1585,156 @@ impl PaperSentinelPanel {
         self.order_rx = Some(rx);
         std::thread::spawn(move || {
             let client = ExchangeClient::new(manual_proxy.as_deref());
-            let msg = match client.place_order_confirmed(&pending.req, &creds, true) {
-                Ok(receipt) => OrderExecMsg::Done {
-                    ok: true,
-                    message: receipt.summary.clone(),
-                    switch_tab: Some(BottomSubTab::Trades),
-                    notification: Some(PaperNotification {
-                        title: format!("虚拟日记 · 实盘委托已提交 {}", receipt.symbol),
-                        subtitle: format!("{} #{}", receipt.exchange.label(), receipt.order_id),
-                        body: receipt.summary.clone(),
-                        sound: true,
-                    }),
-                    live_receipt: Some(receipt),
-                },
-                Err(e) => OrderExecMsg::Done {
-                    ok: false,
-                    message: e,
-                    switch_tab: None,
-                    notification: None,
-                    live_receipt: None,
-                },
-            };
-            let _ = tx.send(msg);
+            match client.place_order_confirmed(&pending.req, &creds, true) {
+                Ok(receipt) => {
+                    let mut final_msg = receipt.summary.clone();
+                    let mut tpsl_receipts = Vec::new();
+                    if pending.req.market_kind == MarketKind::Perpetual
+                        && !pending.req.reduce_only
+                        && (pending.take_profit.is_some() || pending.stop_loss.is_some())
+                    {
+                        let tpsl_req = LiveTpSlRequest {
+                            exchange: pending.req.exchange,
+                            symbol: pending.req.symbol.clone(),
+                            is_long: pending.req.side == OrderSide::Buy,
+                            margin_mode: pending.req.margin_mode,
+                            dual_mode: pending.dual_mode,
+                            ref_price: pending.ref_price,
+                            take_profit: pending.take_profit,
+                            stop_loss: pending.stop_loss,
+                        };
+                        match client.place_futures_tpsl_confirmed(&tpsl_req, &creds) {
+                            Ok(rs) => {
+                                let note = rs
+                                    .iter()
+                                    .map(|r| r.summary.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("；");
+                                final_msg = format!("{final_msg} | {note}");
+                                tpsl_receipts = rs;
+                            }
+                            Err(err) => {
+                                final_msg = format!(
+                                    "{final_msg}（⚠ 止盈止损挂单未成功：{err}，可在下方持仓行重试「设止盈止损」）"
+                                );
+                            }
+                        }
+                    }
+                    let _ = tx.send(OrderExecMsg::Done {
+                        ok: true,
+                        message: final_msg.clone(),
+                        switch_tab: Some(BottomSubTab::Trades),
+                        notification: Some(PaperNotification {
+                            title: format!("虚拟日记 · 实盘委托已提交 {}", receipt.symbol),
+                            subtitle: format!("{} #{}", receipt.exchange.label(), receipt.order_id),
+                            body: final_msg,
+                            sound: true,
+                        }),
+                        live_receipt: Some(receipt),
+                    });
+                    if !tpsl_receipts.is_empty() {
+                        let _ = tx.send(OrderExecMsg::LiveTpSlDone {
+                            ok: true,
+                            message: tpsl_receipts
+                                .iter()
+                                .map(|r| r.summary.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" | "),
+                            receipts: tpsl_receipts,
+                        });
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(OrderExecMsg::Done {
+                        ok: false,
+                        message: e,
+                        switch_tab: None,
+                        notification: None,
+                        live_receipt: None,
+                    });
+                }
+            }
+        });
+    }
+
+    fn spawn_submit_live_tpsl(
+        &mut self,
+        pos: &LivePerpPosition,
+        tp_raw: &str,
+        sl_raw: &str,
+        manual_proxy: Option<String>,
+    ) {
+        if self.order_busy {
+            return;
+        }
+        let ex = pos.exchange;
+        let Some(creds) = self.exchange_keys.credentials(ex) else {
+            self.feedback = Some((false, format!("{} API 密钥未配置完整", ex.label())));
+            return;
+        };
+        let tp = tp_raw
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let sl = sl_raw
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let ref_px = if pos.mark_price > 0.0 {
+            pos.mark_price
+        } else {
+            pos.entry_price
+        };
+        if let Err(err) = validate_tpsl_prices(pos.is_long, ref_px, tp, sl) {
+            self.feedback = Some((false, err));
+            return;
+        }
+        let req = LiveTpSlRequest {
+            exchange: ex,
+            symbol: pos.symbol.clone(),
+            is_long: pos.is_long,
+            margin_mode: pos.margin_mode,
+            dual_mode: pos.dual_mode
+                || self
+                    .live_balance
+                    .as_ref()
+                    .is_some_and(|b| b.exchange == ex && b.dual_mode),
+            ref_price: ref_px,
+            take_profit: tp,
+            stop_loss: sl,
+        };
+        self.order_busy = true;
+        self.feedback = Some((
+            true,
+            format!("正在向 {} 提交 {} 止盈止损挂单…", ex.label(), pos.symbol),
+        ));
+        let (tx, rx) = mpsc::channel();
+        self.order_rx = Some(rx);
+        std::thread::spawn(move || {
+            let client = ExchangeClient::new(manual_proxy.as_deref());
+            match client.place_futures_tpsl_confirmed(&req, &creds) {
+                Ok(receipts) => {
+                    let msg = receipts
+                        .iter()
+                        .map(|r| r.summary.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    let _ = tx.send(OrderExecMsg::LiveTpSlDone {
+                        ok: true,
+                        message: msg,
+                        receipts,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(OrderExecMsg::LiveTpSlDone {
+                        ok: false,
+                        message: err,
+                        receipts: Vec::new(),
+                    });
+                }
+            }
         });
     }
 
@@ -1727,6 +2108,14 @@ impl PaperSentinelPanel {
         self.maybe_fetch_orderbook(manual_proxy.clone());
         if self.account_mode == AccountMode::Paper {
             self.maybe_fetch_inline_chart(manual_proxy.clone());
+        } else {
+            self.maybe_fetch_alt_gainers(manual_proxy.clone(), false);
+            if self.live_refresh_needed && !self.balance_busy {
+                self.live_refresh_needed = false;
+                if self.exchange_keys.is_configured(self.order_exchange) {
+                    self.spawn_fetch_live_balance(manual_proxy.clone());
+                }
+            }
         }
         if self.sentinel_running
             || self.sentinel_once_busy
@@ -1734,6 +2123,7 @@ impl PaperSentinelPanel {
             || self.orderbook_busy
             || self.chart_busy
             || self.balance_busy
+            || self.alt_busy
         {
             ctx.request_repaint_after(Duration::from_millis(350));
         }
@@ -1811,8 +2201,17 @@ impl PaperSentinelPanel {
         });
 
         // 4. Bottom Positions / Open Orders / Bot / Trades Card
-        if let Some(a) = self.render_bottom_tabs(ui, &base_sym, &prices, ai_creds, manual_proxy) {
+        if let Some(a) =
+            self.render_bottom_tabs(ui, &base_sym, &prices, ai_creds, manual_proxy.clone())
+        {
             action = Some(a);
+        }
+
+        // 5. Real-time Altcoin Gainers & Extreme/Normal Capital Flow Scanner (Live Trading bottom card)
+        if self.account_mode == AccountMode::Live {
+            if let Some(a) = self.render_alt_gainers_scanner_card(ui, &base_sym, manual_proxy) {
+                action = Some(a);
+            }
         }
 
         action
@@ -3211,6 +3610,75 @@ impl PaperSentinelPanel {
 
         // Action buttons (step 1: prepares confirmation strip to prevent accidental clicks!)
         let reduce_only = is_perp && self.trade_mode == TradeMode::Close;
+
+        // Perpetual Take-Profit / Stop-Loss attached on open
+        if is_perp && !reduce_only {
+            let tpsl_on = self.live_enable_tpsl;
+            ui.horizontal(|ui| {
+                ui.checkbox(
+                    &mut self.live_enable_tpsl,
+                    RichText::new("止盈 / 止损（开仓后自动同步挂交易所条件单）")
+                        .size(11.5)
+                        .color(if tpsl_on { GOLD } else { DIM }),
+                );
+            });
+            if self.live_enable_tpsl {
+                let half_w = ((ui.available_width() - 6.0) * 0.5).floor().max(90.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add_sized(
+                        Vec2::new(half_w, 26.0),
+                        egui::TextEdit::singleline(&mut self.live_tp_input)
+                            .hint_text("止盈触发价 (USDT)")
+                            .vertical_align(egui::Align::Center),
+                    );
+                    ui.add_sized(
+                        Vec2::new(half_w, 26.0),
+                        egui::TextEdit::singleline(&mut self.live_sl_input)
+                            .hint_text("止损触发价 (USDT)")
+                            .vertical_align(egui::Align::Center),
+                    );
+                });
+                let ref_px = if self.order_type == OrderType::Limit {
+                    self.order_limit_price
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|p| *p > 0.0)
+                        .unwrap_or(live_price)
+                } else {
+                    live_price
+                };
+                if ref_px > 0.0 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.label(RichText::new("快捷:").size(10.0).color(MUTED));
+                        if ui
+                            .small_button(RichText::new("多单 +6%/-3%").size(10.0).color(LONG_GREEN))
+                            .clicked()
+                        {
+                            self.live_tp_input = format_price(ref_px * 1.06);
+                            self.live_sl_input = format_price(ref_px * 0.97);
+                        }
+                        if ui
+                            .small_button(RichText::new("空单 -6%/+3%").size(10.0).color(SHORT_RED))
+                            .clicked()
+                        {
+                            self.live_tp_input = format_price(ref_px * 0.94);
+                            self.live_sl_input = format_price(ref_px * 1.03);
+                        }
+                        if ui
+                            .small_button(RichText::new("清空").size(10.0).color(MUTED))
+                            .clicked()
+                        {
+                            self.live_tp_input.clear();
+                            self.live_sl_input.clear();
+                        }
+                    });
+                }
+            }
+        }
+
         let (green_title, green_sub, green_side, red_title, red_sub, red_side) = if is_perp {
             if reduce_only {
                 (
@@ -3301,9 +3769,21 @@ impl PaperSentinelPanel {
                     } else {
                         String::new()
                     };
+                    let tpsl_meta = match (pending.take_profit, pending.stop_loss) {
+                        (Some(tp), Some(sl)) => {
+                            format!(
+                                "\n附带止盈触发 ${} · 止损触发 ${}",
+                                format_price(tp),
+                                format_price(sl)
+                            )
+                        }
+                        (Some(tp), None) => format!("\n附带止盈触发 ${}", format_price(tp)),
+                        (None, Some(sl)) => format!("\n附带止损触发 ${}", format_price(sl)),
+                        (None, None) => String::new(),
+                    };
                     ui.label(
                         RichText::new(format!(
-                            "⚠ 二次确认：{} {}{} · {type_zh}{side_zh} {:.4} {}（约 ${:.2} @ ${}）",
+                            "⚠ 二次确认：{} {}{} · {type_zh}{side_zh} {:.4} {}（约 ${:.2} @ ${}）{tpsl_meta}",
                             pending.req.exchange.label(),
                             pending.req.market_kind.label(),
                             perp_meta,
@@ -3536,6 +4016,757 @@ impl PaperSentinelPanel {
         });
     }
 
+    fn format_cn_usdt(v: f64) -> String {
+        if !v.is_finite() || v <= 0.0 {
+            return "—".to_owned();
+        }
+        if v >= 100_000_000.0 {
+            format!("${:.2}亿", v / 100_000_000.0)
+        } else if v >= 10_000.0 {
+            format!("${:.0}万", v / 10_000.0)
+        } else {
+            format!("${:.0}", v)
+        }
+    }
+
+    fn render_alt_gainers_scanner_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        active_sym: &str,
+        manual_proxy: Option<String>,
+    ) -> Option<PaperUiAction> {
+        let mut action: Option<PaperUiAction> = None;
+        let mut trigger_scan = false;
+        let mut observe_sym: Option<String> = None;
+        let mut toggle_pool_sym: Option<String> = None;
+
+        // Pre-compute counts at the active gain & volume thresholds so the user clearly
+        // sees how many Normal vs Extreme altcoins exist before switching tabs.
+        let min_vol_usdt = self.alt_min_vol_m * 1_000_000.0;
+        let mut normal_count = 0usize;
+        let mut extreme_count = 0usize;
+        for item in &self.alt_items {
+            if item.change_24h_pct >= self.alt_min_gain_pct
+                && item.quote_volume_24h >= min_vol_usdt
+            {
+                match item.capital_class {
+                    AltCapitalClass::Normal => normal_count += 1,
+                    AltCapitalClass::Extreme => extreme_count += 1,
+                }
+            }
+        }
+        let total_count = normal_count + extreme_count;
+
+        Self::show_full_width_card(ui, |ui| {
+            // Header row: title + venue switch + manual scan + collapse toggle
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new("山寨币涨幅实时监测")
+                        .size(13.5)
+                        .strong()
+                        .color(ACCENT_CYAN),
+                );
+                let src_text = if let Some((ex, mkt)) = self.alt_source {
+                    let ts = if self.alt_last_ts_ms > 0 {
+                        format!(" · {}", beijing_hms(self.alt_last_ts_ms))
+                    } else {
+                        String::new()
+                    };
+                    format!("{} {}全市场{ts}", ex.label(), mkt.label())
+                } else if self.alt_busy {
+                    "正在扫描全市场山寨币…".to_owned()
+                } else {
+                    "30s 自动刷新 · 已排除主流币/稳定币".to_owned()
+                };
+                ui.label(RichText::new(src_text).size(10.5).color(MUTED));
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if ui
+                        .small_button(if self.alt_scanner_expanded {
+                            "收起"
+                        } else {
+                            "展开"
+                        })
+                        .clicked()
+                    {
+                        self.alt_scanner_expanded = !self.alt_scanner_expanded;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.alt_busy,
+                            egui::Button::new(
+                                RichText::new(if self.alt_busy {
+                                    "扫描中…"
+                                } else {
+                                    "立即扫描"
+                                })
+                                .size(11.0)
+                                .color(INK),
+                            )
+                            .fill(FIELD_BG)
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .corner_radius(6.0),
+                        )
+                        .clicked()
+                    {
+                        trigger_scan = true;
+                    }
+                    let active_ex = self.alt_scanner_exchange.unwrap_or(self.order_exchange);
+                    for ex in [ExchangeKind::Okx, ExchangeKind::Binance, ExchangeKind::Gate] {
+                        let sel = active_ex == ex;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(ex.label())
+                                        .size(10.5)
+                                        .color(if sel { INK } else { MUTED }),
+                                )
+                                .fill(if sel {
+                                    Color32::from_rgba_unmultiplied(98, 200, 245, 36)
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if sel {
+                                        Color32::from_rgba_unmultiplied(98, 200, 245, 160)
+                                    } else {
+                                        BORDER_SUBTLE
+                                    },
+                                ))
+                                .corner_radius(5.5),
+                            )
+                            .clicked()
+                        {
+                            self.alt_scanner_exchange = Some(ex);
+                            trigger_scan = true;
+                        }
+                    }
+                });
+            });
+
+            if !self.alt_scanner_expanded {
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(format!(
+                        "已折叠：当前 ≥{:.0}% 涨幅山寨币共 {total_count} 个（正常资金 {normal_count} · 极端资金 {extreme_count}）",
+                        self.alt_min_gain_pct
+                    ))
+                    .size(11.0)
+                    .color(MUTED),
+                );
+                return;
+            }
+
+            ui.separator();
+
+            // Row 1: Capital-Flow Separation (Normal vs Extreme vs All) + Sort Mode
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.label(RichText::new("资金分离:").size(11.0).color(DIM));
+
+                let cap_tabs = [
+                    (
+                        AltCapitalFilter::Normal,
+                        format!("正常资金 ({normal_count})"),
+                        LONG_GREEN,
+                        "筛选流动性充足、资金费率温和、无大幅基差或低量控盘迹象的稳健领涨山寨币",
+                    ),
+                    (
+                        AltCapitalFilter::Extreme,
+                        format!("极端资金 ({extreme_count})"),
+                        LIVE_ORANGE,
+                        "单独分离极端资金费率/轧空、大幅期现基差、低量爆拉、极端拉升(≥35%)或剧烈振幅的高风险异动币",
+                    ),
+                    (
+                        AltCapitalFilter::All,
+                        format!("全部异动 ({total_count})"),
+                        ACCENT_VIOLET,
+                        "合并展示正常资金与极端资金山寨币，方便对比资金结构差异",
+                    ),
+                ];
+                for (filter, label, accent, tip) in cap_tabs {
+                    let active = self.alt_capital_filter == filter;
+                    let fill = if active {
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44)
+                    } else {
+                        WELL
+                    };
+                    let stroke_col = if active {
+                        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 195)
+                    } else {
+                        BORDER_SUBTLE
+                    };
+                    let resp = ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(label)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(if active { accent } else { DIM }),
+                            )
+                            .fill(fill)
+                            .stroke(Stroke::new(1.0_f32, stroke_col))
+                            .corner_radius(7.0),
+                        )
+                        .on_hover_text(tip);
+                    if resp.clicked() {
+                        self.alt_capital_filter = filter;
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("排序:").size(10.5).color(MUTED));
+                for (mode, lbl) in [
+                    (AltSortMode::Gain, "涨幅↓"),
+                    (AltSortMode::Volume, "成交额↓"),
+                    (AltSortMode::Extreme, "极端度↓"),
+                ] {
+                    let active = self.alt_sort_mode == mode;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(lbl)
+                                    .size(10.5)
+                                    .color(if active { INK } else { MUTED }),
+                            )
+                            .fill(if active { FIELD_BG } else { Color32::TRANSPARENT })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if active { ACCENT_VIOLET } else { BORDER_SUBTLE },
+                            ))
+                            .corner_radius(5.0),
+                        )
+                        .clicked()
+                    {
+                        self.alt_sort_mode = mode;
+                    }
+                }
+            });
+
+            // Row 2: Secondary Gain & Volume Filters (再筛选涨幅较高的来观测)
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.label(RichText::new("涨幅筛选:").size(11.0).color(DIM));
+                for pct in [3.0_f64, 5.0, 8.0, 15.0, 25.0] {
+                    let active = (self.alt_min_gain_pct - pct).abs() < 0.01;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(format!("≥{pct:.0}%"))
+                                    .size(10.5)
+                                    .color(if active { GOLD } else { DIM }),
+                            )
+                            .fill(if active {
+                                Color32::from_rgba_unmultiplied(240, 185, 11, 30)
+                            } else {
+                                WELL
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if active { GOLD } else { BORDER_SUBTLE },
+                            ))
+                            .corner_radius(5.0),
+                        )
+                        .clicked()
+                    {
+                        self.alt_min_gain_pct = pct;
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("成交额:").size(11.0).color(DIM));
+                for (vol_m, lbl) in [(0.0_f64, "不限"), (5.0, "≥500万U"), (20.0, "≥2000万U")] {
+                    let active = (self.alt_min_vol_m - vol_m).abs() < 0.01;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(lbl)
+                                    .size(10.5)
+                                    .color(if active { ACCENT_CYAN } else { DIM }),
+                            )
+                            .fill(if active {
+                                Color32::from_rgba_unmultiplied(98, 200, 245, 28)
+                            } else {
+                                WELL
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if active { ACCENT_CYAN } else { BORDER_SUBTLE },
+                            ))
+                            .corner_radius(5.0),
+                        )
+                        .clicked()
+                    {
+                        self.alt_min_vol_m = vol_m;
+                    }
+                }
+            });
+
+            // Optional Observation Pool Strip (pinned high-gain altcoins)
+            if !self.alt_observe_pool.is_empty() {
+                let pool_snapshot = self.alt_observe_pool.clone();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(RichText::new("观测池:").size(10.5).color(ACCENT_LAVENDER));
+                    for sym in &pool_snapshot {
+                        let live_row = self.alt_items.iter().find(|it| it.symbol == *sym);
+                        let (lbl, col) = match live_row {
+                            Some(it) => (
+                                format!("{} {:+.1}%", sym, it.change_24h_pct),
+                                if it.capital_class == AltCapitalClass::Extreme {
+                                    LIVE_ORANGE
+                                } else {
+                                    LONG_GREEN
+                                },
+                            ),
+                            None => (sym.clone(), ACCENT_LAVENDER),
+                        };
+                        let is_cur = sym == active_sym;
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(lbl).size(10.5).strong().color(col),
+                                )
+                                .fill(if is_cur {
+                                    Color32::from_rgba_unmultiplied(138, 118, 252, 46)
+                                } else {
+                                    SUBCARD
+                                })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if is_cur { ACCENT_VIOLET } else { BORDER_SUBTLE },
+                                ))
+                                .corner_radius(6.0),
+                            )
+                            .on_hover_text("点击立即切换上方 K 线与实盘下单至该观测币种")
+                            .clicked()
+                        {
+                            observe_sym = Some(sym.clone());
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("×").size(10.0).color(MUTED))
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE),
+                            )
+                            .on_hover_text("移出观测池")
+                            .clicked()
+                        {
+                            toggle_pool_sym = Some(sym.clone());
+                        }
+                    }
+                });
+            }
+
+            if let Some(err) = &self.alt_error {
+                ui.label(
+                    RichText::new(format!("扫描异常：{err}（可点击「立即扫描」或切换交易所）"))
+                        .size(11.0)
+                        .color(SHORT_RED),
+                );
+            }
+
+            // Filter & sort rows
+            let mut rows: Vec<&AltGainerTicker> = self
+                .alt_items
+                .iter()
+                .filter(|item| {
+                    item.change_24h_pct >= self.alt_min_gain_pct
+                        && item.quote_volume_24h >= min_vol_usdt
+                        && match self.alt_capital_filter {
+                            AltCapitalFilter::Normal => {
+                                item.capital_class == AltCapitalClass::Normal
+                            }
+                            AltCapitalFilter::Extreme => {
+                                item.capital_class == AltCapitalClass::Extreme
+                            }
+                            AltCapitalFilter::All => true,
+                        }
+                })
+                .collect();
+
+            match self.alt_sort_mode {
+                AltSortMode::Gain => {
+                    rows.sort_by(|a, b| b.change_24h_pct.total_cmp(&a.change_24h_pct));
+                }
+                AltSortMode::Volume => {
+                    rows.sort_by(|a, b| b.quote_volume_24h.total_cmp(&a.quote_volume_24h));
+                }
+                AltSortMode::Extreme => {
+                    rows.sort_by(|a, b| {
+                        b.extreme_score
+                            .cmp(&a.extreme_score)
+                            .then_with(|| b.change_24h_pct.total_cmp(&a.change_24h_pct))
+                    });
+                }
+            }
+            rows.truncate(40);
+
+            if rows.is_empty() {
+                let empty_hint = if self.alt_busy && self.alt_items.is_empty() {
+                    "正在拉取全市场山寨币行情与资金费率，请稍候…".to_owned()
+                } else {
+                    format!(
+                        "当前「{} + 涨幅≥{:.0}%」条件下暂无匹配山寨币（正常 {normal_count} · 极端 {extreme_count}），可切换资金分类或调低涨幅门槛。",
+                        match self.alt_capital_filter {
+                            AltCapitalFilter::Normal => "正常资金",
+                            AltCapitalFilter::Extreme => "极端资金",
+                            AltCapitalFilter::All => "全部异动",
+                        },
+                        self.alt_min_gain_pct
+                    )
+                };
+                ui.add_space(4.0);
+                ui.label(RichText::new(empty_hint).size(11.5).color(MUTED));
+                return;
+            }
+
+            // Column headers
+            let avail_w = ui.available_width();
+            let col_sym = 114.0_f32;
+            let col_px = 76.0_f32;
+            let col_chg = 68.0_f32;
+            let col_vol = 68.0_f32;
+            let col_fr = 62.0_f32;
+            let col_act = 98.0_f32;
+            let col_tags = (avail_w - col_sym - col_px - col_chg - col_vol - col_fr - col_act - 24.0)
+                .max(96.0);
+
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add_sized([col_sym, 16.0], egui::Label::new(RichText::new("币种 / 资金").size(10.5).color(MUTED)));
+                ui.add_sized([col_px, 16.0], egui::Label::new(RichText::new("最新价").size(10.5).color(MUTED)));
+                ui.add_sized([col_chg, 16.0], egui::Label::new(RichText::new("24h涨幅").size(10.5).color(MUTED)));
+                ui.add_sized([col_vol, 16.0], egui::Label::new(RichText::new("24h成交额").size(10.5).color(MUTED)));
+                ui.add_sized([col_fr, 16.0], egui::Label::new(RichText::new("资金费率").size(10.5).color(MUTED)));
+                ui.add_sized([col_tags, 16.0], egui::Label::new(RichText::new("资金判定特征").size(10.5).color(MUTED)));
+                ui.add_sized([col_act, 16.0], egui::Label::new(RichText::new("观测操作").size(10.5).color(MUTED)));
+            });
+
+            // Scrollable altcoin rows (explicit min_scrolled_height prevents collapse inside outer ScrollArea)
+            egui::ScrollArea::vertical()
+                .id_salt("live_alt_gainers_rows")
+                .min_scrolled_height(260.0)
+                .max_height(280.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for item in rows {
+                        let is_extreme = item.capital_class == AltCapitalClass::Extreme;
+                        let is_cur = item.symbol == active_sym;
+                        let in_pool = self.alt_observe_pool.iter().any(|s| s == &item.symbol);
+                        let badge_col = if is_extreme { LIVE_ORANGE } else { LONG_GREEN };
+                        let row_bg = if is_cur {
+                            Color32::from_rgba_unmultiplied(138, 118, 252, 28)
+                        } else if is_extreme {
+                            Color32::from_rgba_unmultiplied(245, 138, 66, 12)
+                        } else {
+                            SUBCARD
+                        };
+                        let row_border = if is_cur {
+                            Color32::from_rgba_unmultiplied(138, 118, 252, 160)
+                        } else {
+                            BORDER_SUBTLE
+                        };
+
+                        let tooltip = {
+                            let fr_str = item
+                                .funding_rate
+                                .map(|f| format!("{:+.4}%", f * 100.0))
+                                .unwrap_or_else(|| "暂无".to_owned());
+                            let basis_str = item
+                                .basis_pct
+                                .map(|b| format!("{:+.2}%", b))
+                                .unwrap_or_else(|| "—".to_owned());
+                            let spread_str = item
+                                .spread_bps
+                                .map(|s| format!("{:.1} bps", s))
+                                .unwrap_or_else(|| "—".to_owned());
+                            let oi_str = item
+                                .open_interest_usdt
+                                .map(Self::format_cn_usdt)
+                                .unwrap_or_else(|| "—".to_owned());
+                            format!(
+                                "{}USDT · {}（极端度 {}/100）\n24h 涨幅 {:+.2}% · 振幅 {:.1}% · 距24h高点 {:.1}%\n24h 成交额 {} · 持仓量(OI) {}\n资金费率 {} · 期现基差 {} · 盘口点差 {}\n判定依据：{}",
+                                item.symbol,
+                                item.capital_class.label(),
+                                item.extreme_score,
+                                item.change_24h_pct,
+                                item.amplitude_24h_pct,
+                                item.pullback_from_high_pct,
+                                Self::format_cn_usdt(item.quote_volume_24h),
+                                oi_str,
+                                fr_str,
+                                basis_str,
+                                spread_str,
+                                item.reason_tags.join(" · ")
+                            )
+                        };
+
+                        Frame::new()
+                            .fill(row_bg)
+                            .stroke(Stroke::new(1.0_f32, row_border))
+                            .corner_radius(7.0)
+                            .inner_margin(egui::Margin::symmetric(6, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+
+                                    // 1. Symbol + Capital badge
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(col_sym, 20.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(col_sym);
+                                            ui.set_max_width(col_sym);
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let sym_lbl = if is_cur {
+                                                format!("● {}", item.symbol)
+                                            } else {
+                                                item.symbol.clone()
+                                            };
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(sym_lbl)
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(if is_cur {
+                                                            ACCENT_LAVENDER
+                                                        } else {
+                                                            INK
+                                                        }),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&tooltip);
+                                            Frame::new()
+                                                .fill(Color32::from_rgba_unmultiplied(
+                                                    badge_col.r(),
+                                                    badge_col.g(),
+                                                    badge_col.b(),
+                                                    34,
+                                                ))
+                                                .stroke(Stroke::new(
+                                                    0.8_f32,
+                                                    Color32::from_rgba_unmultiplied(
+                                                        badge_col.r(),
+                                                        badge_col.g(),
+                                                        badge_col.b(),
+                                                        155,
+                                                    ),
+                                                ))
+                                                .corner_radius(4.0)
+                                                .inner_margin(egui::Margin::symmetric(4, 1))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(
+                                                            item.capital_class.short_label(),
+                                                        )
+                                                        .size(9.5)
+                                                        .strong()
+                                                        .color(badge_col),
+                                                    );
+                                                });
+                                        },
+                                    );
+
+                                    // 2. Price
+                                    ui.add_sized(
+                                        [col_px, 20.0],
+                                        egui::Label::new(
+                                            RichText::new(format_price(item.last_price))
+                                                .size(11.0)
+                                                .monospace()
+                                                .color(INK),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&tooltip);
+
+                                    // 3. 24h Gain
+                                    let chg_col = if item.change_24h_pct >= 30.0 {
+                                        GOLD
+                                    } else {
+                                        LONG_GREEN
+                                    };
+                                    ui.add_sized(
+                                        [col_chg, 20.0],
+                                        egui::Label::new(
+                                            RichText::new(format!("+{:.2}%", item.change_24h_pct))
+                                                .size(11.5)
+                                                .strong()
+                                                .monospace()
+                                                .color(chg_col),
+                                        ),
+                                    )
+                                    .on_hover_text(&tooltip);
+
+                                    // 4. 24h Quote Volume
+                                    ui.add_sized(
+                                        [col_vol, 20.0],
+                                        egui::Label::new(
+                                            RichText::new(Self::format_cn_usdt(
+                                                item.quote_volume_24h,
+                                            ))
+                                            .size(10.5)
+                                            .monospace()
+                                            .color(DIM),
+                                        ),
+                                    )
+                                    .on_hover_text(&tooltip);
+
+                                    // 5. Funding Rate
+                                    let (fr_txt, fr_col) = match item.funding_rate {
+                                        Some(fr) => {
+                                            let c = if fr <= -0.0005 {
+                                                SHORT_RED
+                                            } else if fr >= 0.0006 {
+                                                LIVE_ORANGE
+                                            } else if fr.abs() >= 0.0003 {
+                                                GOLD
+                                            } else {
+                                                DIM
+                                            };
+                                            (format!("{:+.3}%", fr * 100.0), c)
+                                        }
+                                        None => ("—".to_owned(), MUTED),
+                                    };
+                                    ui.add_sized(
+                                        [col_fr, 20.0],
+                                        egui::Label::new(
+                                            RichText::new(fr_txt)
+                                                .size(10.5)
+                                                .monospace()
+                                                .color(fr_col),
+                                        ),
+                                    )
+                                    .on_hover_text(&tooltip);
+
+                                    // 6. Reason tags (top 2 concise)
+                                    let tag_summary = item
+                                        .reason_tags
+                                        .iter()
+                                        .take(2)
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                        .join(" · ");
+                                    ui.add_sized(
+                                        [col_tags, 20.0],
+                                        egui::Label::new(
+                                            RichText::new(tag_summary)
+                                                .size(10.5)
+                                                .color(if is_extreme { LIVE_ORANGE } else { DIM }),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&tooltip);
+
+                                    // 7. Actions: 观测 (sync chart + live ticket) & +池 / ✓池
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(col_act, 20.0),
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.set_min_width(col_act);
+                                            ui.set_max_width(col_act);
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new(if in_pool {
+                                                            "✓池"
+                                                        } else {
+                                                            "+池"
+                                                        })
+                                                        .size(10.0)
+                                                        .color(if in_pool {
+                                                            ACCENT_LAVENDER
+                                                        } else {
+                                                            DIM
+                                                        }),
+                                                    )
+                                                    .fill(if in_pool {
+                                                        Color32::from_rgba_unmultiplied(
+                                                            138, 118, 252, 42,
+                                                        )
+                                                    } else {
+                                                        WELL
+                                                    })
+                                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                                    .corner_radius(5.0),
+                                                )
+                                                .on_hover_text(if in_pool {
+                                                    "已加入观测池（点击移除）"
+                                                } else {
+                                                    "加入上方观测池并同步至交易自选"
+                                                })
+                                                .clicked()
+                                            {
+                                                toggle_pool_sym = Some(item.symbol.clone());
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        RichText::new("看图观测")
+                                                            .size(10.0)
+                                                            .strong()
+                                                            .color(INK),
+                                                    )
+                                                    .fill(Color32::from_rgba_unmultiplied(
+                                                        98, 200, 245, 42,
+                                                    ))
+                                                    .stroke(Stroke::new(
+                                                        1.0_f32,
+                                                        Color32::from_rgba_unmultiplied(
+                                                            98, 200, 245, 165,
+                                                        ),
+                                                    ))
+                                                    .corner_radius(5.0),
+                                                )
+                                                .on_hover_text(
+                                                    "立即在上方实盘 K 线图与下单面板加载该山寨币",
+                                                )
+                                                .clicked()
+                                            {
+                                                observe_sym = Some(item.symbol.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                    }
+                });
+        });
+
+        if trigger_scan {
+            self.maybe_fetch_alt_gainers(manual_proxy, true);
+        }
+        if let Some(sym) = toggle_pool_sym {
+            self.toggle_observe_coin(&sym);
+        }
+        if let Some(sym) = observe_sym {
+            if !self.watchlist.iter().any(|s| s == &sym) {
+                self.watchlist.push(sym.clone());
+                self.save_watchlist();
+                self.symbols_dirty = true;
+            }
+            self.set_symbol(&sym);
+            self.feedback = Some((
+                true,
+                format!("已切换至山寨币观测目标 {sym}USDT（上方 K 线已联动）"),
+            ));
+            action = Some(PaperUiAction::SyncLiveChart(sym));
+        }
+
+        action
+    }
+
     fn render_bottom_tabs(
         &mut self,
         ui: &mut egui::Ui,
@@ -3620,13 +4851,33 @@ impl PaperSentinelPanel {
                 ui.separator();
 
                 if is_perp && self.live_bottom_tab == LiveBottomTab::Positions {
+                    let open_ords = self
+                        .live_balance
+                        .as_ref()
+                        .filter(|b| {
+                            b.exchange == self.order_exchange
+                                && b.market_kind == MarketKind::Perpetual
+                        })
+                        .map(|b| b.open_orders_count)
+                        .unwrap_or(0);
+                    if open_ords > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "当前另有 {open_ords} 笔未成交限价挂单在交易所撮合中（成交后会自动出现在下方持仓列表）。"
+                            ))
+                            .size(11.0)
+                            .color(ACCENT_CYAN),
+                        );
+                    }
                     if live_positions.is_empty() {
                         ui.label(
-                            RichText::new("当前交易所暂无活跃永续合约持仓（配置 API 后点「刷新余额/持仓」即可同步实时仓位与强平价）。")
+                            RichText::new("当前交易所暂无活跃永续合约持仓（配置 API 后点「刷新余额/持仓」即可同步实时仓位、强平价与止盈止损）。")
                                 .size(11.5)
                                 .color(MUTED),
                         );
                     } else {
+                        let mut submit_tpsl: Option<(LivePerpPosition, String, String)> = None;
+                        let mut cancel_tpsl_edit = false;
                         for pos in &live_positions {
                             let side_col = if pos.is_long { LONG_GREEN } else { SHORT_RED };
                             let side_zh = if pos.is_long { "做多" } else { "做空" };
@@ -3640,6 +4891,9 @@ impl PaperSentinelPanel {
                             } else {
                                 "张"
                             };
+                            let is_editing = self.live_pos_tpsl_draft.as_ref().is_some_and(|d| {
+                                d.symbol == pos.symbol && d.is_long == pos.is_long
+                            });
                             Self::show_full_width_subcard(ui, |ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
@@ -3679,6 +4933,49 @@ impl PaperSentinelPanel {
                                                 .color(GOLD),
                                         );
                                     }
+                                    if let Some(tp) = pos.tp_price {
+                                        ui.label(
+                                            RichText::new(format!("止盈 ${}", format_price(tp)))
+                                                .size(11.0)
+                                                .color(LONG_GREEN),
+                                        );
+                                    }
+                                    if let Some(sl) = pos.sl_price {
+                                        ui.label(
+                                            RichText::new(format!("止损 ${}", format_price(sl)))
+                                                .size(11.0)
+                                                .color(SHORT_RED),
+                                        );
+                                    }
+                                    if ui
+                                        .small_button(
+                                            RichText::new(if is_editing {
+                                                "收起止盈止损"
+                                            } else {
+                                                "设止盈止损"
+                                            })
+                                            .strong()
+                                            .color(GOLD),
+                                        )
+                                        .clicked()
+                                    {
+                                        if is_editing {
+                                            cancel_tpsl_edit = true;
+                                        } else {
+                                            self.live_pos_tpsl_draft = Some(LivePosTpSlDraft {
+                                                symbol: pos.symbol.clone(),
+                                                is_long: pos.is_long,
+                                                tp_input: pos
+                                                    .tp_price
+                                                    .map(format_price)
+                                                    .unwrap_or_default(),
+                                                sl_input: pos
+                                                    .sl_price
+                                                    .map(format_price)
+                                                    .unwrap_or_default(),
+                                            });
+                                        }
+                                    }
                                     if ui
                                         .small_button(
                                             RichText::new("市价平仓").strong().color(SHORT_RED),
@@ -3688,7 +4985,117 @@ impl PaperSentinelPanel {
                                         self.prepare_live_close_position(pos);
                                     }
                                 });
+
+                                if is_editing {
+                                    if let Some(draft) = self.live_pos_tpsl_draft.as_mut() {
+                                        let ref_px = if pos.mark_price > 0.0 {
+                                            pos.mark_price
+                                        } else {
+                                            pos.entry_price
+                                        };
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            ui.label(
+                                                RichText::new("止盈触发:")
+                                                    .size(11.0)
+                                                    .color(LONG_GREEN),
+                                            );
+                                            ui.add_sized(
+                                                Vec2::new(112.0, 24.0),
+                                                egui::TextEdit::singleline(&mut draft.tp_input)
+                                                    .hint_text("止盈价 (USDT)")
+                                                    .vertical_align(egui::Align::Center),
+                                            );
+                                            ui.label(
+                                                RichText::new("止损触发:")
+                                                    .size(11.0)
+                                                    .color(SHORT_RED),
+                                            );
+                                            ui.add_sized(
+                                                Vec2::new(112.0, 24.0),
+                                                egui::TextEdit::singleline(&mut draft.sl_input)
+                                                    .hint_text("止损价 (USDT)")
+                                                    .vertical_align(egui::Align::Center),
+                                            );
+                                            if ref_px > 0.0 {
+                                                let tp_mult = |pct: f64| {
+                                                    if pos.is_long {
+                                                        ref_px * (1.0 + pct)
+                                                    } else {
+                                                        ref_px * (1.0 - pct)
+                                                    }
+                                                };
+                                                let sl_mult = |pct: f64| {
+                                                    if pos.is_long {
+                                                        ref_px * (1.0 - pct)
+                                                    } else {
+                                                        ref_px * (1.0 + pct)
+                                                    }
+                                                };
+                                                if ui
+                                                    .small_button(
+                                                        RichText::new("盈5%/损3%")
+                                                            .size(10.0)
+                                                            .color(DIM),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    draft.tp_input = format_price(tp_mult(0.05));
+                                                    draft.sl_input = format_price(sl_mult(0.03));
+                                                }
+                                                if ui
+                                                    .small_button(
+                                                        RichText::new("盈10%/损5%")
+                                                            .size(10.0)
+                                                            .color(DIM),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    draft.tp_input = format_price(tp_mult(0.10));
+                                                    draft.sl_input = format_price(sl_mult(0.05));
+                                                }
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    !self.order_busy,
+                                                    egui::Button::new(
+                                                        RichText::new(if self.order_busy {
+                                                            "提交中…"
+                                                        } else {
+                                                            "提交止盈止损"
+                                                        })
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(INK),
+                                                    )
+                                                    .fill(Color32::from_rgba_unmultiplied(
+                                                        240, 185, 11, 52,
+                                                    ))
+                                                    .stroke(Stroke::new(1.0_f32, GOLD))
+                                                    .corner_radius(5.0),
+                                                )
+                                                .clicked()
+                                            {
+                                                submit_tpsl = Some((
+                                                    pos.clone(),
+                                                    draft.tp_input.clone(),
+                                                    draft.sl_input.clone(),
+                                                ));
+                                            }
+                                            if ui.small_button("取消").clicked() {
+                                                cancel_tpsl_edit = true;
+                                            }
+                                        });
+                                    }
+                                }
                             });
+                        }
+                        if cancel_tpsl_edit {
+                            self.live_pos_tpsl_draft = None;
+                        }
+                        if let Some((pos, tp_s, sl_s)) = submit_tpsl {
+                            self.spawn_submit_live_tpsl(&pos, &tp_s, &sl_s, manual_proxy.clone());
                         }
                     }
                 } else if self.live_receipts.is_empty() {

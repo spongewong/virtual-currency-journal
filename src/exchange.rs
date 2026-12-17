@@ -575,6 +575,15 @@ pub struct LivePerpPosition {
     pub leverage: f64,
     pub liquidation_price: Option<f64>,
     pub margin_mode: MarginMode,
+    /// True when the position belongs to a dual/hedge position-mode account.
+    #[serde(default)]
+    pub dual_mode: bool,
+    /// Active exchange-side Take-Profit trigger price if detected.
+    #[serde(default)]
+    pub tp_price: Option<f64>,
+    /// Active exchange-side Stop-Loss trigger price if detected.
+    #[serde(default)]
+    pub sl_price: Option<f64>,
 }
 
 /// Real-time spot or perpetual account balance snapshot returned by the exchange private API.
@@ -589,8 +598,26 @@ pub struct LiveBalance {
     #[serde(default)]
     pub positions: Vec<LivePerpPosition>,
     #[serde(default)]
+    pub open_orders_count: usize,
+    #[serde(default)]
+    pub dual_mode: bool,
+    #[serde(default)]
     pub contract_spec: ContractSpec,
     pub updated_ms: i64,
+}
+
+/// Request to place exchange-side Take-Profit / Stop-Loss trigger orders on a perpetual position.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LiveTpSlRequest {
+    pub exchange: ExchangeKind,
+    pub symbol: String,
+    pub is_long: bool,
+    pub margin_mode: MarginMode,
+    #[serde(default)]
+    pub dual_mode: bool,
+    pub ref_price: f64,
+    pub take_profit: Option<f64>,
+    pub stop_loss: Option<f64>,
 }
 
 /// Parsed receipt returned after submitting a real order to Binance / OKX / Gate.io.
@@ -1654,9 +1681,45 @@ impl ExchangeClient {
             usdt_available,
             base_available,
             positions: Vec::new(),
+            open_orders_count: 0,
+            dual_mode: false,
             contract_spec: ContractSpec::default(),
             updated_ms: now_ms,
         })
+    }
+
+    fn gate_signed_get(
+        &self,
+        path: &str,
+        query: &str,
+        creds: &ExchangeCredentials,
+    ) -> Result<Value, String> {
+        let ts_sec = (Utc::now().timestamp_millis() / 1000).to_string();
+        let empty_hash = sha512_hex("");
+        let sig = hmac_sha512_hex(
+            &creds.api_secret,
+            &format!("GET\n{path}\n{query}\n{empty_hash}\n{ts_sec}"),
+        );
+        let mut headers = BTreeMap::new();
+        headers.insert("KEY".into(), creds.api_key.clone());
+        headers.insert("Timestamp".into(), ts_sec);
+        headers.insert("SIGN".into(), sig);
+        headers.insert("Accept".into(), "application/json".into());
+        let url = if query.is_empty() {
+            format!("{GATE_HOST}{path}")
+        } else {
+            format!("{GATE_HOST}{path}?{query}")
+        };
+        let req = SignedRequest {
+            exchange: ExchangeKind::Gate,
+            method: "GET".into(),
+            url,
+            headers,
+            body: String::new(),
+            dry_run: false,
+        };
+        let (_, body) = self.execute_signed(&req)?;
+        Ok(body)
     }
 
     fn fetch_live_perpetual_state(
@@ -1667,7 +1730,7 @@ impl ExchangeClient {
         now_ms: i64,
     ) -> Result<LiveBalance, String> {
         let spec = self.fetch_contract_spec(exchange, base);
-        let (usdt_available, positions) = match exchange {
+        let (usdt_available, positions, open_orders_count, dual_mode) = match exchange {
             ExchangeKind::Binance => {
                 let bal_query = format!("recvWindow=5000&timestamp={now_ms}");
                 let bal_sig = hex::encode(hmac_sha256_bytes(&creds.api_secret, &bal_query));
@@ -1697,16 +1760,42 @@ impl ExchangeClient {
                     url: format!(
                         "{BINANCE_FUTURES_HOST}/fapi/v2/positionRisk?{pos_query}&signature={pos_sig}"
                     ),
-                    headers,
+                    headers: headers.clone(),
                     body: String::new(),
                     dry_run: false,
                 };
-                let positions = self
+                let mut positions = self
                     .execute_signed(&pos_req)
                     .ok()
                     .and_then(|(_, b)| parse_binance_futures_positions(&b).ok())
                     .unwrap_or_default();
-                (usdt, positions)
+                let dual_mode = positions.iter().any(|p| p.dual_mode);
+
+                // Query open orders (also extracts active STOP_MARKET / TAKE_PROFIT_MARKET TP/SL!)
+                let ord_query = format!(
+                    "recvWindow=5000&timestamp={}",
+                    Utc::now().timestamp_millis()
+                );
+                let ord_sig = hex::encode(hmac_sha256_bytes(&creds.api_secret, &ord_query));
+                let ord_req = SignedRequest {
+                    exchange,
+                    method: "GET".into(),
+                    url: format!(
+                        "{BINANCE_FUTURES_HOST}/fapi/v1/openOrders?{ord_query}&signature={ord_sig}"
+                    ),
+                    headers,
+                    body: String::new(),
+                    dry_run: false,
+                };
+                let open_orders_count = self
+                    .execute_signed(&ord_req)
+                    .ok()
+                    .and_then(|(_, b)| {
+                        attach_binance_open_tpsl(&b, &mut positions);
+                        b.as_array().map(|a| a.len())
+                    })
+                    .unwrap_or(0);
+                (usdt, positions, open_orders_count, dual_mode)
             }
             ExchangeKind::Okx => {
                 let ts_iso = DateTime::<Utc>::from_timestamp_millis(now_ms)
@@ -1763,56 +1852,78 @@ impl ExchangeClient {
                     .ok()
                     .and_then(|(_, b)| parse_okx_swap_positions(&b).ok())
                     .unwrap_or_default();
-                (usdt, positions)
+                let dual_mode = positions.iter().any(|p| p.dual_mode);
+                (usdt, positions, 0, dual_mode)
             }
             ExchangeKind::Gate => {
-                let ts_sec = (now_ms / 1000).to_string();
-                let empty_hash = sha512_hex("");
-                let bal_path = "/api/v4/futures/usdt/accounts";
-                let bal_sig = hmac_sha512_hex(
-                    &creds.api_secret,
-                    &format!("GET\n{bal_path}\n\n{empty_hash}\n{ts_sec}"),
-                );
-                let mut bal_headers = BTreeMap::new();
-                bal_headers.insert("KEY".into(), creds.api_key.clone());
-                bal_headers.insert("Timestamp".into(), ts_sec.clone());
-                bal_headers.insert("SIGN".into(), bal_sig);
-                bal_headers.insert("Accept".into(), "application/json".into());
-                let bal_req = SignedRequest {
-                    exchange,
-                    method: "GET".into(),
-                    url: format!("{GATE_HOST}{bal_path}"),
-                    headers: bal_headers,
-                    body: String::new(),
-                    dry_run: false,
-                };
-                let (_, bal_body) = self.execute_signed(&bal_req)?;
+                let bal_body = self.gate_signed_get("/api/v4/futures/usdt/accounts", "", creds)?;
                 let usdt = parse_gate_futures_balance(&bal_body)?;
+                let account_dual_mode = bal_body["in_dual_mode"].as_bool().unwrap_or(false);
 
-                let pos_path = "/api/v4/futures/usdt/positions";
-                let pos_sig = hmac_sha512_hex(
-                    &creds.api_secret,
-                    &format!("GET\n{pos_path}\n\n{empty_hash}\n{ts_sec}"),
-                );
-                let mut pos_headers = BTreeMap::new();
-                pos_headers.insert("KEY".into(), creds.api_key.clone());
-                pos_headers.insert("Timestamp".into(), ts_sec);
-                pos_headers.insert("SIGN".into(), pos_sig);
-                pos_headers.insert("Accept".into(), "application/json".into());
-                let pos_req = SignedRequest {
-                    exchange,
-                    method: "GET".into(),
-                    url: format!("{GATE_HOST}{pos_path}"),
-                    headers: pos_headers,
-                    body: String::new(),
-                    dry_run: false,
-                };
-                let positions = self
-                    .execute_signed(&pos_req)
+                // Gate.io GET /futures/usdt/positions MUST pass `holding=true` (and paginate
+                // limit/offset) so closed historical contracts (size=0) never crowd out or
+                // truncate currently open positions!
+                let mut positions: Vec<LivePerpPosition> = Vec::new();
+                let mut fetched_ok = false;
+                for page in 0..5usize {
+                    let offset = page * 100;
+                    let query = format!("holding=true&limit=100&offset={offset}");
+                    match self.gate_signed_get("/api/v4/futures/usdt/positions", &query, creds) {
+                        Ok(body) if body.is_array() => {
+                            fetched_ok = true;
+                            let raw_len = body.as_array().map(|a| a.len()).unwrap_or(0);
+                            if let Ok(mut parsed) = parse_gate_futures_positions(&body) {
+                                for p in &mut parsed {
+                                    if account_dual_mode {
+                                        p.dual_mode = true;
+                                    }
+                                }
+                                positions.extend(parsed);
+                            }
+                            if raw_len < 100 {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                if !fetched_ok {
+                    // Fallback: bare holding=true, then legacy unparameterized query.
+                    let body = self
+                        .gate_signed_get("/api/v4/futures/usdt/positions", "holding=true", creds)
+                        .or_else(|_| {
+                            self.gate_signed_get("/api/v4/futures/usdt/positions", "", creds)
+                        });
+                    if let Ok(b) = body {
+                        if let Ok(mut parsed) = parse_gate_futures_positions(&b) {
+                            for p in &mut parsed {
+                                if account_dual_mode {
+                                    p.dual_mode = true;
+                                }
+                            }
+                            positions = parsed;
+                        }
+                    }
+                }
+
+                // Attach active TP/SL price-triggered orders to their matching positions.
+                if let Ok(po_body) = self.gate_signed_get(
+                    "/api/v4/futures/usdt/price_orders",
+                    "status=open&limit=100",
+                    creds,
+                ) {
+                    attach_gate_open_tpsl(&po_body, &mut positions);
+                }
+
+                // Also count resting unfilled limit orders so users immediately see pending entries.
+                let open_orders_count = self
+                    .gate_signed_get("/api/v4/futures/usdt/orders", "status=open", creds)
                     .ok()
-                    .and_then(|(_, b)| parse_gate_futures_positions(&b).ok())
-                    .unwrap_or_default();
-                (usdt, positions)
+                    .and_then(|b| b.as_array().map(|a| a.len()))
+                    .unwrap_or(0);
+
+                let dual_mode = account_dual_mode || positions.iter().any(|p| p.dual_mode);
+                (usdt, positions, open_orders_count, dual_mode)
             }
         };
         Ok(LiveBalance {
@@ -1822,6 +1933,8 @@ impl ExchangeClient {
             usdt_available,
             base_available: 0.0,
             positions,
+            open_orders_count,
+            dual_mode,
             contract_spec: spec,
             updated_ms: now_ms,
         })
@@ -1950,6 +2063,16 @@ pub fn parse_binance_futures_positions(val: &Value) -> Result<Vec<LivePerpPositi
         }
         let raw_sym = row["symbol"].as_str().unwrap_or_default();
         let sym = normalize_pair(raw_sym).0;
+        let pos_side = row["positionSide"].as_str().unwrap_or("BOTH");
+        let dual_mode = pos_side.eq_ignore_ascii_case("LONG")
+            || pos_side.eq_ignore_ascii_case("SHORT");
+        let is_long = if pos_side.eq_ignore_ascii_case("LONG") {
+            true
+        } else if pos_side.eq_ignore_ascii_case("SHORT") {
+            false
+        } else {
+            amt > 0.0
+        };
         let margin_mode = if row["marginType"]
             .as_str()
             .unwrap_or_default()
@@ -1962,7 +2085,7 @@ pub fn parse_binance_futures_positions(val: &Value) -> Result<Vec<LivePerpPositi
         out.push(LivePerpPosition {
             exchange: ExchangeKind::Binance,
             symbol: sym,
-            is_long: amt > 0.0,
+            is_long,
             size: amt.abs(),
             entry_price: parse_num(&row["entryPrice"]).unwrap_or(0.0),
             mark_price: parse_num(&row["markPrice"]).unwrap_or(0.0),
@@ -1970,6 +2093,9 @@ pub fn parse_binance_futures_positions(val: &Value) -> Result<Vec<LivePerpPositi
             leverage: parse_num(&row["leverage"]).unwrap_or(1.0).max(1.0),
             liquidation_price: parse_num(&row["liquidationPrice"]).filter(|v| *v > 0.0),
             margin_mode,
+            dual_mode,
+            tp_price: None,
+            sl_price: None,
         });
     }
     Ok(out)
@@ -1998,6 +2124,7 @@ pub fn parse_okx_swap_positions(val: &Value) -> Result<Vec<LivePerpPosition>, St
             .unwrap_or(inst_id)
             .to_ascii_uppercase();
         let pos_side = row["posSide"].as_str().unwrap_or("net");
+        let dual_mode = pos_side == "long" || pos_side == "short";
         let is_long = match pos_side {
             "long" => true,
             "short" => false,
@@ -2023,6 +2150,9 @@ pub fn parse_okx_swap_positions(val: &Value) -> Result<Vec<LivePerpPosition>, St
             leverage: parse_num(&row["lever"]).unwrap_or(1.0).max(1.0),
             liquidation_price: parse_num(&row["liqPx"]).filter(|v| *v > 0.0),
             margin_mode,
+            dual_mode,
+            tp_price: None,
+            sl_price: None,
         });
     }
     Ok(out)
@@ -2050,6 +2180,15 @@ pub fn parse_gate_futures_positions(val: &Value) -> Result<Vec<LivePerpPosition>
         }
         let contract = row["contract"].as_str().unwrap_or_default();
         let sym = normalize_pair(contract).0;
+        let mode = row["mode"].as_str().unwrap_or("single");
+        let dual_mode = mode == "dual_long"
+            || mode == "dual_short"
+            || row["dual_mode"].as_bool().unwrap_or(false);
+        let is_long = match mode {
+            "dual_long" => true,
+            "dual_short" => false,
+            _ => sz > 0.0,
+        };
         let lev = parse_num(&row["leverage"]).unwrap_or(0.0);
         let (margin_mode, effective_lev) = if lev <= 0.0 {
             (
@@ -2062,7 +2201,7 @@ pub fn parse_gate_futures_positions(val: &Value) -> Result<Vec<LivePerpPosition>
         out.push(LivePerpPosition {
             exchange: ExchangeKind::Gate,
             symbol: sym,
-            is_long: sz > 0.0,
+            is_long,
             size: sz.abs(),
             entry_price: parse_num(&row["entry_price"]).unwrap_or(0.0),
             mark_price: parse_num(&row["mark_price"]).unwrap_or(0.0),
@@ -2070,9 +2209,481 @@ pub fn parse_gate_futures_positions(val: &Value) -> Result<Vec<LivePerpPosition>
             leverage: effective_lev,
             liquidation_price: parse_num(&row["liq_price"]).filter(|v| *v > 0.0),
             margin_mode,
+            dual_mode,
+            tp_price: None,
+            sl_price: None,
         });
     }
     Ok(out)
+}
+
+/// Attaches active Gate.io price-triggered TP/SL orders onto matching positions.
+pub fn attach_gate_open_tpsl(val: &Value, positions: &mut [LivePerpPosition]) {
+    let Some(rows) = val.as_array() else {
+        return;
+    };
+    for row in rows {
+        let initial = &row["initial"];
+        let trigger = &row["trigger"];
+        let contract = initial["contract"].as_str().unwrap_or_default();
+        if contract.is_empty() {
+            continue;
+        }
+        let sym = normalize_pair(contract).0;
+        let Some(trig_px) = parse_num(&trigger["price"]).filter(|p| *p > 0.0) else {
+            continue;
+        };
+        let rule = parse_i64(&trigger["rule"]).unwrap_or(0);
+        let ord_type = row["order_type"].as_str().unwrap_or_default();
+        let auto_size = initial["auto_size"].as_str().unwrap_or_default();
+        let init_sz = parse_num(&initial["size"]).unwrap_or(0.0);
+        let targets_long = if ord_type.contains("long") || auto_size == "close_long" {
+            Some(true)
+        } else if ord_type.contains("short") || auto_size == "close_short" {
+            Some(false)
+        } else if init_sz < 0.0 {
+            Some(true)
+        } else if init_sz > 0.0 {
+            Some(false)
+        } else {
+            None
+        };
+        for pos in positions.iter_mut() {
+            if pos.symbol != sym {
+                continue;
+            }
+            if let Some(tl) = targets_long {
+                if pos.is_long != tl {
+                    continue;
+                }
+            }
+            let is_tp = if pos.is_long {
+                rule == 1 || (rule == 0 && trig_px > pos.entry_price)
+            } else {
+                rule == 2 || (rule == 0 && trig_px < pos.entry_price)
+            };
+            if is_tp {
+                pos.tp_price = Some(trig_px);
+            } else {
+                pos.sl_price = Some(trig_px);
+            }
+        }
+    }
+}
+
+/// Attaches active Binance USD-M STOP_MARKET / TAKE_PROFIT_MARKET orders onto matching positions.
+pub fn attach_binance_open_tpsl(val: &Value, positions: &mut [LivePerpPosition]) {
+    let Some(rows) = val.as_array() else {
+        return;
+    };
+    for row in rows {
+        let otype = row["type"].as_str().unwrap_or_default();
+        let is_tp = otype.starts_with("TAKE_PROFIT");
+        let is_sl = otype == "STOP" || otype == "STOP_MARKET";
+        if !is_tp && !is_sl {
+            continue;
+        }
+        let raw_sym = row["symbol"].as_str().unwrap_or_default();
+        let sym = normalize_pair(raw_sym).0;
+        let Some(stop_px) = parse_num(&row["stopPrice"]).filter(|p| *p > 0.0) else {
+            continue;
+        };
+        let side = row["side"].as_str().unwrap_or_default();
+        let pos_side = row["positionSide"].as_str().unwrap_or("BOTH");
+        let targets_long = if pos_side.eq_ignore_ascii_case("LONG") {
+            Some(true)
+        } else if pos_side.eq_ignore_ascii_case("SHORT") {
+            Some(false)
+        } else if side.eq_ignore_ascii_case("SELL") {
+            Some(true)
+        } else if side.eq_ignore_ascii_case("BUY") {
+            Some(false)
+        } else {
+            None
+        };
+        for pos in positions.iter_mut() {
+            if pos.symbol != sym {
+                continue;
+            }
+            if let Some(tl) = targets_long {
+                if pos.is_long != tl {
+                    continue;
+                }
+            }
+            if is_tp {
+                pos.tp_price = Some(stop_px);
+            } else {
+                pos.sl_price = Some(stop_px);
+            }
+        }
+    }
+}
+
+/// Validates Take-Profit & Stop-Loss trigger prices relative to position side & reference price.
+pub fn validate_tpsl_prices(
+    is_long: bool,
+    ref_price: f64,
+    take_profit: Option<f64>,
+    stop_loss: Option<f64>,
+) -> Result<(), String> {
+    let tp = take_profit.filter(|v| v.is_finite() && *v > 0.0);
+    let sl = stop_loss.filter(|v| v.is_finite() && *v > 0.0);
+    if tp.is_none() && sl.is_none() {
+        return Err("请至少填写一个有效的止盈价或止损价".to_owned());
+    }
+    if ref_price.is_finite() && ref_price > 0.0 {
+        if is_long {
+            if let Some(t) = tp {
+                if t <= ref_price {
+                    return Err(format!(
+                        "做多止盈价 ({t}) 必须高于当前参考价 ({ref_price})"
+                    ));
+                }
+            }
+            if let Some(s) = sl {
+                if s >= ref_price {
+                    return Err(format!(
+                        "做多止损价 ({s}) 必须低于当前参考价 ({ref_price})"
+                    ));
+                }
+            }
+        } else {
+            if let Some(t) = tp {
+                if t >= ref_price {
+                    return Err(format!(
+                        "做空止盈价 ({t}) 必须低于当前参考价 ({ref_price})"
+                    ));
+                }
+            }
+            if let Some(s) = sl {
+                if s <= ref_price {
+                    return Err(format!(
+                        "做空止损价 ({s}) 必须高于当前参考价 ({ref_price})"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Builds cryptographically signed perpetual TP/SL trigger order requests for Binance, OKX, or Gate.io.
+pub fn build_signed_futures_tpsl_requests(
+    req: &LiveTpSlRequest,
+    creds: &ExchangeCredentials,
+    now_ms: i64,
+    dry_run: bool,
+) -> Result<Vec<(String, SignedRequest)>, String> {
+    if !creds.is_valid(req.exchange) {
+        return Err(format!("{} API 凭证不完整，无法签署止盈止损委托", req.exchange.label()));
+    }
+    validate_tpsl_prices(req.is_long, req.ref_price, req.take_profit, req.stop_loss)?;
+    let tp = req.take_profit.filter(|v| v.is_finite() && *v > 0.0);
+    let sl = req.stop_loss.filter(|v| v.is_finite() && *v > 0.0);
+
+    let mut out = Vec::new();
+    match req.exchange {
+        ExchangeKind::Binance => {
+            let pair = format_perpetual_symbol(ExchangeKind::Binance, &req.symbol);
+            let close_side = if req.is_long { "SELL" } else { "BUY" };
+            let pos_side_param = if req.dual_mode {
+                if req.is_long {
+                    "&positionSide=LONG"
+                } else {
+                    "&positionSide=SHORT"
+                }
+            } else {
+                ""
+            };
+            let specs: [(&str, &str, Option<f64>); 2] = [
+                ("止盈", "TAKE_PROFIT_MARKET", tp),
+                ("止损", "STOP_MARKET", sl),
+            ];
+            for (i, (label, ord_type, px_opt)) in specs.into_iter().enumerate() {
+                let Some(px) = px_opt else { continue };
+                let ts = now_ms + i as i64;
+                let query = format!(
+                    "symbol={pair}&side={close_side}&type={ord_type}&stopPrice={}&closePosition=true&workingType=MARK_PRICE&priceProtect=true{pos_side_param}&recvWindow=5000&timestamp={ts}",
+                    fmt_decimal(px)
+                );
+                let sig = hex::encode(hmac_sha256_bytes(&creds.api_secret, &query));
+                let mut headers = BTreeMap::new();
+                headers.insert("X-MBX-APIKEY".into(), creds.api_key.clone());
+                headers.insert(
+                    "Content-Type".into(),
+                    "application/x-www-form-urlencoded".into(),
+                );
+                out.push((
+                    label.to_owned(),
+                    SignedRequest {
+                        exchange: ExchangeKind::Binance,
+                        method: "POST".into(),
+                        url: format!("{BINANCE_FUTURES_HOST}/fapi/v1/order?{query}&signature={sig}"),
+                        headers,
+                        body: String::new(),
+                        dry_run,
+                    },
+                ));
+            }
+        }
+        ExchangeKind::Okx => {
+            let inst_id = format_perpetual_symbol(ExchangeKind::Okx, &req.symbol);
+            let close_side = if req.is_long { "sell" } else { "buy" };
+            let ord_type = if tp.is_some() && sl.is_some() {
+                "oco"
+            } else {
+                "conditional"
+            };
+            let mut map = serde_json::Map::new();
+            map.insert("instId".into(), json!(inst_id));
+            map.insert("tdMode".into(), json!(req.margin_mode.okx_code()));
+            map.insert("side".into(), json!(close_side));
+            map.insert("ordType".into(), json!(ord_type));
+            map.insert("closeFraction".into(), json!("1"));
+            map.insert("reduceOnly".into(), json!(true));
+            if req.dual_mode {
+                map.insert(
+                    "posSide".into(),
+                    json!(if req.is_long { "long" } else { "short" }),
+                );
+            }
+            if let Some(t) = tp {
+                map.insert("tpTriggerPx".into(), json!(fmt_decimal(t)));
+                map.insert("tpOrdPx".into(), json!("-1"));
+                map.insert("tpTriggerPxType".into(), json!("last"));
+            }
+            if let Some(s) = sl {
+                map.insert("slTriggerPx".into(), json!(fmt_decimal(s)));
+                map.insert("slOrdPx".into(), json!("-1"));
+                map.insert("slTriggerPxType".into(), json!("last"));
+            }
+            let body = Value::Object(map).to_string();
+            let path = "/api/v5/trade/order-algo";
+            let ts_iso = DateTime::<Utc>::from_timestamp_millis(now_ms)
+                .unwrap_or_else(Utc::now)
+                .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                .to_string();
+            let prehash = format!("{ts_iso}POST{path}{body}");
+            let sig = BASE64.encode(hmac_sha256_bytes(&creds.api_secret, &prehash));
+            let mut headers = BTreeMap::new();
+            headers.insert("OK-ACCESS-KEY".into(), creds.api_key.clone());
+            headers.insert("OK-ACCESS-SIGN".into(), sig);
+            headers.insert("OK-ACCESS-TIMESTAMP".into(), ts_iso);
+            headers.insert(
+                "OK-ACCESS-PASSPHRASE".into(),
+                creds.passphrase.clone().unwrap_or_default(),
+            );
+            headers.insert("Content-Type".into(), "application/json".into());
+            let label = match (tp.is_some(), sl.is_some()) {
+                (true, true) => "止盈+止损",
+                (true, false) => "止盈",
+                _ => "止损",
+            };
+            out.push((
+                label.to_owned(),
+                SignedRequest {
+                    exchange: ExchangeKind::Okx,
+                    method: "POST".into(),
+                    url: format!("{}{path}", OKX_HOSTS[0]),
+                    headers,
+                    body,
+                    dry_run,
+                },
+            ));
+        }
+        ExchangeKind::Gate => {
+            let contract = format_perpetual_symbol(ExchangeKind::Gate, &req.symbol);
+            let order_type = if req.is_long {
+                "close-long-position"
+            } else {
+                "close-short-position"
+            };
+            let path = "/api/v4/futures/usdt/price_orders";
+            let specs: [(&str, Option<f64>, i32); 2] = [
+                ("止盈", tp, if req.is_long { 1 } else { 2 }),
+                ("止损", sl, if req.is_long { 2 } else { 1 }),
+            ];
+            for (label, px_opt, rule) in specs {
+                let Some(px) = px_opt else { continue };
+                let mut initial = serde_json::Map::new();
+                initial.insert("contract".into(), json!(contract));
+                initial.insert("size".into(), json!(0));
+                initial.insert("price".into(), json!("0"));
+                initial.insert("tif".into(), json!("ioc"));
+                initial.insert("reduce_only".into(), json!(true));
+                if req.dual_mode {
+                    initial.insert(
+                        "auto_size".into(),
+                        json!(if req.is_long {
+                            "close_long"
+                        } else {
+                            "close_short"
+                        }),
+                    );
+                } else {
+                    initial.insert("close".into(), json!(true));
+                }
+                let body = json!({
+                    "initial": Value::Object(initial),
+                    "trigger": {
+                        "strategy_type": 0,
+                        "price_type": 0,
+                        "price": fmt_decimal(px),
+                        "rule": rule,
+                        "expiration": 2592000
+                    },
+                    "order_type": order_type
+                })
+                .to_string();
+                let ts_sec = (now_ms / 1000).to_string();
+                let body_hash = sha512_hex(&body);
+                let sign_payload = format!("POST\n{path}\n\n{body_hash}\n{ts_sec}");
+                let sig = hmac_sha512_hex(&creds.api_secret, &sign_payload);
+                let mut headers = BTreeMap::new();
+                headers.insert("KEY".into(), creds.api_key.clone());
+                headers.insert("Timestamp".into(), ts_sec);
+                headers.insert("SIGN".into(), sig);
+                headers.insert("Content-Type".into(), "application/json".into());
+                headers.insert("Accept".into(), "application/json".into());
+                out.push((
+                    label.to_owned(),
+                    SignedRequest {
+                        exchange: ExchangeKind::Gate,
+                        method: "POST".into(),
+                        url: format!("{GATE_HOST}{path}"),
+                        headers,
+                        body,
+                        dry_run,
+                    },
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+impl ExchangeClient {
+    /// Submits real exchange-side Take-Profit / Stop-Loss trigger orders for a live perpetual
+    /// position on Gate.io, Binance, or OKX. Automatically retries Gate.io single/dual mode on
+    /// `auto_size` / `close` mismatch so both classic and hedge-mode accounts succeed cleanly.
+    pub fn place_futures_tpsl_confirmed(
+        &self,
+        req: &LiveTpSlRequest,
+        creds: &ExchangeCredentials,
+    ) -> Result<Vec<LiveOrderReceipt>, String> {
+        let signed_list =
+            build_signed_futures_tpsl_requests(req, creds, Utc::now().timestamp_millis(), false)?;
+        let base = normalize_pair(&req.symbol).0;
+        let close_side = if req.is_long {
+            OrderSide::Sell
+        } else {
+            OrderSide::Buy
+        };
+        let mut receipts = Vec::new();
+        for (label, signed) in signed_list {
+            let res = self.execute_signed(&signed);
+            let (_, body) = match res {
+                Ok(v) => v,
+                Err(err)
+                    if req.exchange == ExchangeKind::Gate
+                        && (err.contains("auto_size")
+                            || err.contains("AUTO_INVALID")
+                            || err.contains("DUAL")
+                            || err.contains("dual")
+                            || err.contains("close")) =>
+                {
+                    let mut flipped = req.clone();
+                    flipped.dual_mode = !req.dual_mode;
+                    let retry_list = build_signed_futures_tpsl_requests(
+                        &flipped,
+                        creds,
+                        Utc::now().timestamp_millis(),
+                        false,
+                    )?;
+                    let retry_req = retry_list
+                        .into_iter()
+                        .find(|(l, _)| l == &label)
+                        .map(|(_, s)| s)
+                        .ok_or_else(|| err.clone())?;
+                    self.execute_signed(&retry_req)?
+                }
+                Err(err) => return Err(format!("{label}委托失败: {err}")),
+            };
+            let order_id = match req.exchange {
+                ExchangeKind::Binance => {
+                    if let Some(msg) = body["msg"].as_str() {
+                        return Err(format!("Binance {label}委托被拒: {msg}"));
+                    }
+                    body["orderId"]
+                        .as_i64()
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "OK".into())
+                }
+                ExchangeKind::Okx => {
+                    let code = body["code"].as_str().unwrap_or("0");
+                    if code != "0" {
+                        let msg = body["data"]
+                            .get(0)
+                            .and_then(|d| d["sMsg"].as_str())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| body["msg"].as_str())
+                            .unwrap_or("未知错误");
+                        return Err(format!("OKX {label}委托被拒: {msg}"));
+                    }
+                    body["data"]
+                        .get(0)
+                        .and_then(|d| d["algoId"].as_str())
+                        .unwrap_or("OK")
+                        .to_owned()
+                }
+                ExchangeKind::Gate => {
+                    if let Some(msg) = body["message"].as_str() {
+                        return Err(format!("Gate.io {label}委托被拒: {msg}"));
+                    }
+                    body["id"]
+                        .as_i64()
+                        .map(|n| n.to_string())
+                        .or_else(|| body["id"].as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "OK".into())
+                }
+            };
+            let px_note = match label.as_str() {
+                "止盈" => req
+                    .take_profit
+                    .map(|p| format!(" @ ${}", fmt_decimal(p)))
+                    .unwrap_or_default(),
+                "止损" => req
+                    .stop_loss
+                    .map(|p| format!(" @ ${}", fmt_decimal(p)))
+                    .unwrap_or_default(),
+                _ => {
+                    let tp_s = req
+                        .take_profit
+                        .map(|p| format!("TP ${}", fmt_decimal(p)))
+                        .unwrap_or_default();
+                    let sl_s = req
+                        .stop_loss
+                        .map(|p| format!("SL ${}", fmt_decimal(p)))
+                        .unwrap_or_default();
+                    format!(" ({tp_s} / {sl_s})")
+                }
+            };
+            let pos_zh = if req.is_long { "多单" } else { "空单" };
+            receipts.push(LiveOrderReceipt {
+                exchange: req.exchange,
+                order_id: order_id.clone(),
+                status: "OPEN".into(),
+                symbol: base.clone(),
+                side: close_side,
+                summary: format!(
+                    "{} {base}{pos_zh}{label}挂单成功{px_note} | 单号 #{order_id}",
+                    req.exchange.label()
+                ),
+                raw_body: body,
+            });
+        }
+        Ok(receipts)
+    }
 }
 
 pub fn parse_gate_futures_book(val: &Value, symbol: &str) -> Result<OrderBook, String> {
@@ -2203,6 +2814,179 @@ fn parse_live_order_receipt(
                 raw_body: body,
             })
         }
+    }
+}
+
+impl ExchangeClient {
+    /// Scans full-market USDT altcoin gainers on the requested exchange, classifying each coin
+    /// into [`AltCapitalClass::Normal`] vs [`AltCapitalClass::Extreme`] using funding rate,
+    /// futures-spot basis, liquidity-to-move ratio, 24h amplitude, and spread.
+    pub fn fetch_alt_gainers(
+        &self,
+        exchange: ExchangeKind,
+    ) -> Result<(ExchangeKind, MarketKind, Vec<AltGainerTicker>), String> {
+        match exchange {
+            ExchangeKind::Gate => self.fetch_gate_alt_gainers(),
+            ExchangeKind::Binance => self.fetch_binance_alt_gainers(),
+            ExchangeKind::Okx => self.fetch_okx_alt_gainers(),
+        }
+    }
+
+    /// Scans altcoin gainers preferring `preferred` (defaulting to Gate.io perpetual when
+    /// another venue is geo-blocked or unreachable so real funding rates are preserved).
+    pub fn fetch_alt_gainers_with_fallback(
+        &self,
+        preferred: ExchangeKind,
+    ) -> Result<(ExchangeKind, MarketKind, Vec<AltGainerTicker>), String> {
+        let mut order = vec![preferred];
+        for ex in [ExchangeKind::Gate, ExchangeKind::Okx, ExchangeKind::Binance] {
+            if !order.contains(&ex) {
+                order.push(ex);
+            }
+        }
+        let mut last_err = String::new();
+        for ex in order {
+            match self.fetch_alt_gainers(ex) {
+                Ok((src, mkt, items)) if !items.is_empty() => return Ok((src, mkt, items)),
+                Ok(_) => last_err = format!("{} 未返回有效山寨币涨幅数据", ex.label()),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    fn fetch_gate_alt_gainers(
+        &self,
+    ) -> Result<(ExchangeKind, MarketKind, Vec<AltGainerTicker>), String> {
+        let url = format!("{GATE_HOST}/api/v4/futures/usdt/tickers");
+        let val = self.get_json(&url)?;
+        let items = parse_gate_futures_alt_gainers(&val)?;
+        if !items.is_empty() {
+            return Ok((ExchangeKind::Gate, MarketKind::Perpetual, items));
+        }
+        let spot_url = format!("{GATE_HOST}/api/v4/spot/tickers");
+        let spot_val = self.get_json(&spot_url)?;
+        let spot_items = parse_gate_spot_alt_gainers(&spot_val)?;
+        Ok((ExchangeKind::Gate, MarketKind::Spot, spot_items))
+    }
+
+    fn fetch_gate_funding_map(&self) -> std::collections::HashMap<String, (f64, Option<f64>, Option<f64>)> {
+        let mut map = std::collections::HashMap::new();
+        let url = format!("{GATE_HOST}/api/v4/futures/usdt/tickers");
+        let Ok(val) = self.get_json(&url) else {
+            return map;
+        };
+        let Some(rows) = val.as_array() else {
+            return map;
+        };
+        for row in rows {
+            let Some(contract) = row["contract"].as_str() else {
+                continue;
+            };
+            let Some(base) = contract.strip_suffix("_USDT") else {
+                continue;
+            };
+            let Some(fr) = parse_num(&row["funding_rate"]) else {
+                continue;
+            };
+            let mark = parse_num(&row["mark_price"]);
+            let index = parse_num(&row["index_price"]);
+            let basis = match (mark, index) {
+                (Some(m), Some(i)) if i > 0.0 => Some(((m - i) / i) * 100.0),
+                _ => None,
+            };
+            let last = parse_num(&row["last"]).unwrap_or(0.0);
+            let oi = parse_num(&row["total_size"])
+                .zip(parse_num(&row["quanto_multiplier"]))
+                .map(|(sz, mult)| sz * mult * last)
+                .filter(|v| *v > 0.0);
+            map.insert(base.to_ascii_uppercase(), (fr, basis, oi));
+        }
+        map
+    }
+
+    fn fetch_binance_alt_gainers(
+        &self,
+    ) -> Result<(ExchangeKind, MarketKind, Vec<AltGainerTicker>), String> {
+        // 1. Prefer Binance USD-M Futures (24h ticker + premiumIndex for funding & basis).
+        let ticker_url = format!("{BINANCE_FUTURES_HOST}/fapi/v1/ticker/24hr");
+        if let Ok(ticker_val) = self.get_json(&ticker_url) {
+            if ticker_val.is_array() {
+                let prem_url = format!("{BINANCE_FUTURES_HOST}/fapi/v1/premiumIndex");
+                let prem_val = self.get_json(&prem_url).ok();
+                if let Ok(items) =
+                    parse_binance_alt_gainers(&ticker_val, prem_val.as_ref(), MarketKind::Perpetual)
+                {
+                    if !items.is_empty() {
+                        return Ok((ExchangeKind::Binance, MarketKind::Perpetual, items));
+                    }
+                }
+            }
+        }
+        // 2. Fallback to Binance Spot data-api + enrich perpetual funding/basis from Gate.io.
+        let mut last_err = String::new();
+        for host in BINANCE_DATA_HOSTS {
+            let url = format!("{host}/api/v3/ticker/24hr");
+            match self.get_json(&url) {
+                Ok(val) => {
+                    let mut items = parse_binance_alt_gainers(&val, None, MarketKind::Spot)?;
+                    let funding_map = self.fetch_gate_funding_map();
+                    if !funding_map.is_empty() {
+                        for item in &mut items {
+                            if let Some(&(fr, basis, oi)) = funding_map.get(&item.symbol) {
+                                item.funding_rate = Some(fr);
+                                if item.basis_pct.is_none() {
+                                    item.basis_pct = basis;
+                                }
+                                if item.open_interest_usdt.is_none() {
+                                    item.open_interest_usdt = oi;
+                                }
+                                reclassify_alt_gainer(item);
+                            }
+                        }
+                    }
+                    return Ok((ExchangeKind::Binance, MarketKind::Spot, items));
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
+    }
+
+    fn fetch_okx_alt_gainers(
+        &self,
+    ) -> Result<(ExchangeKind, MarketKind, Vec<AltGainerTicker>), String> {
+        let mut last_err = String::new();
+        for host in OKX_HOSTS {
+            let url = format!("{host}/api/v5/market/tickers?instType=SWAP");
+            match self.get_json(&url) {
+                Ok(val) => {
+                    let mark_url = format!("{host}/api/v5/public/mark-price?instType=SWAP");
+                    let mark_val = self.get_json(&mark_url).ok();
+                    let mut items = parse_okx_swap_alt_gainers(&val, mark_val.as_ref())?;
+                    // Enrich funding rates from Gate.io perpetual tickers when available
+                    // so OKX altcoin scan also distinguishes extreme funding-rate squeezes.
+                    let funding_map = self.fetch_gate_funding_map();
+                    if !funding_map.is_empty() {
+                        for item in &mut items {
+                            if let Some(&(fr, basis, oi)) = funding_map.get(&item.symbol) {
+                                item.funding_rate = Some(fr);
+                                if item.basis_pct.is_none() {
+                                    item.basis_pct = basis;
+                                }
+                                if item.open_interest_usdt.is_none() {
+                                    item.open_interest_usdt = oi;
+                                }
+                                reclassify_alt_gainer(item);
+                            }
+                        }
+                    }
+                    return Ok((ExchangeKind::Okx, MarketKind::Perpetual, items));
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
     }
 }
 
@@ -2395,6 +3179,535 @@ pub fn parse_gate_book(val: &Value, symbol: &str) -> Result<OrderBook, String> {
         bids,
         asks,
     })
+}
+
+/// Capital-flow classification for rapidly rising altcoins: separates healthy organic
+/// rallies (`Normal`) from funding-squeeze / thin-liquidity / parabolic whale moves (`Extreme`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AltCapitalClass {
+    /// 正常资金：流动性充足、资金费率温和、基差正常、结构相对稳健
+    Normal,
+    /// 极端资金：极端费率/轧空、大幅期现基差、低量控盘爆拉、极端拉升或宽幅滑点
+    Extreme,
+}
+
+impl AltCapitalClass {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "正常资金",
+            Self::Extreme => "极端资金",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Normal => "正常",
+            Self::Extreme => "极端",
+        }
+    }
+}
+
+/// Normalized altcoin gainer snapshot enriched with capital-flow & microstructure diagnostics.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AltGainerTicker {
+    pub symbol: String,
+    pub exchange: ExchangeKind,
+    pub market_kind: MarketKind,
+    pub last_price: f64,
+    pub change_24h_pct: f64,
+    pub quote_volume_24h: f64,
+    pub high_24h: f64,
+    pub low_24h: f64,
+    pub amplitude_24h_pct: f64,
+    pub pullback_from_high_pct: f64,
+    pub funding_rate: Option<f64>,
+    pub basis_pct: Option<f64>,
+    pub spread_bps: Option<f64>,
+    pub open_interest_usdt: Option<f64>,
+    pub capital_class: AltCapitalClass,
+    pub extreme_score: u8,
+    pub reason_tags: Vec<String>,
+}
+
+/// Filters out stablecoins, blue-chip majors, and leveraged ETF tokens so the scanner
+/// stays focused on tradable altcoins.
+pub fn is_scannable_altcoin(raw_base: &str) -> bool {
+    let base = raw_base.trim().to_ascii_uppercase();
+    if base.is_empty() || base.len() > 18 {
+        return false;
+    }
+    if !base.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    // Exclude blue-chip majors & wrapped majors
+    const MAJORS: &[&str] = &[
+        "BTC", "ETH", "BNB", "SOL", "XRP", "TRX", "TON", "ADA", "WBTC", "WETH", "STETH", "BETH",
+        "CBETH", "WSTETH",
+    ];
+    // Exclude stablecoins & fiat/gold pegged tokens
+    const STABLES: &[&str] = &[
+        "USDT", "USDC", "FDUSD", "TUSD", "BUSD", "DAI", "USDE", "USDP", "PYUSD", "EUR", "AEUR",
+        "USD1", "RLUSD", "USTC", "PAXG", "XAUT", "BFUSD", "USDD", "GUSD", "FRAX", "CRVUSD", "GHO",
+        "EURI", "XUSD", "SUSD", "TGBP", "AUD", "GBP",
+    ];
+    if MAJORS.contains(&base.as_str()) || STABLES.contains(&base.as_str()) {
+        return false;
+    }
+    // Exclude leveraged / bull-bear ETF tokens (e.g. BTC3L, ETH5S, ADAUP)
+    if base.len() > 3 {
+        for suffix in ["3L", "3S", "5L", "5S", "UP", "DOWN", "BULL", "BEAR"] {
+            if base.ends_with(suffix) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Evaluates whether a rising altcoin is driven by extreme/abnormal capital or normal capital.
+#[allow(clippy::too_many_arguments)]
+pub fn classify_alt_capital(
+    change_24h_pct: f64,
+    quote_volume_24h: f64,
+    amplitude_24h_pct: f64,
+    pullback_from_high_pct: f64,
+    funding_rate: Option<f64>,
+    basis_pct: Option<f64>,
+    spread_bps: Option<f64>,
+    open_interest_usdt: Option<f64>,
+) -> (AltCapitalClass, u8, Vec<String>) {
+    let mut score: u32 = 0;
+    let mut extreme_tags: Vec<String> = Vec::new();
+
+    if let Some(fr) = funding_rate.filter(|v| v.is_finite()) {
+        if fr <= -0.0005 {
+            score += 45;
+            extreme_tags.push(format!("轧空费率 {:.2}%", fr * 100.0));
+        } else if fr >= 0.0006 {
+            score += 40;
+            extreme_tags.push(format!("过热费率 +{:.2}%", fr * 100.0));
+        } else if fr.abs() >= 0.0003 {
+            score += 18;
+            extreme_tags.push(format!("费率偏高 {:+.2}%", fr * 100.0));
+        }
+    }
+
+    if let Some(basis) = basis_pct.filter(|v| v.is_finite()) {
+        if basis.abs() >= 0.8 {
+            score += 35;
+            if basis < 0.0 {
+                extreme_tags.push(format!("深度贴水 {:.1}%", basis));
+            } else {
+                extreme_tags.push(format!("大幅升水 +{:.1}%", basis));
+            }
+        } else if basis.abs() >= 0.45 {
+            score += 15;
+        }
+    }
+
+    if change_24h_pct >= 12.0 && quote_volume_24h < 5_000_000.0 {
+        score += 45;
+        extreme_tags.push("低量爆拉".to_owned());
+    } else if change_24h_pct >= 20.0 && quote_volume_24h < 15_000_000.0 {
+        score += 30;
+        extreme_tags.push("筹码偏轻".to_owned());
+    }
+
+    if change_24h_pct >= 35.0 {
+        score += 40;
+        extreme_tags.push("极端拉升".to_owned());
+    }
+    if amplitude_24h_pct >= 45.0 {
+        score += 30;
+        extreme_tags.push("剧烈振幅".to_owned());
+    }
+    if pullback_from_high_pct <= -15.0 && change_24h_pct >= 10.0 {
+        score += 30;
+        extreme_tags.push("冲高剧烈回落".to_owned());
+    }
+    if let Some(spread) = spread_bps.filter(|v| v.is_finite()) {
+        if spread >= 35.0 {
+            score += 35;
+            extreme_tags.push("盘口点差宽".to_owned());
+        }
+    }
+    if let Some(oi) = open_interest_usdt.filter(|v| v.is_finite() && *v >= 1_000_000.0) {
+        if quote_volume_24h / oi >= 25.0 && change_24h_pct >= 12.0 {
+            score += 25;
+            extreme_tags.push("高频爆量换手".to_owned());
+        }
+    }
+
+    let clamped = score.min(100) as u8;
+    if clamped >= 35 {
+        if extreme_tags.is_empty() {
+            extreme_tags.push("异动资金".to_owned());
+        }
+        (AltCapitalClass::Extreme, clamped, extreme_tags)
+    } else {
+        let mut normal_tags = Vec::new();
+        if quote_volume_24h >= 30_000_000.0 {
+            normal_tags.push("主力放量".to_owned());
+        } else if quote_volume_24h >= 10_000_000.0 {
+            normal_tags.push("流动性佳".to_owned());
+        } else {
+            normal_tags.push("常规成交".to_owned());
+        }
+        if pullback_from_high_pct >= -4.5 {
+            normal_tags.push("贴近高点".to_owned());
+        }
+        if funding_rate.is_some_and(|fr| fr.is_finite() && fr.abs() < 0.00025) {
+            normal_tags.push("费率温和".to_owned());
+        }
+        if normal_tags.is_empty() {
+            normal_tags.push("稳健走强".to_owned());
+        }
+        (AltCapitalClass::Normal, clamped, normal_tags)
+    }
+}
+
+fn reclassify_alt_gainer(item: &mut AltGainerTicker) {
+    let (cls, score, tags) = classify_alt_capital(
+        item.change_24h_pct,
+        item.quote_volume_24h,
+        item.amplitude_24h_pct,
+        item.pullback_from_high_pct,
+        item.funding_rate,
+        item.basis_pct,
+        item.spread_bps,
+        item.open_interest_usdt,
+    );
+    item.capital_class = cls;
+    item.extreme_score = score;
+    item.reason_tags = tags;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_alt_gainer(
+    symbol: String,
+    exchange: ExchangeKind,
+    market_kind: MarketKind,
+    last_price: f64,
+    change_24h_pct: f64,
+    quote_volume_24h: f64,
+    high_24h: f64,
+    low_24h: f64,
+    funding_rate: Option<f64>,
+    basis_pct: Option<f64>,
+    spread_bps: Option<f64>,
+    open_interest_usdt: Option<f64>,
+) -> Option<AltGainerTicker> {
+    if !is_scannable_altcoin(&symbol)
+        || !last_price.is_finite()
+        || last_price <= 0.0
+        || !change_24h_pct.is_finite()
+        || change_24h_pct < 1.5
+        || !quote_volume_24h.is_finite()
+        || quote_volume_24h < 100_000.0
+    {
+        return None;
+    }
+    let hi = high_24h.max(last_price);
+    let lo = if low_24h > 0.0 {
+        low_24h.min(last_price)
+    } else {
+        last_price
+    };
+    let amplitude_24h_pct = if lo > 0.0 {
+        ((hi - lo) / lo * 100.0).max(0.0)
+    } else {
+        0.0
+    };
+    let pullback_from_high_pct = if hi > 0.0 {
+        ((last_price - hi) / hi * 100.0).min(0.0)
+    } else {
+        0.0
+    };
+    let (capital_class, extreme_score, reason_tags) = classify_alt_capital(
+        change_24h_pct,
+        quote_volume_24h,
+        amplitude_24h_pct,
+        pullback_from_high_pct,
+        funding_rate,
+        basis_pct,
+        spread_bps,
+        open_interest_usdt,
+    );
+    Some(AltGainerTicker {
+        symbol: symbol.to_ascii_uppercase(),
+        exchange,
+        market_kind,
+        last_price,
+        change_24h_pct,
+        quote_volume_24h,
+        high_24h: hi,
+        low_24h: lo,
+        amplitude_24h_pct,
+        pullback_from_high_pct,
+        funding_rate,
+        basis_pct,
+        spread_bps,
+        open_interest_usdt,
+        capital_class,
+        extreme_score,
+        reason_tags,
+    })
+}
+
+pub fn parse_gate_futures_alt_gainers(val: &Value) -> Result<Vec<AltGainerTicker>, String> {
+    let rows = val
+        .as_array()
+        .ok_or_else(|| "Gate.io 永续行情响应不是数组".to_owned())?;
+    let mut out = Vec::new();
+    for row in rows {
+        let Some(contract) = row["contract"].as_str() else {
+            continue;
+        };
+        let Some(base) = contract.strip_suffix("_USDT") else {
+            continue;
+        };
+        let Some(last) = parse_num(&row["last"]) else {
+            continue;
+        };
+        let Some(chg) = parse_num(&row["change_percentage"]) else {
+            continue;
+        };
+        let qvol = parse_num(&row["volume_24h_settle"])
+            .or_else(|| parse_num(&row["volume_24h_quote"]))
+            .unwrap_or(0.0);
+        let hi = parse_num(&row["high_24h"]).unwrap_or(last);
+        let lo = parse_num(&row["low_24h"]).unwrap_or(last);
+        let fr = parse_num(&row["funding_rate"]);
+        let mark = parse_num(&row["mark_price"]);
+        let index = parse_num(&row["index_price"]);
+        let basis = match (mark, index) {
+            (Some(m), Some(i)) if i > 0.0 => Some(((m - i) / i) * 100.0),
+            _ => None,
+        };
+        let bid = parse_num(&row["highest_bid"]).filter(|v| *v > 0.0);
+        let ask = parse_num(&row["lowest_ask"]).filter(|v| *v > 0.0);
+        let spread = match (bid, ask) {
+            (Some(b), Some(a)) if a >= b => {
+                let mid = (a + b) * 0.5;
+                (mid > 0.0).then_some(((a - b) / mid) * 10_000.0)
+            }
+            _ => None,
+        };
+        let oi = parse_num(&row["total_size"])
+            .zip(parse_num(&row["quanto_multiplier"]))
+            .map(|(sz, mult)| sz * mult * last)
+            .filter(|v| *v > 0.0);
+        if let Some(item) = build_alt_gainer(
+            base.to_owned(),
+            ExchangeKind::Gate,
+            MarketKind::Perpetual,
+            last,
+            chg,
+            qvol,
+            hi,
+            lo,
+            fr,
+            basis,
+            spread,
+            oi,
+        ) {
+            out.push(item);
+        }
+    }
+    out.sort_by(|a, b| b.change_24h_pct.total_cmp(&a.change_24h_pct));
+    Ok(out)
+}
+
+pub fn parse_gate_spot_alt_gainers(val: &Value) -> Result<Vec<AltGainerTicker>, String> {
+    let rows = val
+        .as_array()
+        .ok_or_else(|| "Gate.io 现货行情响应不是数组".to_owned())?;
+    let mut out = Vec::new();
+    for row in rows {
+        let Some(pair) = row["currency_pair"].as_str() else {
+            continue;
+        };
+        let Some(base) = pair.strip_suffix("_USDT") else {
+            continue;
+        };
+        let Some(last) = parse_num(&row["last"]) else {
+            continue;
+        };
+        let Some(chg) = parse_num(&row["change_percentage"]) else {
+            continue;
+        };
+        let qvol = parse_num(&row["quote_volume"]).unwrap_or(0.0);
+        let hi = parse_num(&row["high_24h"]).unwrap_or(last);
+        let lo = parse_num(&row["low_24h"]).unwrap_or(last);
+        let bid = parse_num(&row["highest_bid"]).filter(|v| *v > 0.0);
+        let ask = parse_num(&row["lowest_ask"]).filter(|v| *v > 0.0);
+        let spread = match (bid, ask) {
+            (Some(b), Some(a)) if a >= b => {
+                let mid = (a + b) * 0.5;
+                (mid > 0.0).then_some(((a - b) / mid) * 10_000.0)
+            }
+            _ => None,
+        };
+        if let Some(item) = build_alt_gainer(
+            base.to_owned(),
+            ExchangeKind::Gate,
+            MarketKind::Spot,
+            last,
+            chg,
+            qvol,
+            hi,
+            lo,
+            None,
+            None,
+            spread,
+            None,
+        ) {
+            out.push(item);
+        }
+    }
+    out.sort_by(|a, b| b.change_24h_pct.total_cmp(&a.change_24h_pct));
+    Ok(out)
+}
+
+pub fn parse_binance_alt_gainers(
+    ticker_val: &Value,
+    premium_val: Option<&Value>,
+    market_kind: MarketKind,
+) -> Result<Vec<AltGainerTicker>, String> {
+    let rows = ticker_val
+        .as_array()
+        .ok_or_else(|| "Binance 行情响应不是数组".to_owned())?;
+    let mut prem_map: std::collections::HashMap<String, (Option<f64>, Option<f64>)> =
+        std::collections::HashMap::new();
+    if let Some(arr) = premium_val.and_then(Value::as_array) {
+        for p in arr {
+            let Some(sym) = p["symbol"].as_str() else {
+                continue;
+            };
+            let fr = parse_num(&p["lastFundingRate"]);
+            let mark = parse_num(&p["markPrice"]);
+            let idx = parse_num(&p["indexPrice"]);
+            let basis = match (mark, idx) {
+                (Some(m), Some(i)) if i > 0.0 => Some(((m - i) / i) * 100.0),
+                _ => None,
+            };
+            prem_map.insert(sym.to_ascii_uppercase(), (fr, basis));
+        }
+    }
+    let mut out = Vec::new();
+    for row in rows {
+        let Some(sym) = row["symbol"].as_str() else {
+            continue;
+        };
+        let Some(base) = sym.strip_suffix("USDT") else {
+            continue;
+        };
+        let Some(last) = parse_num(&row["lastPrice"]) else {
+            continue;
+        };
+        let Some(chg) = parse_num(&row["priceChangePercent"]) else {
+            continue;
+        };
+        let qvol = parse_num(&row["quoteVolume"]).unwrap_or(0.0);
+        let hi = parse_num(&row["highPrice"]).unwrap_or(last);
+        let lo = parse_num(&row["lowPrice"]).unwrap_or(last);
+        let bid = parse_num(&row["bidPrice"]).filter(|v| *v > 0.0);
+        let ask = parse_num(&row["askPrice"]).filter(|v| *v > 0.0);
+        let spread = match (bid, ask) {
+            (Some(b), Some(a)) if a >= b => {
+                let mid = (a + b) * 0.5;
+                (mid > 0.0).then_some(((a - b) / mid) * 10_000.0)
+            }
+            _ => None,
+        };
+        let (fr, basis) = prem_map.get(sym).copied().unwrap_or((None, None));
+        if let Some(item) = build_alt_gainer(
+            base.to_owned(),
+            ExchangeKind::Binance,
+            market_kind,
+            last,
+            chg,
+            qvol,
+            hi,
+            lo,
+            fr,
+            basis,
+            spread,
+            None,
+        ) {
+            out.push(item);
+        }
+    }
+    out.sort_by(|a, b| b.change_24h_pct.total_cmp(&a.change_24h_pct));
+    Ok(out)
+}
+
+pub fn parse_okx_swap_alt_gainers(
+    ticker_val: &Value,
+    mark_val: Option<&Value>,
+) -> Result<Vec<AltGainerTicker>, String> {
+    let rows = ticker_val["data"]
+        .as_array()
+        .ok_or_else(|| "OKX 永续行情缺少 data 数组".to_owned())?;
+    let mut mark_map: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+    if let Some(arr) = mark_val.and_then(|v| v["data"].as_array()) {
+        for m in arr {
+            if let (Some(id), Some(px)) = (m["instId"].as_str(), parse_num(&m["markPx"])) {
+                if px > 0.0 {
+                    mark_map.insert(id.to_owned(), px);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for row in rows {
+        let Some(inst) = row["instId"].as_str() else {
+            continue;
+        };
+        let Some(base) = inst.strip_suffix("-USDT-SWAP") else {
+            continue;
+        };
+        let Some(last) = parse_num(&row["last"]).filter(|v| *v > 0.0) else {
+            continue;
+        };
+        let Some(open24h) = parse_num(&row["open24h"]).filter(|v| *v > 0.0) else {
+            continue;
+        };
+        let chg = ((last - open24h) / open24h) * 100.0;
+        let qvol = parse_num(&row["volCcy24h"]).unwrap_or(0.0) * last;
+        let hi = parse_num(&row["high24h"]).unwrap_or(last);
+        let lo = parse_num(&row["low24h"]).unwrap_or(last);
+        let bid = parse_num(&row["bidPx"]).filter(|v| *v > 0.0);
+        let ask = parse_num(&row["askPx"]).filter(|v| *v > 0.0);
+        let spread = match (bid, ask) {
+            (Some(b), Some(a)) if a >= b => {
+                let mid = (a + b) * 0.5;
+                (mid > 0.0).then_some(((a - b) / mid) * 10_000.0)
+            }
+            _ => None,
+        };
+        let basis = mark_map
+            .get(inst)
+            .map(|&m| ((last - m) / m) * 100.0);
+        if let Some(item) = build_alt_gainer(
+            base.to_owned(),
+            ExchangeKind::Okx,
+            MarketKind::Perpetual,
+            last,
+            chg,
+            qvol,
+            hi,
+            lo,
+            None,
+            basis,
+            spread,
+            None,
+        ) {
+            out.push(item);
+        }
+    }
+    out.sort_by(|a, b| b.change_24h_pct.total_cmp(&a.change_24h_pct));
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2719,5 +4032,260 @@ mod tests {
         let gb = parse_gate_futures_book(&gt_book, "SOL").unwrap();
         assert_eq!(gb.best_bid(), Some(175.1));
         assert_eq!(gb.best_ask(), Some(175.2));
+    }
+
+    #[test]
+    fn filters_and_classifies_altcoin_capital_flows() {
+        assert!(!is_scannable_altcoin("BTC"));
+        assert!(!is_scannable_altcoin("ETH"));
+        assert!(!is_scannable_altcoin("USDC"));
+        assert!(!is_scannable_altcoin("BTC3L"));
+        assert!(is_scannable_altcoin("SUI"));
+        assert!(is_scannable_altcoin("TAO"));
+        assert!(is_scannable_altcoin("1000PEPE"));
+
+        // Healthy liquid altcoin rally -> Normal
+        let (cls_n, score_n, tags_n) = classify_alt_capital(
+            12.4,
+            85_000_000.0,
+            15.0,
+            -2.1,
+            Some(0.0001),
+            Some(0.08),
+            Some(3.0),
+            Some(40_000_000.0),
+        );
+        assert_eq!(cls_n, AltCapitalClass::Normal);
+        assert!(score_n < 35);
+        assert!(tags_n.iter().any(|t| t.contains("主力放量")));
+
+        // Negative short-squeeze funding -> Extreme
+        let (cls_sq, score_sq, tags_sq) = classify_alt_capital(
+            18.0,
+            45_000_000.0,
+            22.0,
+            -3.0,
+            Some(-0.0018),
+            Some(-1.1),
+            Some(8.0),
+            Some(12_000_000.0),
+        );
+        assert_eq!(cls_sq, AltCapitalClass::Extreme);
+        assert!(score_sq >= 70);
+        assert!(tags_sq.iter().any(|t| t.contains("轧空费率")));
+
+        // Thin-liquidity pump -> Extreme
+        let (cls_thin, _, tags_thin) = classify_alt_capital(
+            16.5,
+            2_100_000.0,
+            24.0,
+            -4.0,
+            Some(0.0001),
+            Some(0.05),
+            Some(10.0),
+            None,
+        );
+        assert_eq!(cls_thin, AltCapitalClass::Extreme);
+        assert!(tags_thin.iter().any(|t| t.contains("低量爆拉")));
+    }
+
+    #[test]
+    fn parses_gate_binance_okx_alt_gainers() {
+        let gate_json = json!([
+            {
+                "contract": "BTC_USDT",
+                "last": "95000",
+                "change_percentage": "8.0",
+                "volume_24h_settle": "500000000",
+                "high_24h": "96000",
+                "low_24h": "88000",
+                "funding_rate": "0.0001",
+                "mark_price": "95010",
+                "index_price": "95000"
+            },
+            {
+                "contract": "TAO_USDT",
+                "last": "420.0",
+                "change_percentage": "14.5",
+                "volume_24h_settle": "65000000",
+                "high_24h": "425.0",
+                "low_24h": "365.0",
+                "funding_rate": "0.0001",
+                "mark_price": "420.2",
+                "index_price": "420.0",
+                "highest_bid": "419.9",
+                "lowest_ask": "420.1"
+            },
+            {
+                "contract": "MEMEX_USDT",
+                "last": "0.18",
+                "change_percentage": "48.0",
+                "volume_24h_settle": "3200000",
+                "high_24h": "0.21",
+                "low_24h": "0.11",
+                "funding_rate": "-0.0022",
+                "mark_price": "0.178",
+                "index_price": "0.181"
+            }
+        ]);
+        let gate_items = parse_gate_futures_alt_gainers(&gate_json).unwrap();
+        assert_eq!(gate_items.len(), 2); // BTC excluded
+        assert_eq!(gate_items[0].symbol, "MEMEX");
+        assert_eq!(gate_items[0].capital_class, AltCapitalClass::Extreme);
+        assert_eq!(gate_items[1].symbol, "TAO");
+        assert_eq!(gate_items[1].capital_class, AltCapitalClass::Normal);
+
+        let bn_tickers = json!([
+            {
+                "symbol": "SUIUSDT",
+                "lastPrice": "3.45",
+                "priceChangePercent": "11.2",
+                "quoteVolume": "120000000",
+                "highPrice": "3.50",
+                "lowPrice": "3.05"
+            }
+        ]);
+        let bn_prem = json!([
+            {
+                "symbol": "SUIUSDT",
+                "lastFundingRate": "0.0001",
+                "markPrice": "3.451",
+                "indexPrice": "3.450"
+            }
+        ]);
+        let bn_items =
+            parse_binance_alt_gainers(&bn_tickers, Some(&bn_prem), MarketKind::Perpetual).unwrap();
+        assert_eq!(bn_items.len(), 1);
+        assert_eq!(bn_items[0].symbol, "SUI");
+        assert_eq!(bn_items[0].capital_class, AltCapitalClass::Normal);
+
+        let okx_json = json!({
+            "data": [{
+                "instId": "NEAR-USDT-SWAP",
+                "last": "5.5",
+                "open24h": "5.0",
+                "high24h": "5.6",
+                "low24h": "4.9",
+                "volCcy24h": "4000000",
+                "bidPx": "5.499",
+                "askPx": "5.501"
+            }]
+        });
+        let okx_items = parse_okx_swap_alt_gainers(&okx_json, None).unwrap();
+        assert_eq!(okx_items.len(), 1);
+        assert_eq!(okx_items[0].symbol, "NEAR");
+        assert!((okx_items[0].change_24h_pct - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_gate_dual_mode_positions_and_tpsl_orders() {
+        let gt_pos = json!([
+            {
+                "contract": "BTC_USDT", "size": 5, "mode": "dual_long",
+                "entry_price": "90000", "mark_price": "92000",
+                "unrealised_pnl": "10.0", "leverage": "5", "liq_price": "75000"
+            },
+            {
+                "contract": "BTC_USDT", "size": -3, "mode": "dual_short",
+                "entry_price": "91000", "mark_price": "92000",
+                "unrealised_pnl": "-3.0", "leverage": "5", "liq_price": "105000"
+            },
+            {
+                "contract": "ETH_USDT", "size": 10, "mode": "dual_long",
+                "entry_price": "3000", "mark_price": "3100",
+                "unrealised_pnl": "10.0", "leverage": "0", "cross_leverage_limit": "10", "liq_price": "2200"
+            }
+        ]);
+        let mut gp = parse_gate_futures_positions(&gt_pos).unwrap();
+        assert_eq!(gp.len(), 3);
+        assert!(gp[0].is_long && gp[0].dual_mode);
+        assert!(!gp[1].is_long && gp[1].dual_mode);
+        assert_eq!(gp[2].margin_mode, MarginMode::Cross);
+
+        let po = json!([
+            {
+                "initial": {"contract": "BTC_USDT", "size": 0, "auto_size": "close_long"},
+                "trigger": {"price": "98000", "rule": 1},
+                "order_type": "close-long-position"
+            },
+            {
+                "initial": {"contract": "BTC_USDT", "size": 0, "auto_size": "close_long"},
+                "trigger": {"price": "86000", "rule": 2},
+                "order_type": "close-long-position"
+            }
+        ]);
+        attach_gate_open_tpsl(&po, &mut gp);
+        assert_eq!(gp[0].tp_price, Some(98000.0));
+        assert_eq!(gp[0].sl_price, Some(86000.0));
+        assert_eq!(gp[1].tp_price, None);
+    }
+
+    #[test]
+    fn validates_and_signs_perpetual_tpsl_across_exchanges() {
+        assert!(validate_tpsl_prices(true, 100.0, Some(95.0), None).is_err());
+        assert!(validate_tpsl_prices(true, 100.0, None, Some(105.0)).is_err());
+        assert!(validate_tpsl_prices(false, 100.0, Some(105.0), None).is_err());
+        assert!(validate_tpsl_prices(false, 100.0, None, Some(95.0)).is_err());
+        assert!(validate_tpsl_prices(true, 100.0, Some(115.0), Some(92.0)).is_ok());
+
+        // Gate.io dual-mode TP+SL
+        let gt_creds = ExchangeCredentials::new("gt_k", "gt_s", None);
+        let gt_req = LiveTpSlRequest {
+            exchange: ExchangeKind::Gate,
+            symbol: "ETH".into(),
+            is_long: true,
+            margin_mode: MarginMode::Isolated,
+            dual_mode: true,
+            ref_price: 3000.0,
+            take_profit: Some(3400.0),
+            stop_loss: Some(2800.0),
+        };
+        let gt_signed =
+            build_signed_futures_tpsl_requests(&gt_req, &gt_creds, 1_700_000_000_000, true).unwrap();
+        assert_eq!(gt_signed.len(), 2);
+        assert!(gt_signed[0].1.url.ends_with("/api/v4/futures/usdt/price_orders"));
+        assert!(gt_signed[0].1.body.contains("\"auto_size\":\"close_long\""));
+        assert!(gt_signed[0].1.body.contains("\"rule\":1"));
+        assert!(gt_signed[1].1.body.contains("\"rule\":2"));
+
+        // Binance USD-M TP+SL
+        let bn_creds = ExchangeCredentials::new("bn_k", "bn_s", None);
+        let bn_req = LiveTpSlRequest {
+            exchange: ExchangeKind::Binance,
+            symbol: "BTC".into(),
+            is_long: false,
+            margin_mode: MarginMode::Cross,
+            dual_mode: false,
+            ref_price: 90000.0,
+            take_profit: Some(85000.0),
+            stop_loss: Some(93000.0),
+        };
+        let bn_signed =
+            build_signed_futures_tpsl_requests(&bn_req, &bn_creds, 1_700_000_000_000, true).unwrap();
+        assert_eq!(bn_signed.len(), 2);
+        assert!(bn_signed[0].1.url.contains("type=TAKE_PROFIT_MARKET"));
+        assert!(bn_signed[0].1.url.contains("side=BUY"));
+        assert!(bn_signed[1].1.url.contains("type=STOP_MARKET"));
+
+        // OKX SWAP OCO TP+SL
+        let okx_creds = ExchangeCredentials::new("ok_k", "ok_s", Some("pass".into()));
+        let okx_req = LiveTpSlRequest {
+            exchange: ExchangeKind::Okx,
+            symbol: "SOL".into(),
+            is_long: true,
+            margin_mode: MarginMode::Isolated,
+            dual_mode: false,
+            ref_price: 180.0,
+            take_profit: Some(210.0),
+            stop_loss: Some(168.0),
+        };
+        let okx_signed =
+            build_signed_futures_tpsl_requests(&okx_req, &okx_creds, 1_700_000_000_000, true)
+                .unwrap();
+        assert_eq!(okx_signed.len(), 1);
+        assert!(okx_signed[0].1.url.ends_with("/api/v5/trade/order-algo"));
+        assert!(okx_signed[0].1.body.contains("\"ordType\":\"oco\""));
+        assert!(okx_signed[0].1.body.contains("\"tpTriggerPx\":\"210\""));
+        assert!(okx_signed[0].1.body.contains("\"slTriggerPx\":\"168\""));
     }
 }

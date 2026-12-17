@@ -1271,6 +1271,7 @@ struct Diary {
     structure_layers: chart::StructureLayers,
     ema_layers: chart::EmaLayers,
     chart_log_scale: bool,
+    live_chart_height: f32,
     alert_notify: bool,
     notified_keys: HashMap<String, Instant>,
     home_analysis_mode: HomeAnalysisMode,
@@ -1433,6 +1434,10 @@ impl Diary {
             .find(|period| config["_chart_period"].as_str() == Some(period.id()))
             .unwrap_or_default();
         let chart_log_scale = config["_chart_log_scale"].as_bool().unwrap_or(true);
+        let live_chart_height = config["_live_chart_height"]
+            .as_f64()
+            .map(|v| (v as f32).clamp(260.0, 780.0))
+            .unwrap_or(340.0);
         let alert_notify = config["_alert_notify"].as_bool().unwrap_or(true);
         let trade_direction = config["_trade_direction"]
             .as_str()
@@ -1530,6 +1535,7 @@ impl Diary {
             structure_layers: chart::StructureLayers::default(),
             ema_layers,
             chart_log_scale,
+            live_chart_height,
             alert_notify,
             notified_keys: HashMap::new(),
             home_analysis_mode: HomeAnalysisMode::Wyckoff,
@@ -2330,6 +2336,7 @@ impl Diary {
             next["_chart_asset"] = json!(self.chart_asset);
             next["_chart_period"] = json!(self.chart_period.id());
             next["_chart_log_scale"] = json!(self.chart_log_scale);
+            next["_live_chart_height"] = json!(self.live_chart_height.round());
             next["_chart_ema_layers"] = json!(self.ema_layers.to_array());
             next["_alert_notify"] = json!(self.alert_notify);
             next["_trade_direction"] = json!(self.trade_direction.id());
@@ -3004,6 +3011,8 @@ impl Diary {
                         &sym,
                         tp.is_short(),
                         Some(tp.ambush_entry),
+                        Some(tp.stop_loss),
+                        Some(tp.take_profit_1),
                         &note,
                     );
                 } else {
@@ -6005,9 +6014,11 @@ impl Diary {
                         let mut paper_action = None;
                         ui.add_space(4.0);
 
-                        // In Live Trading tab, embed the full "K 线与技术分析" chart_panel directly above!
+                        // In Live Trading tab, embed the full "K 线与技术分析" chart_panel directly above
+                        // with a draggable bottom resize bar; all bottom cards flow down automatically.
                         if is_live_tab && self.paper_ui.show_chart_enabled() {
-                            let chart_h = if self.projection.enabled { 346.0 } else { 318.0 };
+                            let proj_extra = if self.projection.enabled { 28.0 } else { 0.0 };
+                            let chart_h = (self.live_chart_height + proj_extra).clamp(260.0, 820.0);
                             let prev_chart_asset = self.chart_asset.clone();
                             let (chart_rect, _) = ui.allocate_exact_size(
                                 Vec2::new(panel_w, chart_h),
@@ -6018,7 +6029,71 @@ impl Diary {
                                 let new_sym = self.chart_asset.clone();
                                 self.paper_ui.sync_symbol_from_chart(&new_sym);
                             }
-                            ui.add_space(6.0);
+
+                            // Interactive bottom drag handle to resize K-line height downward/upward
+                            let (handle_rect, handle_resp) = ui.allocate_exact_size(
+                                Vec2::new(panel_w, 13.0),
+                                egui::Sense::click_and_drag(),
+                            );
+                            let active = handle_resp.hovered() || handle_resp.dragged();
+                            if active {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                            }
+                            if handle_resp.dragged() {
+                                self.live_chart_height = (self.live_chart_height
+                                    + handle_resp.drag_delta().y)
+                                    .clamp(260.0, 780.0);
+                            }
+                            if handle_resp.drag_stopped() {
+                                self.save_chart_preferences();
+                            }
+                            if handle_resp.double_clicked() {
+                                self.live_chart_height = 340.0;
+                                self.save_chart_preferences();
+                            }
+                            let painter = ui.painter();
+                            let center = handle_rect.center();
+                            if active {
+                                let bg_rect = egui::Rect::from_center_size(
+                                    center,
+                                    Vec2::new((panel_w - 24.0).max(320.0), 12.0),
+                                );
+                                painter.rect_filled(
+                                    bg_rect,
+                                    6.0,
+                                    with_alpha(ACCENT_VIOLET, if handle_resp.dragged() { 48 } else { 26 }),
+                                );
+                            }
+                            let grip_w = if active { 88.0 } else { 58.0 };
+                            let grip_rect = egui::Rect::from_center_size(
+                                center,
+                                Vec2::new(grip_w, 3.5),
+                            );
+                            painter.rect_filled(
+                                grip_rect,
+                                2.0,
+                                if active {
+                                    ACCENT_VIOLET
+                                } else {
+                                    with_alpha(ACCENT_LAVENDER, 85)
+                                },
+                            );
+                            if active {
+                                let hint = if handle_resp.dragged() {
+                                    format!("高度 {:.0}px", self.live_chart_height)
+                                } else {
+                                    "上下拖拽调整 K 线高度 · 双击恢复".to_owned()
+                                };
+                                painter.text(
+                                    egui::pos2(grip_rect.right() + 8.0, center.y),
+                                    egui::Align2::LEFT_CENTER,
+                                    hint,
+                                    egui::FontId::proportional(10.0),
+                                    ACCENT_LAVENDER,
+                                );
+                            }
+                            let _ = handle_resp
+                                .on_hover_text("按住上下拖拽放大或缩小实盘 K 线卡片高度（下方卡片自动随动，双击恢复默认高度）");
                         }
 
                         let prev_paper_sym = self.paper_ui.current_symbol();
@@ -6044,9 +6119,16 @@ impl Diary {
                                 self.select_chart_asset(&new_paper_sym);
                             }
                         }
-                        if let Some(paper_ui::PaperUiAction::OpenChart(sym)) = paper_action {
-                            self.select_chart_asset(&sym);
-                            self.dashboard_tab = DashboardTab::Chart;
+                        match paper_action {
+                            Some(paper_ui::PaperUiAction::OpenChart(sym)) => {
+                                self.select_chart_asset(&sym);
+                                self.dashboard_tab = DashboardTab::Chart;
+                            }
+                            Some(paper_ui::PaperUiAction::SyncLiveChart(sym)) => {
+                                self.select_chart_asset(&sym);
+                                self.sync_market_assets();
+                            }
+                            None => {}
                         }
                         return;
                     }
