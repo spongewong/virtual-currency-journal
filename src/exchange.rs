@@ -446,7 +446,26 @@ impl ExchangeCredentials {
         Some(Self::new(api_key, api_secret, passphrase))
     }
 
+    fn binance_issue(&self) -> Option<&'static str> {
+        if self.api_key.is_empty() {
+            Some("请填写 Binance API Key")
+        } else if self.api_secret.is_empty() {
+            Some("缺少 Binance Secret，请填写与 API Key 配对的 Secret")
+        } else if self.api_secret.contains("PRIVATE KEY") || self.api_key.contains("PRIVATE KEY") {
+            Some("目前仅支持 Binance 系统生成的 HMAC 密钥，请勿粘贴 RSA 或 Ed25519 私钥")
+        } else if self.api_key == self.api_secret {
+            Some("Binance API Key 和 Secret 不能相同")
+        } else if !self.api_key.bytes().chain(self.api_secret.bytes()).all(|b| b.is_ascii_graphic()) {
+            Some("Binance API Key 或 Secret 含空格或非 ASCII 字符，请重新复制")
+        } else {
+            None
+        }
+    }
+
     pub fn is_valid(&self, exchange: ExchangeKind) -> bool {
+        if exchange == ExchangeKind::Binance {
+            return self.binance_issue().is_none();
+        }
         if self.api_key.is_empty() || self.api_secret.is_empty() {
             return false;
         }
@@ -536,6 +555,10 @@ impl ExchangeKeyStore {
             ExchangeKind::Okx => &mut self.okx,
             ExchangeKind::Gate => &mut self.gate,
         }
+    }
+
+    pub fn binance_issue(&self) -> Option<&'static str> {
+        ExchangeCredentials::new(&self.binance.api_key, &self.binance.api_secret, None).binance_issue()
     }
 
     pub fn credentials(&self, exchange: ExchangeKind) -> Option<ExchangeCredentials> {
@@ -2133,21 +2156,27 @@ impl ExchangeClient {
             Err(ureq::Error::Status(code, resp)) => {
                 let text = resp.into_string().unwrap_or_default();
                 let short: String = text.chars().take(240).collect();
-                let sig_hint = if short.contains("INVALID_SIGNATURE")
-                    || short.contains("Signature mismatch")
-                    || short.contains("-1022")
-                    || short.contains("50113")
-                {
-                    "（签名校验失败：请检查 API Key/Secret 是否粘贴反了或含多余字符、是否使用了 APIv4 密钥、以及本机系统时间是否准确）"
-                } else {
-                    ""
+                if signed.exchange == ExchangeKind::Binance {
+                    let error = serde_json::from_str::<Value>(&text).unwrap_or_default();
+                    if let Some(reason) = parse_i64(&error["code"]).and_then(binance_error_hint) {
+                        return Err(format!("Binance {}（HTTP {code}）{reason}", error["code"]));
+                    }
+                }
+                let sig_hint = match signed.exchange {
+                    ExchangeKind::Gate if short.contains("INVALID_SIGNATURE") || short.contains("Signature mismatch") =>
+                        "（请核对 Gate.io APIv4 密钥配对和系统时间）",
+                    ExchangeKind::Okx if short.contains("50113") =>
+                        "（请核对 OKX API Key、Secret 和口令）",
+                    _ => "",
                 };
                 Err(format!(
                     "{} API 返回错误 (HTTP {code}): {short}{sig_hint}",
                     signed.exchange.label()
                 ))
             }
-            Err(e) => Err(format!("{} API 网络请求失败: {e}", signed.exchange.label())),
+            Err(ureq::Error::Transport(e)) => Err(format!(
+                "{} API 网络请求失败（{:?}），请检查网络与代理", signed.exchange.label(), e.kind()
+            )),
         }
     }
 }
@@ -2216,6 +2245,16 @@ pub fn parse_gate_balance(val: &Value, base_symbol: &str) -> Result<(f64, f64), 
     Ok((usdt, base))
 }
 
+fn binance_error_hint(code: i64) -> Option<&'static str> {
+    match code {
+        -1022 => Some("签名失败，请在设置与说明中重新填写同一对 Binance HMAC API Key 和 Secret，再保存并测试连接。"),
+        -1021 => Some("请求时间超出允许范围，请同步系统时间并检查网络延迟。"),
+        -2014 => Some("API Key 格式不正确，请检查是否粘贴了多余字符。"),
+        -2015 => Some("请核对 API Key、IP 白名单及账户的接口访问权限。"),
+        _ => None,
+    }
+}
+
 pub fn parse_binance_futures_balance(val: &Value) -> Result<f64, String> {
     let rows = val
         .as_array()
@@ -2226,12 +2265,11 @@ pub fn parse_binance_futures_balance(val: &Value) -> Result<f64, String> {
             .unwrap_or_default()
             .eq_ignore_ascii_case("USDT")
         {
-            return Ok(parse_num(&row["availableBalance"])
-                .or_else(|| parse_num(&row["balance"]))
-                .unwrap_or(0.0));
+            return parse_num(&row["availableBalance"])
+                .ok_or_else(|| "Binance 未返回有效的 USDT 可用保证金".to_owned());
         }
     }
-    Ok(0.0)
+    Err("Binance 合约余额响应缺少 USDT 记录".to_owned())
 }
 
 pub fn parse_binance_futures_positions(val: &Value) -> Result<Vec<LivePerpPosition>, String> {
@@ -4648,6 +4686,27 @@ mod tests {
         assert!(gt_signed.body.contains("\"contract\":\"SOL_USDT\""));
         assert!(gt_signed.body.contains("\"size\":-12"));
         assert!(gt_signed.body.contains("\"price\":\"0\""));
+    }
+
+    #[test]
+    fn binance_distinguishes_missing_credentials_and_balance_from_zero() {
+        let mut keys = ExchangeKeyStore::default();
+        keys.binance.api_key = "mock-key".into();
+        assert!(keys.binance_issue().unwrap().contains("缺少 Binance Secret"));
+        for bad in ["mock-key", "a b", "-----BEGIN PRIVATE KEY-----"] {
+            keys.binance.api_secret = bad.into();
+            assert!(!keys.is_configured(ExchangeKind::Binance));
+        }
+        keys.binance.api_secret = "mock-secret".into();
+        assert!(keys.is_configured(ExchangeKind::Binance));
+        assert!(binance_error_hint(-1022).unwrap().contains("HMAC"));
+        assert!(binance_error_hint(-1021).unwrap().contains("时间"));
+        for bad in [json!([]), json!([{"asset":"USDT","balance":"123"}]),
+                    json!([{"asset":"USDT","availableBalance":"NaN"}])] {
+            assert!(parse_binance_futures_balance(&bad).is_err());
+        }
+        let zero = json!([{"asset":"USDT","availableBalance":"0"}]);
+        assert_eq!(parse_binance_futures_balance(&zero).unwrap(), 0.0);
     }
 
     #[test]

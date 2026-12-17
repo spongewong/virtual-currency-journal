@@ -12,7 +12,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use virtual_diary::exchange::{
     build_signed_order_request, normalize_pair, validate_tpsl_prices, AltCapitalClass,
-    AltGainerTicker, ContractSpec, ExchangeClient, ExchangeCredentials, ExchangeKeyStore,
+    AltGainerTicker, ContractSpec, ExchangeClient, ExchangeKeyStore,
     ExchangeKind, KlineInterval, LiveBalance, LiveOrderReceipt, LivePerpPosition, LiveTpSlRequest,
     FundingWatch, MarginMode, MarketCandle, MarketKind, OrderBook, OrderRequest, OrderSide, OrderType, ShortFunding,
     TimeInForce,
@@ -385,7 +385,8 @@ pub struct PaperSentinelPanel {
     live_balance: Option<LiveBalance>,
     balance_busy: bool,
     balance_auto: bool,
-    balance_failed: bool,
+    balance_error: Option<String>,
+    inline_key_setup: Option<ExchangeKind>,
     next_balance: Instant,
     balance_route: Option<(ExchangeKind, MarketKind, String)>,
     balance_rx: Option<mpsc::Receiver<BalanceMsg>>,
@@ -548,7 +549,8 @@ impl Default for PaperSentinelPanel {
             live_balance: None,
             balance_busy: false,
             balance_auto: false,
-            balance_failed: false,
+            balance_error: None,
+            inline_key_setup: None,
             next_balance: Instant::now(),
             balance_route: None,
             balance_rx: None,
@@ -997,10 +999,9 @@ impl PaperSentinelPanel {
                 if self.balance_route.as_ref() == Some(&self.current_balance_route()) {
                     match msg {
                         BalanceMsg::Ok(bal) => {
-                            self.balance_failed = false;
+                            self.balance_error = None;
                             if !self.balance_auto {
-                                self.feedback = Some((true, format!("{} {}已同步 · 可用 {:.2} USDT",
-                                    bal.exchange.label(), bal.market_kind.label(), bal.usdt_available)));
+                                self.feedback = None;
                             }
                             if bal.market_kind == MarketKind::Perpetual && bal.open_orders.is_none() {
                                 self.next_balance = Instant::now() + Duration::from_secs(10);
@@ -1008,10 +1009,10 @@ impl PaperSentinelPanel {
                             self.live_balance = Some(bal);
                         }
                         BalanceMsg::Err(err) => {
-                            self.balance_failed = true;
+                            self.balance_error = Some(err);
                             self.next_balance = Instant::now() + Duration::from_secs(10);
                             if !self.balance_auto {
-                                self.feedback = Some((false, err));
+                                self.feedback = None;
                             }
                         }
                     }
@@ -1340,7 +1341,7 @@ impl PaperSentinelPanel {
         self.balance_route = None;
         self.live_balance = None;
         self.balance_busy = false;
-        self.balance_failed = false;
+        self.balance_error = None;
         self.next_balance = Instant::now();
     }
 
@@ -2278,7 +2279,7 @@ impl PaperSentinelPanel {
             if self.balance_route.as_ref().is_some_and(|r| !configured || *r != self.current_balance_route()) {
                 self.reset_balance();
             }
-            if configured {
+            if configured && self.inline_key_setup != Some(self.order_exchange) {
                 ctx.request_repaint_after(Duration::from_secs(1));
                 if !self.balance_busy && (self.live_refresh_needed || Instant::now() >= self.next_balance) {
                     self.live_refresh_needed = false;
@@ -2725,7 +2726,7 @@ impl PaperSentinelPanel {
                         }
                         AccountMode::Live => {
                             if let Some(b) = self.live_balance.as_ref().filter(|b| {
-                                b.exchange == self.order_exchange
+                                self.balance_error.is_none() && b.exchange == self.order_exchange
                                     && b.market_kind == self.live_market_kind
                             }) {
                                 ui.label(
@@ -3756,8 +3757,12 @@ impl PaperSentinelPanel {
             }
         });
 
-        // Inline API setup prompt when current exchange keys aren't configured yet
+        // Keep the final field mounted until Save, even when the first character makes
+        // the credentials look complete. Otherwise lost_focus never saves that field.
         if !self.exchange_keys.is_configured(ex) {
+            self.inline_key_setup = Some(ex);
+        }
+        if self.inline_key_setup == Some(ex) {
             Self::show_full_width_subcard(ui, |ui| {
                 ui.label(
                     RichText::new(format!("第一步：配置 {} API 密钥（仅存本机）", ex.label()))
@@ -3765,7 +3770,9 @@ impl PaperSentinelPanel {
                         .strong()
                         .color(GOLD),
                 );
-                let perm_hint = if is_perp {
+                let perm_hint = if ex == ExchangeKind::Binance {
+                    "使用 Binance 系统生成的 HMAC 密钥。保存并测试连接只查询账户，不会下单。"
+                } else if is_perp {
                     "在交易所官网创建具备「现货 + 合约交易」权限的 API Key，填入下方保存并测试连接后即可实盘交易现货与永续合约。"
                 } else {
                     "在交易所官网创建具备「现货交易」权限的 API Key，填入下方保存并测试连接后即可实盘下单。"
@@ -3773,9 +3780,12 @@ impl PaperSentinelPanel {
                 ui.label(RichText::new(perm_hint).size(11.0).color(DIM));
                 self.render_exchange_key_fields(ui, ex);
                 ui.horizontal(|ui| {
-                    if ui.button("保存并测试连接").clicked() {
+                    if ui.add_enabled(self.exchange_keys.is_configured(ex), egui::Button::new("保存并测试连接")).clicked() {
                         match self.exchange_keys.save_default() {
-                            Ok(()) => self.spawn_fetch_live_balance(manual_proxy.clone()),
+                            Ok(()) => {
+                                self.inline_key_setup = None;
+                                self.spawn_fetch_live_balance(manual_proxy.clone());
+                            }
                             Err(e) => self.feedback = Some((false, e)),
                         }
                     }
@@ -3892,13 +3902,19 @@ impl PaperSentinelPanel {
             .live_balance
             .as_ref()
             .filter(|b| b.exchange == ex && b.market_kind == self.live_market_kind);
-        let avail_usdt = matched_bal.map(|b| b.usdt_available).unwrap_or(0.0);
+        let current = matched_bal.filter(|_| self.balance_error.is_none());
+        let avail_usdt = current.map(|b| format!("{:.2} USDT", b.usdt_available))
+            .unwrap_or_else(|| "—".to_owned());
+        if let Some(error) = &self.balance_error {
+            ui.colored_label(SHORT_RED, error);
+        }
         if is_perp {
-            kv_line(ui, "合约可用保证金", &format!("{avail_usdt:.2} USDT"), INK);
+            kv_line(ui, "合约可用保证金", &avail_usdt, INK);
             kv_line(
                 ui,
                 "最大可开名义",
-                &format!("{:.2} USDT ({:.0}x)", avail_usdt * self.live_leverage, self.live_leverage),
+                &current.map(|b| format!("{:.2} USDT ({:.0}x)", b.usdt_available * self.live_leverage, self.live_leverage))
+                    .unwrap_or_else(|| "—".to_owned()),
                 DIM,
             );
             if ex != ExchangeKind::Binance {
@@ -3913,15 +3929,15 @@ impl PaperSentinelPanel {
                 );
             }
         } else {
-            let avail_base = matched_bal
+            let avail_base = current
                 .filter(|b| b.base_symbol == base_sym)
-                .map(|b| b.base_available)
-                .unwrap_or(0.0);
-            kv_line(ui, "实盘可用 USDT", &format!("{avail_usdt:.2} USDT"), INK);
+                .map(|b| format!("{:.5} {base_sym}", b.base_available))
+                .unwrap_or_else(|| "—".to_owned());
+            kv_line(ui, "实盘可用 USDT", &avail_usdt, INK);
             kv_line(
                 ui,
                 &format!("实盘可卖 {base_sym}"),
-                &format!("{avail_base:.5} {base_sym}"),
+                &avail_base,
                 DIM,
             );
         }
@@ -4184,7 +4200,14 @@ impl PaperSentinelPanel {
                 commit |= r.lost_focus();
             });
         }
+        if ex == ExchangeKind::Binance {
+            if let Some(issue) = self.exchange_keys.binance_issue() {
+                ui.colored_label(LIVE_ORANGE, issue);
+            }
+        }
         if edited && ex == self.order_exchange {
+            self.pending_live_confirm = None;
+            self.feedback = None;
             self.reset_balance();
             self.next_balance = Instant::now() + Duration::from_secs(2);
         }
@@ -5357,9 +5380,9 @@ impl PaperSentinelPanel {
                 let time = stamp.split_whitespace().last().unwrap_or("");
                 let (status, color) = if !configured {
                     ("未配置 API".to_owned(), MUTED)
-                } else if self.balance_failed && snapshot.is_none() {
+                } else if self.balance_error.is_some() && snapshot.is_none() {
                     ("同步失败 · 重试中".to_owned(), LIVE_ORANGE)
-                } else if self.balance_failed {
+                } else if self.balance_error.is_some() {
                     (format!("同步失败 · 上次 {time} · 重试中"), LIVE_ORANGE)
                 } else if snapshot.is_none() {
                     ("正在同步…".to_owned(), MUTED)
@@ -5424,7 +5447,7 @@ impl PaperSentinelPanel {
                 if is_perp && self.live_bottom_tab != LiveBottomTab::Receipts && snapshot.is_none() {
                     let hint = if !configured {
                         "配置交易所 API 后将自动同步持仓和委托。"
-                    } else if self.balance_failed {
+                    } else if self.balance_error.is_some() {
                         "无法读取账户，请检查网络和 API 查询权限。"
                     } else {
                         "正在读取交易所持仓和委托…"
@@ -6381,10 +6404,25 @@ impl PaperSentinelPanel {
                 });
                 let ex = self.order_exchange;
                 self.render_exchange_key_fields(ui, ex);
+                if self.balance_route.as_ref() == Some(&self.current_balance_route()) {
+                    if let Some(error) = &self.balance_error {
+                        ui.colored_label(SHORT_RED, error);
+                    } else if let Some(bal) = &self.live_balance {
+                        ui.colored_label(LONG_GREEN, format!(
+                            "{} {}已同步 · 可用 {:.2} USDT · {}",
+                            ex.label(), bal.market_kind.label(), bal.usdt_available, beijing_hms(bal.updated_ms)
+                        ));
+                    } else if self.balance_busy {
+                        ui.label("正在查询账户…");
+                    }
+                }
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("保存并测试连接/查余额").clicked() {
+                    if ui.add_enabled(self.exchange_keys.is_configured(ex), egui::Button::new("保存并测试连接/查余额")).clicked() {
                         match self.exchange_keys.save_default() {
-                            Ok(()) => self.spawn_fetch_live_balance(manual_proxy.clone()),
+                            Ok(()) => {
+                                self.inline_key_setup = None;
+                                self.spawn_fetch_live_balance(manual_proxy.clone());
+                            }
                             Err(e) => self.feedback = Some((false, e)),
                         }
                     }
@@ -6393,13 +6431,10 @@ impl PaperSentinelPanel {
                         .on_hover_text("在本地按交易所加密规则生成一次测试报文，确认格式正确且不会真的下单")
                         .clicked()
                     {
-                        let creds = self.exchange_keys.credentials(ex).unwrap_or_else(|| {
-                            ExchangeCredentials::new(
-                                "DEMO_KEY",
-                                "DEMO_SECRET",
-                                (ex == ExchangeKind::Okx).then(|| "DEMO_PASS".into()),
-                            )
-                        });
+                        let Some(creds) = self.exchange_keys.credentials(ex) else {
+                            self.feedback = Some((false, "请先完整填写有效的 API 凭证".into()));
+                            return;
+                        };
                         let req = OrderRequest {
                             exchange: ex,
                             market_kind: self.live_market_kind,
@@ -6435,7 +6470,7 @@ impl PaperSentinelPanel {
                                     serde_json::to_string_pretty(&signed.redacted()).ok();
                                 self.feedback = Some((
                                     true,
-                                    format!("{} 下单签名测试通过（未发送实盘、未扣费）", ex.label()),
+                                    format!("{} 已在本地生成签名，尚未验证密钥。请点击保存并测试连接。", ex.label()),
                                 ));
                             }
                             Err(e) => self.feedback = Some((false, e)),
