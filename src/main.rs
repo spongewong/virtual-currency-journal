@@ -3,6 +3,7 @@
 mod analysis;
 mod calibration;
 mod chart;
+mod funding_moves;
 mod glass;
 mod icons;
 mod intel;
@@ -1167,17 +1168,13 @@ struct MiniPopover {
 enum DashboardTab {
     Holdings,
     Rebuy,
-    Chart,
-    Paper,
     Live,
 }
 
 impl DashboardTab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 3] = [
         Self::Holdings,
         Self::Rebuy,
-        Self::Chart,
-        Self::Paper,
         Self::Live,
     ];
 
@@ -1185,8 +1182,6 @@ impl DashboardTab {
         match self {
             Self::Holdings => "多账户持仓",
             Self::Rebuy => "卖出回买测算",
-            Self::Chart => "K 线与技术分析",
-            Self::Paper => "模拟交易",
             Self::Live => "实盘交易",
         }
     }
@@ -1337,7 +1332,7 @@ struct Diary {
     supplemental: HashMap<String, Quote>,
     chart: chart::Chart,
     analysis: analysis::Panel,
-    paper_ui: paper_ui::PaperSentinelPanel,
+    paper_ui: paper_ui::LivePanel,
     chart_asset: String,
     chart_period: Period,
     chart_input: String,
@@ -1513,7 +1508,7 @@ impl Diary {
                 ]))
             })
             .unwrap_or_default();
-        let mut paper_ui = paper_ui::PaperSentinelPanel::default();
+        let mut paper_ui = paper_ui::LivePanel::default();
         let mut initial_assets = assets;
         for sym in paper_ui.tracked_symbols() {
             if !initial_assets.iter().any(|a| a.eq_ignore_ascii_case(&sym)) {
@@ -3079,23 +3074,15 @@ impl Diary {
                 INK,
                 max_text_w,
             );
-            let is_live_tab = self.dashboard_tab == DashboardTab::Live;
-            let preview = self.scanner_preview.is_some();
-            let plan_btn_lbl = if preview { "仅预览" } else if is_live_tab { "填入实盘" } else { "模拟下单" };
-            let plan_btn_tip = if preview {
-                "榜单市场与下单市场不同，退出全屏后恢复下单市场"
-            } else if is_live_tab {
-                "将当前交易计划的币种、方向与参考入场价一键带入下方实盘下单表单（仍需二次确认）"
-            } else {
-                "将当前交易计划的币种、方向、入场位、止损与止盈一键带入模拟盘下单表单"
-            };
-            let paper_resp = ui
-                .put(paper_btn_rect, action(plan_btn_lbl))
-                .on_hover_text(plan_btn_tip);
-            if !preview && paper_resp.clicked() {
-                let sym = self.chart_asset.clone();
-                let note = format!("{}·{}", period.label(), tp.mode.label());
-                if is_live_tab {
+            let mut plan_hovered = false;
+            if self.dashboard_tab == DashboardTab::Live {
+                let preview = self.scanner_preview.is_some();
+                let paper_resp = ui.put(paper_btn_rect, action(if preview { "仅预览" } else {"填入实盘"}))
+                    .on_hover_text(if preview {"榜单与下单市场不同，仅供查看"} else {"只填写价格，仍需手动确认"});
+                plan_hovered = paper_resp.hovered();
+                if !preview && paper_resp.clicked() {
+                    let sym = self.chart_asset.clone();
+                    let note = format!("{}·{}", period.label(), tp.mode.label());
                     self.paper_ui.prefill_live_from_plan(
                         &sym,
                         tp.is_short(),
@@ -3104,17 +3091,6 @@ impl Diary {
                         Some(tp.take_profit_1),
                         &note,
                     );
-                } else {
-                    self.paper_ui.prefill_from_plan(
-                        &sym,
-                        tp.is_short(),
-                        Some(tp.ambush_entry),
-                        tp.stop_loss,
-                        tp.take_profit_1,
-                        &note,
-                    );
-                    self.sync_market_assets();
-                    self.dashboard_tab = DashboardTab::Paper;
                 }
             }
             let slot_lbl = calibration::period_slot_label(period);
@@ -3153,7 +3129,7 @@ impl Diary {
             let btn_resp = ui
                 .put(toggle_rect, btn)
                 .on_hover_text("在当前周期 K 线图上直接显示或隐藏现货分批挂单点位计划");
-            let toggle_hovered = btn_resp.hovered() || cal_resp.hovered() || paper_resp.hovered();
+            let toggle_hovered = btn_resp.hovered() || cal_resp.hovered() || plan_hovered;
             if btn_resp.clicked() {
                 self.structure_layers.trade_plan = !self.structure_layers.trade_plan;
             }
@@ -4331,7 +4307,7 @@ impl Diary {
         if self.home_analysis_mode == HomeAnalysisMode::Resonance {
             if self.resonance_panel_body(ui, canvas, panel, hx, hy + 2.5, &snapshots_5, waiting, live_price) {
                 self.structure_layers.trade_plan = true;
-                self.dashboard_tab = DashboardTab::Chart;
+                self.toggle_chart_fullscreen(ui.ctx());
                 let target_p = match self.resonance_period_idx.min(4) {
                     0 => Period::Hour,
                     1 => Period::FourHours,
@@ -5861,7 +5837,7 @@ impl Diary {
                 self.select_chart_asset(asset);
             }
             self.structure_layers.trade_plan = true;
-            self.dashboard_tab = DashboardTab::Chart;
+            self.toggle_chart_fullscreen(ui.ctx());
             let target_period = match slot_idx {
                 0 => Period::Hour,
                 1 => Period::FourHours,
@@ -5943,13 +5919,10 @@ impl Diary {
         canvas.text(56.0, 24.0, "日记", 16.5, INK);
         canvas.text(22.0, 45.0, "SPOT LEDGER", 8.5, MUTED);
         canvas.line(&[(20.0, 61.0), (110.0, 61.0)], GRID_LINE, 1.0);
-        let paper_status = self.paper_ui.sidebar_status();
         let live_configured = self.paper_ui.has_live_api_configured();
         for (index, (tab, label)) in [
             (DashboardTab::Holdings, "现货持仓"),
-            (DashboardTab::Chart, "K 线行情"),
             (DashboardTab::Rebuy, "回买测算"),
-            (DashboardTab::Paper, "模拟交易"),
             (DashboardTab::Live, "实盘交易"),
         ]
         .into_iter()
@@ -5969,23 +5942,7 @@ impl Diary {
                 );
             }
             let mut resp = ui.put(btn_rect, seg_button(label, active));
-            if tab == DashboardTab::Paper {
-                let status_tip = format!(
-                    "模拟持仓 {} · 挂单 {} · 哨兵{}",
-                    paper_status.open_positions,
-                    paper_status.open_orders,
-                    if paper_status.breaker_tripped {
-                        "已熔断"
-                    } else if paper_status.sentinel_running {
-                        "24/7 运行中"
-                    } else if paper_status.sentinel_busy {
-                        "执行中"
-                    } else {
-                        "待机"
-                    }
-                );
-                resp = resp.on_hover_text(status_tip);
-            } else if tab == DashboardTab::Live {
+            if tab == DashboardTab::Live {
                 let tip = if live_configured {
                     "实盘交易（Binance / OKX / Gate.io）· 已配置 API 密钥，下单前需二次确认"
                 } else {
@@ -6012,26 +5969,7 @@ impl Diary {
                 );
                 canvas.painter.rect_filled(bar, 2.0, ACCENT_LAVENDER);
             }
-            if tab == DashboardTab::Paper {
-                let dot_color = if paper_status.breaker_tripped {
-                    Some(ALERT)
-                } else if paper_status.sentinel_running {
-                    Some(GAIN)
-                } else if paper_status.sentinel_busy {
-                    Some(ACCENT_AMBER)
-                } else if paper_status.open_positions > 0 || paper_status.open_orders > 0 {
-                    Some(ACCENT_CYAN)
-                } else {
-                    None
-                };
-                if let Some(col) = dot_color {
-                    canvas.painter.circle_filled(
-                        egui::pos2(btn_rect.right() - 8.5, btn_rect.center().y),
-                        3.0,
-                        col,
-                    );
-                }
-            } else if tab == DashboardTab::Live && live_configured {
+            if tab == DashboardTab::Live && live_configured {
                 canvas.painter.circle_filled(
                     egui::pos2(btn_rect.right() - 8.5, btn_rect.center().y),
                     3.0,
@@ -6084,8 +6022,6 @@ impl Diary {
                 0.0
             };
         let sections_y = 207.0 + extra_h;
-        let chart_start = sections_y + 312.0 - DASHBOARD_BODY_TOP;
-        let chart_height = (area.height() - chart_start - 10.0).max(291.0);
         let (holding_page, pages) = self.page_assets();
         ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
             egui::ScrollArea::vertical()
@@ -6093,26 +6029,8 @@ impl Diary {
                 .max_height(area.height())
                 .auto_shrink([false, false])
                 .show_dark(ui, |ui| {
-                    if matches!(self.dashboard_tab, DashboardTab::Paper | DashboardTab::Live) {
-                        let is_live_tab = self.dashboard_tab == DashboardTab::Live;
-                        let mut ai_creds = virtual_diary::sentinel::AiCredentials::load_default();
-                        if !self.analysis.key_for(analysis::Provider::Gemini).trim().is_empty() {
-                            ai_creds.gemini_key =
-                                self.analysis.key_for(analysis::Provider::Gemini).trim().to_owned();
-                        }
-                        if !self.analysis.key_for(analysis::Provider::DeepSeek).trim().is_empty() {
-                            ai_creds.deepseek_key = self
-                                .analysis
-                                .key_for(analysis::Provider::DeepSeek)
-                                .trim()
-                                .to_owned();
-                        }
-                        if !self.analysis.key_for(analysis::Provider::OpenAI).trim().is_empty() {
-                            ai_creds.openai_key =
-                                self.analysis.key_for(analysis::Provider::OpenAI).trim().to_owned();
-                        }
+                    if self.dashboard_tab == DashboardTab::Live {
                         let proxy = analysis::detected_proxy_url(&self.ai_proxy_override);
-                        self.paper_ui.set_live_mode(is_live_tab, proxy.clone());
                         let panel_w = ui.available_width().floor().max(708.0);
                         let merged_quotes = self.merged_quotes();
                         let mut paper_action = None;
@@ -6121,8 +6039,7 @@ impl Diary {
                         // In Live Trading tab, embed the full "K 线与技术分析" chart_panel directly above
                         // with an isolated child UI so its internal scope_builder calls never reset the
                         // outer ScrollArea cursor, followed by an 8px interactive drag-resize handle.
-                        if is_live_tab
-                            && self.paper_ui.show_chart_enabled()
+                        if self.paper_ui.show_chart_enabled()
                             && !self.paper_ui.alt_scanner_fullscreen()
                         {
                             let proj_extra = if self.projection.enabled { 28.0 } else { 0.0 };
@@ -6207,7 +6124,6 @@ impl Diary {
                                 .on_hover_text("按住上下拖拽放大或缩小实盘 K 线卡片高度（下方卡片自动随动，双击恢复默认高度）");
                         }
 
-                        let chart_asset_ref = self.chart_asset.clone();
                         ui.allocate_ui_with_layout(
                             Vec2::new(panel_w, 0.0),
                             egui::Layout::top_down(egui::Align::Min),
@@ -6218,21 +6134,13 @@ impl Diary {
                                     ui,
                                     ctx,
                                     &merged_quotes,
-                                    &chart_asset_ref,
-                                    ai_creds,
                                     proxy,
                                 );
                             },
                         );
-                        if is_live_tab {
-                            self.sync_chart_route();
-                        }
+                        self.sync_chart_route();
                         match paper_action {
-                            Some(paper_ui::PaperUiAction::OpenChart(sym)) => {
-                                self.select_chart_asset(&sym);
-                                self.dashboard_tab = DashboardTab::Chart;
-                            }
-                            Some(paper_ui::PaperUiAction::SyncLiveChart(sym, route)) => {
+                            Some(paper_ui::LiveUiAction::SyncLiveChart(sym, route)) => {
                                 self.scanner_preview = (route != self.paper_ui.live_chart_route()).then_some(route);
                                 self.select_chart_asset(&sym);
                                 self.sync_market_assets();
@@ -6241,7 +6149,7 @@ impl Diary {
                                 }
                                 self.sync_chart_route();
                             }
-                            Some(paper_ui::PaperUiAction::OpenChangeLivePassword) => {
+                            Some(paper_ui::LiveUiAction::OpenChangeLivePassword) => {
                                 self.password = Some(String::new());
                                 self.live_change_pw_mode = true;
                                 self.live_pw_old.clear();
@@ -6256,14 +6164,13 @@ impl Diary {
                         return;
                     }
                     let content_height = match self.dashboard_tab {
-                        DashboardTab::Chart => chart_start + chart_height + 10.0,
                         DashboardTab::Holdings => {
                             sections_y - DASHBOARD_BODY_TOP
                                 + holding_cards_bottom(holding_page.len())
                                 + if pages > 1 { 40.0 } else { SECTION_GAP }
                         }
                         DashboardTab::Rebuy => DASHBOARD_BODY_HEIGHT + extra_h,
-                        DashboardTab::Paper | DashboardTab::Live => 0.0,
+                        DashboardTab::Live => 0.0,
                     };
                     let (content, _) = ui.allocate_exact_size(
                         Vec2::new(710.0 * content_scale_x, content_height),
@@ -6292,7 +6199,6 @@ impl Diary {
                             origin: canvas.pos(0.0, sections_y),
                             content_scale_x,
                         },
-                        chart_height,
                         &holding_page,
                         pages,
                     );
@@ -6314,7 +6220,6 @@ impl Diary {
         &mut self,
         ui: &mut egui::Ui,
         canvas: &Board,
-        chart_height: f32,
         assets: &[String],
         pages: usize,
     ) {
@@ -6381,10 +6286,7 @@ impl Diary {
                 canvas.panel_styled(132.0, 312.0, 708.0, 114.0, BORDER_SUBTLE, Some(ACCENT_VIOLET));
                 self.rebuy_summary(ui, canvas);
             }
-            DashboardTab::Chart => {
-                self.chart_panel(ui, canvas.rect(132.0, 312.0, 708.0, chart_height))
-            }
-            DashboardTab::Paper | DashboardTab::Live => {}
+            DashboardTab::Live => {}
         }
     }
 
@@ -6418,7 +6320,7 @@ impl Diary {
             {
                 self.chart_input.clone_from(asset);
                 self.select_chart_asset(asset);
-                self.dashboard_tab = DashboardTab::Chart;
+                self.toggle_chart_fullscreen(ui.ctx());
             }
             let expanded = self.holding_asset.as_ref() == Some(asset);
             if ui
@@ -10115,7 +10017,6 @@ impl Diary {
 impl Drop for Diary {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.paper_ui.stop_background();
         self.analysis.scrub_key();
     }
 }
@@ -10127,15 +10028,13 @@ impl eframe::App for Diary {
 
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.stop.store(true, Ordering::Relaxed);
-        self.paper_ui.stop_background();
         self.analysis.scrub_key();
         if let Some(gl) = gl {
             lock_mut(&self.glass).release(gl);
         }
     }
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        let merged_quotes = self.merged_quotes();
-        let paper_notes = self.paper_ui.poll_background(&merged_quotes);
+        let paper_notes = self.paper_ui.poll_background();
         for note in paper_notes {
             if self.alert_notify {
                 notify::send(&note.title, &note.subtitle, &note.body, note.sound);

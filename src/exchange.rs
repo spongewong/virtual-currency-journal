@@ -3194,6 +3194,17 @@ impl ExchangeClient {
         preferred: ExchangeKind,
         rates: &mut HashMap<String, f64>,
     ) -> Result<(ExchangeKind, MarketKind, Vec<AltGainerTicker>), String> {
+        let (src, mkt, mut items) = self.scan_before_breakouts(preferred, rates)?;
+        self.enrich_alt_breakouts(src, &mut items);
+        Ok((src, mkt, items))
+    }
+
+    /// Let the UI notify on rates before the slower per-symbol K-line requests.
+    pub fn scan_before_breakouts(
+        &self,
+        preferred: ExchangeKind,
+        rates: &mut HashMap<String, f64>,
+    ) -> Result<(ExchangeKind, MarketKind, Vec<AltGainerTicker>), String> {
         let mut order = vec![preferred];
         for ex in [ExchangeKind::Gate, ExchangeKind::Okx, ExchangeKind::Binance] {
             if !order.contains(&ex) {
@@ -3203,10 +3214,7 @@ impl ExchangeClient {
         let mut last_err = String::new();
         for ex in order {
             match self.scan_market(ex, rates) {
-                Ok((src, mkt, mut items)) if !items.is_empty() => {
-                    self.enrich_alt_breakouts(src, &mut items);
-                    return Ok((src, mkt, items));
-                }
+                Ok((src, mkt, items)) if !items.is_empty() => return Ok((src, mkt, items)),
                 Ok(_) => last_err = format!("{} 未返回有效山寨币涨幅数据", ex.label()),
                 Err(e) => last_err = e,
             }
@@ -3216,7 +3224,7 @@ impl ExchangeClient {
 
     /// Enriches the top candidate altcoins with real 4H / 1D / 1W previous-high breakout flags
     /// and recalculates their short-worthiness score & grade.
-    fn enrich_alt_breakouts(&self, exchange: ExchangeKind, items: &mut [AltGainerTicker]) {
+    pub fn enrich_alt_breakouts(&self, exchange: ExchangeKind, items: &mut [AltGainerTicker]) {
         // Enrich up to top 12 gainers by 24h change to keep scan latency snappy (~1-2s).
         let mut indices: Vec<usize> = (0..items.len()).collect();
         indices.sort_by(|&a, &b| {
