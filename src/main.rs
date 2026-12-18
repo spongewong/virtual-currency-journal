@@ -6,6 +6,7 @@ mod chart;
 mod funding_moves;
 mod glass;
 mod icons;
+mod sidebar;
 mod intel;
 mod market;
 mod model;
@@ -1167,13 +1168,15 @@ struct MiniPopover {
 #[derive(Clone, Copy, PartialEq)]
 enum DashboardTab {
     Holdings,
+    Chart,
     Rebuy,
     Live,
 }
 
 impl DashboardTab {
-    const ALL: [Self; 3] = [
+    const ALL: [Self; 4] = [
         Self::Holdings,
+        Self::Chart,
         Self::Rebuy,
         Self::Live,
     ];
@@ -1181,6 +1184,7 @@ impl DashboardTab {
     fn label(self) -> &'static str {
         match self {
             Self::Holdings => "多账户持仓",
+            Self::Chart => "K 线行情",
             Self::Rebuy => "卖出回买测算",
             Self::Live => "实盘交易",
         }
@@ -1339,6 +1343,7 @@ struct Diary {
     chart_error: Option<String>,
     chart_feed_error: Option<String>,
     chart_fullscreen: bool,
+    reveal_chart: bool,
     scanner_preview: Option<(virtual_diary::exchange::ExchangeKind, virtual_diary::exchange::MarketKind)>,
     rate: Option<f64>,
     fear: Option<(u8, String, i64)>,
@@ -1620,6 +1625,7 @@ impl Diary {
             chart_error: None,
             chart_feed_error: None,
             chart_fullscreen: false,
+            reveal_chart: false,
             scanner_preview: None,
             rate: None,
             fear: None,
@@ -2481,6 +2487,7 @@ impl Diary {
 
     fn toggle_chart_fullscreen(&mut self, ctx: &egui::Context) {
         self.chart_fullscreen = !self.chart_fullscreen;
+        self.reveal_chart = !self.chart_fullscreen && self.dashboard_tab == DashboardTab::Chart;
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.chart_fullscreen));
         if !self.chart_fullscreen {
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
@@ -4307,6 +4314,7 @@ impl Diary {
         if self.home_analysis_mode == HomeAnalysisMode::Resonance {
             if self.resonance_panel_body(ui, canvas, panel, hx, hy + 2.5, &snapshots_5, waiting, live_price) {
                 self.structure_layers.trade_plan = true;
+                self.dashboard_tab = DashboardTab::Chart;
                 self.toggle_chart_fullscreen(ui.ctx());
                 let target_p = match self.resonance_period_idx.min(4) {
                     0 => Period::Hour,
@@ -5837,6 +5845,7 @@ impl Diary {
                 self.select_chart_asset(asset);
             }
             self.structure_layers.trade_plan = true;
+            self.dashboard_tab = DashboardTab::Chart;
             self.toggle_chart_fullscreen(ui.ctx());
             let target_period = match slot_idx {
                 0 => Period::Hour,
@@ -5913,35 +5922,22 @@ impl Diary {
             origin,
             content_scale_x,
         };
-        let sidebar_height = (window.bottom() - origin.y - 20.0).max(205.0);
+        let sidebar_height = (window.bottom() - origin.y - 20.0).max(308.0);
         canvas.panel_styled(10.0, 10.0, 112.0, sidebar_height, BORDER_SUBTLE, Some(ACCENT_VIOLET));
         canvas.text(22.0, 24.0, "虚拟", 16.5, ACCENT_LAVENDER);
         canvas.text(56.0, 24.0, "日记", 16.5, INK);
         canvas.text(22.0, 45.0, "SPOT LEDGER", 8.5, MUTED);
         canvas.line(&[(20.0, 61.0), (110.0, 61.0)], GRID_LINE, 1.0);
         let live_configured = self.paper_ui.has_live_api_configured();
-        for (index, (tab, label)) in [
-            (DashboardTab::Holdings, "现货持仓"),
-            (DashboardTab::Rebuy, "回买测算"),
-            (DashboardTab::Live, "实盘交易"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        let mut reveal_chart = std::mem::take(&mut self.reveal_chart);
+        for (index, tab) in DashboardTab::ALL.into_iter().enumerate() {
             let active = self.dashboard_tab == tab;
-            let note_height = if index == 0 { 0.0 } else { 16.0 };
-            let y = 71.0 + index as f32 * (ROW_HEIGHT + 8.0) + note_height;
-            let btn_rect = canvas.rect(18.0, y, 94.0, ROW_HEIGHT);
+            let y = 73.0 + index as f32 * 46.0;
+            let btn_rect = canvas.rect(17.0, y, 98.0, 38.0);
+            let mut resp = sidebar::button(ui, btn_rect, Some(tab), active);
             if tab == DashboardTab::Holdings {
-                canvas.painter.text(
-                    btn_rect.center_bottom() + Vec2::new(0.0, 9.0),
-                    egui::Align2::CENTER_CENTER,
-                    "现货暂时手动记录填写",
-                    egui::FontId::proportional(9.5),
-                    ACCENT_LAVENDER,
-                );
+                resp = resp.on_hover_text("现货暂时手动记录填写");
             }
-            let mut resp = ui.put(btn_rect, seg_button(label, active));
             if tab == DashboardTab::Live {
                 let tip = if live_configured {
                     "实盘交易（Binance / OKX / Gate.io）· 已配置 API 密钥，下单前需二次确认"
@@ -5958,20 +5954,14 @@ impl Diary {
                     self.live_change_pw_mode = false;
                     self.live_pw_msg = None;
                 } else {
+                    reveal_chart = tab == DashboardTab::Chart;
                     self.dashboard_tab = tab;
                     self.sync_chart_route();
                 }
             }
-            if active {
-                let bar = egui::Rect::from_min_size(
-                    canvas.pos(19.5, y + 7.5),
-                    Vec2::new(2.8, ROW_HEIGHT - 15.0),
-                );
-                canvas.painter.rect_filled(bar, 2.0, ACCENT_LAVENDER);
-            }
             if tab == DashboardTab::Live && live_configured {
                 canvas.painter.circle_filled(
-                    egui::pos2(btn_rect.right() - 8.5, btn_rect.center().y),
+                    egui::pos2(btn_rect.right() - 7.0, btn_rect.top() + 7.0),
                     3.0,
                     ACCENT_LAVENDER,
                 );
@@ -5996,11 +5986,9 @@ impl Diary {
             GRID_LINE,
             1.0,
         );
-        if ui
-            .put(
-                canvas.rect(18.0, sidebar_height - ROW_HEIGHT, 94.0, ROW_HEIGHT),
-                action("设置"),
-            )
+        let settings = canvas.rect(47.0, sidebar_height - 36.0, 38.0, 38.0);
+        if sidebar::button(ui, settings, None, false)
+            .on_hover_text("设置 · F2")
             .clicked()
             || ctx.input(|input| input.key_pressed(egui::Key::F2))
         {
@@ -6022,6 +6010,8 @@ impl Diary {
                 0.0
             };
         let sections_y = 207.0 + extra_h;
+        let chart_start = sections_y + 312.0 - DASHBOARD_BODY_TOP;
+        let chart_height = (area.height() - chart_start - 10.0).max(348.0);
         let (holding_page, pages) = self.page_assets();
         ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
             egui::ScrollArea::vertical()
@@ -6170,6 +6160,7 @@ impl Diary {
                                 + if pages > 1 { 40.0 } else { SECTION_GAP }
                         }
                         DashboardTab::Rebuy => DASHBOARD_BODY_HEIGHT + extra_h,
+                        DashboardTab::Chart => chart_start + chart_height + 10.0,
                         DashboardTab::Live => 0.0,
                     };
                     let (content, _) = ui.allocate_exact_size(
@@ -6201,6 +6192,8 @@ impl Diary {
                         },
                         &holding_page,
                         pages,
+                        chart_height,
+                        reveal_chart,
                     );
                     if self.dashboard_tab == DashboardTab::Holdings {
                         if let Some(asset) = self
@@ -6222,6 +6215,8 @@ impl Diary {
         canvas: &Board,
         assets: &[String],
         pages: usize,
+        chart_height: f32,
+        mut reveal_chart: bool,
     ) {
         self.overview(ui, canvas);
         canvas.dot(
@@ -6275,6 +6270,7 @@ impl Diary {
                     self.live_change_pw_mode = false;
                     self.live_pw_msg = None;
                 } else {
+                    reveal_chart = tab == DashboardTab::Chart;
                     self.dashboard_tab = tab;
                     self.sync_chart_route();
                 }
@@ -6285,6 +6281,13 @@ impl Diary {
             DashboardTab::Rebuy => {
                 canvas.panel_styled(132.0, 312.0, 708.0, 114.0, BORDER_SUBTLE, Some(ACCENT_VIOLET));
                 self.rebuy_summary(ui, canvas);
+            }
+            DashboardTab::Chart => {
+                let bounds = canvas.rect(132.0, 312.0, 708.0, chart_height);
+                if reveal_chart {
+                    ui.scroll_to_rect(bounds, Some(egui::Align::Min));
+                }
+                self.chart_panel(ui, bounds);
             }
             DashboardTab::Live => {}
         }
@@ -6320,6 +6323,7 @@ impl Diary {
             {
                 self.chart_input.clone_from(asset);
                 self.select_chart_asset(asset);
+                self.dashboard_tab = DashboardTab::Chart;
                 self.toggle_chart_fullscreen(ui.ctx());
             }
             let expanded = self.holding_asset.as_ref() == Some(asset);
